@@ -1656,6 +1656,53 @@ class QueueSyncUpTaskTest {
         assertEquals(listOf("PATCH Account/001U"), replayedLinesForExternalIdUpdate(untouched))
     }
 
+    /** A queue target restored from JSON that carries (inherited) field lists: they must never limit what is sent */
+    private fun targetWithFieldlists(externalId: String? = null): QueueSyncUpTarget {
+        val json = QueueSyncUpTarget(externalId).asJSON()
+        json.put("createFieldlist", org.json.JSONArray().put("Name"))
+        json.put("updateFieldlist", org.json.JSONArray().put("Name"))
+        return SyncUpTarget.fromJSON(json) as QueueSyncUpTarget
+    }
+
+    @Test
+    fun test_givenTargetRestoredWithFieldlists_whenCreateUpdateReplayed_thenAllChangedFieldsSent() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account")
+        manager.createLocal(ACCOUNTS, account("local_n").put("Phone", "555").put("AnnualRevenue", 10))
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Phone", "777").put("AnnualRevenue", 20))
+        client.nextIds.add("001N")
+
+        val sync = runQueueSync(targetWithFieldlists())
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("POST Account", "PATCH Account/001U"), client.requestLines())
+        for (request in client.requests) {
+            assertTrue(request.requestBodyAsJson.has("Phone"))
+            assertTrue(request.requestBodyAsJson.has("AnnualRevenue"))
+        }
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenTargetRestoredWithFieldlists_whenUpsertReplayed_thenAllChangedFieldsSent() {
+        manager.createLocal(ACCOUNTS, account("local_n").put("ExtId__c", "e1").put("Phone", "555").put("AnnualRevenue", 10))
+        client.nextIds.add("001N")
+
+        val sync = runQueueSync(targetWithFieldlists("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PATCH Account/ExtId__c/e1"), client.requestLines())
+        val body = client.requests[0].requestBodyAsJson
+        assertTrue(body.has("Name") && body.has("Phone") && body.has("AnnualRevenue"))
+        assertFalse(body.has("ExtId__c"))
+    }
+
+    @Test
+    fun test_givenQueueTarget_whenSerialized_thenNoFieldlistsPersisted() {
+        val json = targetWithFieldlists("ExtId__c").asJSON()
+        assertFalse(json.has("createFieldlist"))
+        assertFalse(json.has("updateFieldlist"))
+    }
+
     @Test
     fun test_givenImpreciseBigDecimalInOtherField_whenReplayed_thenSyncsNormallyWithTheValueUntouched() {
         manager.createLocal(ACCOUNTS, account("local_n").put("AnnualRevenue", java.math.BigDecimal("123456789012345.001")))

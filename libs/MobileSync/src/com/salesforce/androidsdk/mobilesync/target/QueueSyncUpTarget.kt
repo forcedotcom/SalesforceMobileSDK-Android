@@ -81,7 +81,18 @@ open class QueueSyncUpTarget : SyncUpTarget {
      * @throws JSONException
      */
     @Throws(JSONException::class)
-    constructor(target: JSONObject) : super(target)
+    constructor(target: JSONObject) : super(target) {
+        // The inherited field lists would restrict the fields sent by the base class: never keep them
+        createFieldlist = null
+        updateFieldlist = null
+    }
+
+    /** @return json representation of target, without the inherited (ignored) field lists */
+    @Throws(JSONException::class)
+    override fun asJSON(): JSONObject = super.asJSON().apply {
+        remove(CREATE_FIELDLIST)
+        remove(UPDATE_FIELDLIST)
+    }
 
     /** Outcome of the replay of one queue entry */
     internal enum class Outcome {
