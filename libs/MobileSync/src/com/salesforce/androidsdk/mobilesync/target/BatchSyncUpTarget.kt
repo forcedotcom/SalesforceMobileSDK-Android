@@ -159,7 +159,8 @@ open class BatchSyncUpTarget : SyncUpTarget, AdvancedSyncUpTarget {
             val record = records[i]
             val id = record.getString(idFieldName)
             if (isDirty(record)) {
-                needReRun = needReRun || updateRecordInLocalStore(
+                // Always process every record - do not short-circuit once a re-run is needed
+                val recordNeedsReRun = updateRecordInLocalStore(
                     syncManager,
                     syncSoupName,
                     record,
@@ -168,6 +169,7 @@ open class BatchSyncUpTarget : SyncUpTarget, AdvancedSyncUpTarget {
                     refIdToRecordResponses[id],
                     isReRun
                 )
+                needReRun = needReRun || recordNeedsReRun
             }
         }
 

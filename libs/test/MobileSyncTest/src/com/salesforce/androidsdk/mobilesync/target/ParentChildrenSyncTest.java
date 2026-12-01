@@ -809,6 +809,53 @@ public class ParentChildrenSyncTest extends ParentChildrenSyncTestCase {
 
 
     /**
+     * Create account with one contact on server, sync down
+     * Update the contact locally and delete it on the server (it will need to be recreated, i.e. a re-run)
+     * Create another contact locally for the same account (it is synced up successfully in the first pass)
+     * Sync up with merge mode OVERWRITE
+     * Check that the locally created contact was created exactly once (no duplicate from the re-run)
+     */
+    @Test
+    public void testSyncUpWithLocallyCreatedChildAfterLocallyUpdatedRemotelyDeletedChild() throws Exception {
+        // Create account with one contact on server
+        createAccountsAndContactsOnServer(1, 1);
+
+        // Sync down
+        ParentChildrenSyncDownTarget syncDownTarget = getAccountContactsSyncDownTarget(
+                String.format("%s IN %s", Constants.ID, makeInClause(accountIdToFields.keySet())));
+        trySyncDown(SyncState.MergeMode.OVERWRITE, syncDownTarget, ACCOUNTS_SOUP, 1, 1);
+
+        String accountId = accountIdToFields.keySet().toArray(new String[0])[0];
+        String contactId = accountIdContactIdToFields.get(accountId).keySet().toArray(new String[0])[0];
+        Map<String, Object> contactFields = accountIdContactIdToFields.get(accountId).get(contactId);
+
+        // Update contact locally and delete it on server
+        // NB: it was synced down so it comes before the locally created contact when children are processed
+        Map<String, Map<String, Object>> localUpdatesContact = updateRecordLocally(CONTACTS_SOUP, contactId, contactFields);
+        deleteRecordsByIdOnServer(new HashSet<>(Arrays.asList(contactId)), Constants.CONTACT);
+
+        // Create another contact locally for the same account
+        final Map<String, JSONObject[]> contactsCreatedLocally = createContactsForAccountsLocally(1, accountId);
+        String createdContactName = contactsCreatedLocally.get(accountId)[0].getString(Constants.LAST_NAME);
+
+        // Sync up
+        trySyncUp(getAccountContactsSyncUpTarget(), 1, SyncState.MergeMode.OVERWRITE);
+
+        // Locally created contact should have a server id, not be dirty and be there only once
+        Map<String, Map<String, Object>> contactIdToFieldsCreated = getIdToFieldsByName(CONTACTS_SOUP, new String[]{Constants.LAST_NAME, ACCOUNT_ID}, Constants.LAST_NAME, new String[]{createdContactName});
+        Assert.assertEquals("Locally created contact should be in db exactly once", 1, contactIdToFieldsCreated.size());
+        checkDbStateFlags(contactIdToFieldsCreated.keySet(), false, false, false, CONTACTS_SOUP);
+        checkServer(contactIdToFieldsCreated, Constants.CONTACT);
+        checkServerCountByName(Constants.CONTACT, Constants.LAST_NAME, createdContactName, 1);
+
+        // Remotely deleted contact should have been recreated with a new id (and only once)
+        checkRecordRecreated(contactId, localUpdatesContact.get(contactId), Constants.LAST_NAME, CONTACTS_SOUP, Constants.CONTACT, accountId, ACCOUNT_ID);
+        checkServerCountByName(Constants.CONTACT, Constants.LAST_NAME, (String) localUpdatesContact.get(contactId).get(Constants.LAST_NAME), 1);
+
+        // Account is deleted in tearDown (which also deletes its contacts)
+    }
+
+    /**
      * Create account on server, sync down
      * Remotely delete account
      * Create contacts locally, associates them with the account and run sync up

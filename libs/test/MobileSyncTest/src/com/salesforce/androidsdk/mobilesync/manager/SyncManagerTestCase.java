@@ -572,6 +572,23 @@ abstract public class SyncManagerTestCase extends ManagerTestCase {
     }
 
     /**
+     * Check the number of records with a given name on the server
+     * @param sObjectType
+     * @param nameField
+     * @param name
+     * @param expectedCount
+     * @throws IOException
+     * @throws JSONException
+     */
+    protected void checkServerCountByName(String sObjectType, String nameField, String name, int expectedCount) throws IOException, JSONException {
+        String soql = String.format("SELECT %s FROM %s WHERE %s = '%s'", Constants.ID, sObjectType, nameField, name);
+        RestRequest request = RestRequest.getRequestForQuery(ApiVersionStrings.getVersionNumber(targetContext), soql);
+        RestResponse response = restClient.sendSync(request);
+        JSONArray records = response.asJSONObject().getJSONArray(RECORDS);
+        Assert.assertEquals("Wrong number of " + sObjectType + " records named " + name + " on server", expectedCount, records.length());
+    }
+
+    /**
      * Sync up helper
      * @oaram target
      * @param numberChanges

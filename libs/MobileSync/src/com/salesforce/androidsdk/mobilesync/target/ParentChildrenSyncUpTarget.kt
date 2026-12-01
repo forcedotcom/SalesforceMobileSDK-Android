@@ -227,10 +227,12 @@ open class ParentChildrenSyncUpTarget(
         for (i in 0 until children.length()) {
             val childRecord = children.getJSONObject(i)
             if (isDirty(childRecord) || isCreate) {
-                needReRun = needReRun || updateChildRecordInLocalStore(
+                // Always process every child - do not short-circuit once a re-run is needed
+                val childNeedsReRun = updateChildRecordInLocalStore(
                     syncManager, childRecord, record, mergeMode, refIdToServerId,
                     refIdToRecordResponses[childRecord.getString(childrenInfo.idFieldName)]
                 )
+                needReRun = needReRun || childNeedsReRun
             }
         }
 
