@@ -145,7 +145,7 @@ fun deleteSync(name: String?)
 
 ### Local Write API and Sync-Up Queue
 
-`createLocal`, `updateLocal` and `deleteLocal` write a record in a record soup and append one entry to the sync-up change queue, in a single SmartStore transaction: both writes happen or neither does. The queue is the `mobilesync_queue` soup (one per store), created empty by `SyncQueue.setupQueueSoupIfNeeded(store)` when a `SyncManager` is created (right after `SyncState.setupSyncsSoupIfNeeded`). Apps that never call the write API only see an empty soup; only a sync up with a `QueueSyncUpTarget` reads it (see below), so sync-up behavior is unchanged for everyone else.
+`createLocal`, `updateLocal` and `deleteLocal` write a record in a record soup and append one entry to the sync-up change queue, in a single SmartStore transaction: both writes happen or neither does. The queue is the `mobilesync_queue` soup (one per store), created empty by `SyncQueue.setupQueueSoupIfNeeded(store)` when a `SyncManager` is created (right after `SyncState.setupSyncsSoupIfNeeded`). The soup name is not reserved: if the store already has a soup named `mobilesync_queue` whose index specs differ from the expected ones, setup assumes it is an older queue and alters it (re-indexes it), which would damage an app's own soup of that name; do not use that name for anything else (see Known Limitations). Apps that never call the write API only see an empty soup; only a sync up with a `QueueSyncUpTarget` reads it (see below), so sync-up behavior is unchanged for everyone else.
 
 ```kotlin
 fun createLocal(soupName: String, record: JSONObject): JSONObject
@@ -163,7 +163,7 @@ All three return the saved record, throw `MobileSyncException` (nothing is writt
 
 - `changes` must not be empty and must not contain internal fields (`Id`, `attributes`, `_soup*`, the dirty flags, `__last_error__`, `__sync_id__`, `__display__`).
 - To clear a field pass `JSONObject.NULL` (`put(key, null)` removes the key from a `JSONObject` instead).
-- `updateLocal` and `deleteLocal` fail if the record is missing or already flagged deleted.
+- `updateLocal` and `deleteLocal` fail if the record is missing, already flagged deleted, or has no non-empty `attributes.type` (nothing is written: an entry without `sobjectType` could never be replayed).
 - `__display__` is neither written nor refreshed.
 - A record soup must use either queue-based or flag-based sync up, never both. The write API sets the dirty flags that flag-based sync up reads, and a flag-based sync up does not read the queue, so mixing both on the same soup is unsupported.
 
@@ -192,6 +192,15 @@ The task replays the `PENDING` entries in `sequence` order, strictly one at a ti
 **Local ids are unique in the store.** Local ids are used as references between soups (`parentRef`, lookup values in `changes`), so `createLocal` rejects a caller-supplied id already used by a record of another soup or by a queue entry of another soup. A CREATE rewrites the `recordId` of its own record's entries only within its soup; `parentRef` and `changes` values are rewritten store-wide. A CREATE answer (or the 204 lookup) without a nonblank string id is a transport error: the entry is kept and the record is not rewritten. Generated local ids go through the same uniqueness check. Only one queue replay at a time runs per store (a lock held for the whole run, taken before the queue is read), so two sync managers on the same store never send the same entry twice and a waiting run reads the fresh queue.
 
 **Temp-id remapping.** After a CREATE succeeds, in one transaction: the replayed entry is removed, the record is rewritten in place by soup entry id (`Id` = server id, flags cleared, `__last_error__` removed; no second row), and the `PENDING` entries are rewritten: `recordId` only for the entries of the CREATE's own soup, while `parentRef` and the top-level `changes` values that are exactly the local id (a lookup to the new record) are rewritten in every soup. The record is cleaned only if no other entry for it remains; otherwise it stays dirty (`__locally_created__` false). The external id of an upsert is URL-encoded in the request path. An in-memory map for the run is also applied to the request being built. Limitation: lookup fields in the record-soup copies of later, still-unsent records keep the local id; their queue entries are remapped (that is what is sent) and the copies heal on the next sync down. If a CREATE is rejected, later entries referencing its local id are deferred (see above).
+
+### Known Limitations
+
+- `mergeMode` (including `LEAVE_IF_CHANGED`), `fieldlist`, `createFieldlist` and `updateFieldlist` are ignored by queue syncs; there is no conflict check yet.
+- Lookup fields in the **record soup copies** of later, still-unsent records keep the local id. Their queue entries are remapped (that is what is sent), and the copies heal on the next sync down. Tracked as W-25080581 (iOS) and W-25080584 (Android).
+- A permanently rejected entry blocks its record (and its dependants) until the error-policy story; there is no discard, repair or park API, and `PARKED` is not used yet.
+- **A CREATE can be duplicated.** A plain CREATE is a `POST`. If the server commits it but the response is lost (or the local step that records the server id fails), the next run sends the `POST` again and the server creates a second record. This is the same behavior as the existing sync-up targets (`SyncUpTarget`, batch, collection, advanced). Apps that cannot accept a duplicate set `externalIdFieldName` to a **Unique** External Id field and put a stable value in it: the CREATE is then an upsert, and a retry updates the first record instead.
+- The names `mobilesync_queue` and `syncs_soup` are not reserved: setup alters the indexes of an existing soup with one of these names if its schema differs (the same convention as `syncs_soup`), so an app must not own a soup with either name. Marker-based ownership for both soups is tracked as W-25146001 (iOS) and W-25146003 (Android).
+- Not covered yet: parent/children trees (`parentRef`), per-field conflicts, batching, coalescing, queue inspection, `type: "queue"` in the JSON sync config, sync-down behavior for records with queue entries, and Cordova / React Native bridges.
 
 ### Callbacks
 

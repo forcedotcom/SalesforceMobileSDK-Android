@@ -455,6 +455,10 @@ object SyncQueue {
         if (record.optBoolean(SyncTarget.LOCALLY_DELETED, false)) {
             throw MobileSyncException("Record $id in $soupName is already deleted")
         }
+        // Checked before anything is written: an entry without sobjectType could never be replayed
+        if (objectType(record) == null) {
+            throw MobileSyncException("Record $id in $soupName has no ${Constants.SOBJECT_TYPE}")
+        }
         return Pair(entryId, record)
     }
 
