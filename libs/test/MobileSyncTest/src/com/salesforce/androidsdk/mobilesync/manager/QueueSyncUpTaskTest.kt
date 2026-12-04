@@ -961,6 +961,84 @@ class QueueSyncUpTaskTest {
         assertEquals(0, queueEntries().length())
     }
 
+    /** Case 20: a number and its canonical string are the same key; other spellings ("1e3") are distinct keys, not normalized */
+    @Test
+    fun test_givenRejectedUpsertWithNumberKey_whenLaterUpserts_thenCanonicalStringDeferredOtherSpellingSent() {
+        manager.createLocal(ACCOUNTS, account("local_u1").put("Name", "n1").put("ExtId__c", 1000))
+        manager.createLocal(ACCOUNTS, account("local_u2").put("Name", "n2").put("ExtId__c", "1000"))
+        manager.createLocal(ACCOUNTS, account("local_u3").put("Name", "n3").put("ExtId__c", "1e3"))
+        client.responder = {
+            when {
+                it.method == RestRequest.RestMethod.GET -> Reply(404, "[]")
+                it.method == RestRequest.RestMethod.PATCH && it.path.endsWith("/ExtId__c/1000") -> Reply(400, "bad")
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        val writes = client.requestLines().filter { !it.startsWith("GET") }
+        assertEquals(listOf("PATCH Account/ExtId__c/1000", "PATCH Account/ExtId__c/1e3"), writes)
+        // U1 rejected, U2 deferred untouched (no attempt), U3 sent and removed
+        val entries = queueEntries()
+        assertEquals(2, entries.length())
+        assertEquals(1, entries.getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+        assertEquals(0, entries.getJSONObject(1).getInt(SyncQueue.ATTEMPTS))
+    }
+
+    /** A stop requested while the destination lookup of an upsert is in flight must prevent the write that follows it */
+    @Test
+    fun test_givenStopDuringDestinationLookup_whenSyncUp_thenWriteNotSentAndSyncStopped() {
+        manager.createLocal(ACCOUNTS, account("local_p").put("Name", "x".repeat(300))) // rejected: a block is active
+        manager.createLocal(ACCOUNTS, account("local_u").put("Name", "u").put("ExtId__c", "X"))
+        manager.createLocal(ACCOUNTS, account("local_w").put("Name", "w")) // something follows the upsert
+        client.responder = {
+            when (it.method) {
+                RestRequest.RestMethod.POST -> if (it.requestBodyAsJson.optString("Name").length > 100) Reply(400, "bad") else null
+                RestRequest.RestMethod.GET -> Reply(404, "[]")
+                else -> null
+            }
+        }
+        client.onRequest = { if (it.method == RestRequest.RestMethod.GET) manager.stop() }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.STOPPED, sync.status)
+        assertEquals(listOf("POST Account", "GET Account/ExtId__c/X?fields=Id"), client.requestLines())
+        assertEquals(3, SyncQueue.pendingEntryIds(store).size)
+    }
+
+    /** The replay loop is iterative: a long queue answered synchronously drains without growing the stack */
+    @Test
+    fun test_givenFiveThousandEntries_whenSyncUp_thenAllReplayed() {
+        val n = 5000
+        for (i in 0 until n) manager.createLocal(ACCOUNTS, account("local_$i").put("Name", "n$i"))
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(n, client.requests.size)
+        assertEquals(0, SyncQueue.pendingEntryIds(store).size)
+    }
+
+    /** More entries referencing a local id than the page size of the queue queries: all of them are remapped */
+    @Test
+    fun test_givenMoreReferencingEntriesThanPageSize_whenCreateReplayed_thenAllRemapped() {
+        manager.createLocal(ACCOUNTS, account("local_p").put("Name", "p"))
+        val n = 2100
+        for (i in 0 until n) manager.createLocal(CONTACTS, contact("local_c$i").put("AccountId", "local_p"))
+        client.nextIds.add("001P")
+        client.onRequest = { if (client.requests.size == 1) manager.stop() } // right after the account CREATE
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.STOPPED, sync.status)
+        assertEquals(1, client.requests.size)
+        assertEquals(0, SyncQueue.findPendingEntriesReferencing(store, "local_p").count { it.optJSONObject("changes")?.optString("AccountId") == "local_p" })
+        assertEquals(n, SyncQueue.findPendingEntriesReferencing(store, "001P").size)
+    }
+
     @Test
     fun test_givenLocalIdsThatArePrefixesOfEachOther_whenSyncUp_thenOnlyExactMatchesAreRemapped() {
         manager.createLocal(ACCOUNTS, account("local_1"))

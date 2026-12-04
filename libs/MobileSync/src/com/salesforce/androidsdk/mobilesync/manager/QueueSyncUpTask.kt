@@ -442,6 +442,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             throw MobileSyncException("Lookup of the destination of $sobjectType $externalId failed: ${destination.error}")
         }
         destinations[sobjectType to externalId] = destination
+        // The sync may have been stopped while the lookup was in flight: do not go on to the write it precedes
+        checkIfStopRequested()
         return destination
     }
 
