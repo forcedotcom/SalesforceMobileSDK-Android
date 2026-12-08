@@ -809,6 +809,61 @@ public class ParentChildrenSyncTest extends ParentChildrenSyncTestCase {
 
 
     /**
+     * Create contact on server, sync down
+     * Create account locally, update the contact locally to be a child of that account
+     * Delete the contact on the server (it will need to be recreated, i.e. a re-run)
+     * Sync up with merge mode OVERWRITE
+     * Check that the account exists once on the server, that the contact was recreated with the account server id,
+     * and that locally the contact is clean and uses the account server id (not the stale local account id)
+     */
+    @Test
+    public void testSyncUpWithLocallyCreatedParentAndRemotelyDeletedChild() throws Exception {
+        // Create contact on server
+        final Map<String, String> contactIdToName = createRecordsOnServer(1, Constants.CONTACT);
+        String contactId = contactIdToName.keySet().toArray(new String[0])[0];
+        String contactName = contactIdToName.get(contactId);
+
+        // Sync down remote contact
+        final SyncDownTarget contactSyncDownTarget = new SoqlSyncDownTarget("SELECT Id, LastName, LastModifiedDate FROM Contact WHERE Id = '" + contactId + "'");
+        trySyncDown(SyncState.MergeMode.OVERWRITE, contactSyncDownTarget, CONTACTS_SOUP, 1, 1);
+
+        // Create account locally and make the contact its child
+        String accountName = createRecordName(Constants.ACCOUNT);
+        JSONObject[] localAccounts = createAccountsLocally(new String[]{accountName});
+        String localAccountId = localAccounts[0].getString(Constants.ID);
+        Map<String, Object> fieldsLocallyUpdated = new HashMap<>();
+        fieldsLocallyUpdated.put(ACCOUNT_ID, localAccountId);
+        Map<String, Map<String, Object>> idToFieldsLocallyUpdated = new HashMap<>();
+        idToFieldsLocallyUpdated.put(contactId, fieldsLocallyUpdated);
+        updateRecordsLocally(idToFieldsLocallyUpdated, CONTACTS_SOUP);
+
+        // Delete contact on server
+        deleteRecordsByIdOnServer(new HashSet<>(Arrays.asList(contactId)), Constants.CONTACT);
+
+        // Sync up
+        trySyncUp(getAccountContactsSyncUpTarget(), 1, SyncState.MergeMode.OVERWRITE);
+
+        // Account should be clean, have a server id and exist exactly once on the server
+        Map<String, Map<String, Object>> accountIdToFields = getIdToFieldsByName(ACCOUNTS_SOUP, new String[]{Constants.NAME}, Constants.NAME, new String[]{accountName});
+        Assert.assertEquals("Account should be in db exactly once", 1, accountIdToFields.size());
+        String accountId = accountIdToFields.keySet().toArray(new String[0])[0];
+        Assert.assertFalse("Account should have a server id", accountId.equals(localAccountId));
+        checkDbStateFlags(accountIdToFields.keySet(), false, false, false, ACCOUNTS_SOUP);
+        checkServer(accountIdToFields, Constants.ACCOUNT);
+        checkServerCountByName(Constants.ACCOUNT, Constants.NAME, accountName, 1);
+
+        // Contact should have been recreated, be clean and use the account server id in db and on server
+        String newContactId = checkRecordRecreated(contactId, Collections.<String, Object>singletonMap(Constants.LAST_NAME, contactName), Constants.LAST_NAME, CONTACTS_SOUP, Constants.CONTACT, accountId, ACCOUNT_ID);
+        checkServerCountByName(Constants.CONTACT, Constants.LAST_NAME, contactName, 1);
+        Map<String, Map<String, Object>> contactIdToFields = getIdToFieldsByName(CONTACTS_SOUP, new String[]{Constants.LAST_NAME, ACCOUNT_ID}, Constants.LAST_NAME, new String[]{contactName});
+        Assert.assertEquals("Wrong accountId in db", accountId, contactIdToFields.get(newContactId).get(ACCOUNT_ID));
+
+        // Cleanup
+        deleteRecordsByIdOnServer(new HashSet<>(Arrays.asList(accountId)), Constants.ACCOUNT);
+        deleteRecordsByIdOnServer(new HashSet<>(Arrays.asList(newContactId)), Constants.CONTACT);
+    }
+
+    /**
      * Create account with one contact on server, sync down
      * Update the contact locally and delete it on the server (it will need to be recreated, i.e. a re-run)
      * Create another contact locally for the same account (it is synced up successfully in the first pass)

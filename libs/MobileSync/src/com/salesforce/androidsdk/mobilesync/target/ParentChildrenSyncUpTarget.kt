@@ -345,6 +345,16 @@ open class ParentChildrenSyncUpTarget(
                     refIdToServerId
                 )
 
+                // On a re-run, the parent (already synced up and updated in place with its server id) has no
+                // request and therefore no entry in refIdToServerId: the child still has the stale local parent id
+                val currentParentId = JSONObjectHelper.optString(record, childrenInfo.parentIdFieldName)
+                val parentServerId = JSONObjectHelper.optString(parentRecord, parentInfo.idFieldName)
+                if (currentParentId != null && isLocalId(currentParentId)
+                    && parentServerId != null && !isLocalId(parentServerId)
+                ) {
+                    record.put(childrenInfo.parentIdFieldName, parentServerId)
+                }
+
                 // Clean and save
                 cleanAndSaveInLocalStore(syncManager, soupName, record)
             } else if (response?.recordDoesNotExist == true) {
