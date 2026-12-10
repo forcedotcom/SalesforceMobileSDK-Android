@@ -51,6 +51,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -2058,6 +2059,77 @@ class QueueSyncUpTaskTest {
             (0 until 3).map { entries.getJSONObject(it).getString(SyncQueue.KIND) }
         )
         assertEquals("newer", entries.getJSONObject(2).getJSONObject(SyncQueue.CHANGES).getString("Name"))
+    }
+
+    @Test
+    fun test_givenRejectedUpsertLookedUpAs404_whenLaterWriteGivesItsExternalIdToRecord_thenNextEditWaitsAndRetryKeepsOrder() {
+        insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Name" to "b"))
+        manager.createLocal(ACCOUNTS, account("local_u").put("Name", "older").put("ExtId__c", "X"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "X"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "newer"))
+        var acquired = false
+        client.responder = {
+            when {
+                it.method == RestRequest.RestMethod.GET -> if (acquired) Reply(200, """{"Id":"001B"}""") else Reply(404, "[]")
+                it.method == RestRequest.RestMethod.PATCH && it.path.contains("/ExtId__c/") -> Reply(400, "bad")
+                it.method == RestRequest.RestMethod.PATCH -> {
+                    acquired = true
+                    null
+                }
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(
+            listOf("PATCH Account/ExtId__c/X", "GET Account/ExtId__c/X?fields=Id", "PATCH Account/001B", "GET Account/ExtId__c/X?fields=Id"),
+            client.requestLines()
+        )
+        assertEquals(2, queueEntries().length())
+
+        // Retry: the older upsert (now landing on 001B) goes first, then the newer edit
+        client.requests.clear()
+        client.responder = { if (it.method == RestRequest.RestMethod.GET) Reply(200, """{"Id":"001B"}""") else null }
+        runQueueSync(QueueSyncUpTarget("ExtId__c"))
+        val writes = client.requestLines().filter { !it.startsWith("GET") }
+        assertEquals(listOf("PATCH Account/ExtId__c/X", "PATCH Account/001B"), writes)
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenStaleDeferredUpsertRefreshFailsAfterRemap_whenSyncUp_thenQueueKeepsRemappedReference() {
+        insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Name" to "b"))
+        manager.createLocal(ACCOUNTS, account("local_r").put("Name", "x".repeat(300))) // rejected
+        manager.createLocal(ACCOUNTS, account("local_u").put("Name", "older").put("ExtId__c", "X").put("ParentId", "local_r").put("Other__c", "local_q"))
+        manager.createLocal(ACCOUNTS, account("local_q"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "edit"))
+        var posts = 0
+        var gets = 0
+        client.responder = {
+            when {
+                it.method == RestRequest.RestMethod.POST -> if (posts++ == 0) Reply(400, "bad") else null
+                // The lookup made when the upsert is deferred finds nothing; the one made again after a write fails
+                it.method == RestRequest.RestMethod.GET -> if (gets++ == 0) Reply(404, "[]") else Reply(500, "[]")
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        val upsert = (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }
+            .first { it.getString(SyncQueue.RECORD_ID) == "local_u" }
+        val other = upsert.getJSONObject(SyncQueue.CHANGES).getString("Other__c")
+        assertTrue("the remapped reference must stay: $other", !SyncTarget.isLocalId(other))
+    }
+
+    @Test
+    fun test_givenIdFieldOtherThanId_whenConstructTarget_thenRejected() {
+        assertThrows(IllegalArgumentException::class.java) { QueueSyncUpTarget(null, "Other__c", null) }
+        assertThrows(IllegalArgumentException::class.java) { QueueSyncUpTarget(JSONObject().put("idFieldName", "Other__c")) }
+        QueueSyncUpTarget(null, "Id", null)
     }
 
     @Test

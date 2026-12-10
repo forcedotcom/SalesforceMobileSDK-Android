@@ -95,6 +95,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     /** Entry ids of [deferredUpserts] whose destination may have changed since it was resolved (a write succeeded) */
     private val staleUpserts = HashSet<Long>()
 
+    /** Entry ids of [deferredUpserts] that were rejected (their attempt is already counted) rather than deferred */
+    private val rejectedUpserts = HashSet<Long>()
+
     private val store: SmartStore
         get() = syncManager.smartStore
 
@@ -408,7 +411,14 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             entry.put(SyncQueue.ATTEMPTS, entry.optInt(SyncQueue.ATTEMPTS) + 1)
             updateOrThrow(SyncQueue.QUEUE_SOUP, entry, entryId)
         }
-        if (sent && remaining > 0) blockDestination(target, entryId, entry, counted = true)
+        if (sent && remaining > 0) {
+            // Tracked like a deferred upsert: a later write may move its external id to another record
+            if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name && target.entryUpsertExternalId(entry) != null) {
+                deferredUpserts.add(entryId to entry)
+                rejectedUpserts.add(entryId)
+            }
+            blockDestination(target, entryId, entry, counted = true)
+        }
     }
 
     /**
@@ -427,10 +437,12 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val refersToServerRecord = refersToServerId(entry)
         if (!addressesServerRecord && !refersToServerRecord) return
         val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
-        for ((entryId, deferred) in deferredUpserts) {
-            if (entryId in staleUpserts && (refersToServerRecord || deferred.optString(SyncQueue.SOBJECT_TYPE) == sobjectType)) {
+        for ((entryId, snapshot) in deferredUpserts) {
+            if (entryId in staleUpserts && (refersToServerRecord || snapshot.optString(SyncQueue.SOBJECT_TYPE) == sobjectType)) {
                 staleUpserts.remove(entryId)
-                blockDestination(target, entryId, deferred, counted = false)
+                // The snapshot taken when the upsert was deferred may predate a remap of its references: use the current row
+                val current = SyncQueue.readEntry(store, entryId) ?: continue
+                blockDestination(target, entryId, current, counted = entryId in rejectedUpserts)
             }
         }
     }

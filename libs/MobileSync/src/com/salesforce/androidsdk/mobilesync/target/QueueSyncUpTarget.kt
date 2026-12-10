@@ -72,7 +72,9 @@ open class QueueSyncUpTarget : SyncUpTarget {
         externalIdFieldName: String? = null,
         idFieldName: String? = null,
         modificationDateFieldName: String? = null
-    ) : super(null, null, idFieldName, modificationDateFieldName, externalIdFieldName)
+    ) : super(null, null, idFieldName, modificationDateFieldName, externalIdFieldName) {
+        requireIdField()
+    }
 
     /**
      * Constructs a QueueSyncUpTarget from its JSON representation (used by [SyncUpTarget.fromJSON]).
@@ -85,6 +87,12 @@ open class QueueSyncUpTarget : SyncUpTarget {
         // The inherited field lists would restrict the fields sent by the base class: never keep them
         createFieldlist = null
         updateFieldlist = null
+        requireIdField()
+    }
+
+    /** The queue write API stores and looks up records under `Id`: replay must use the same field */
+    private fun requireIdField() {
+        require(idFieldName == Constants.ID) { "QueueSyncUpTarget only supports ${Constants.ID} as id field (was $idFieldName)" }
     }
 
     /** @return json representation of target, without the inherited (ignored) field lists */
