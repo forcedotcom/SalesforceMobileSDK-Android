@@ -1122,6 +1122,51 @@ class QueueSyncUpTaskTest {
     }
 
     @Test
+    fun test_givenRowRemovedButCreateStillQueued_whenCreateLocalWithSameId_thenRejected() {
+        manager.createLocal(ACCOUNTS, account("local_x"))
+        val row = findRecord(ACCOUNTS, "local_x")!!
+        store.delete(ACCOUNTS, row.getLong(SmartStore.SOUP_ENTRY_ID))
+
+        try {
+            manager.createLocal(ACCOUNTS, account("local_x"))
+            fail("Expected a MobileSyncException")
+        } catch (e: SyncManager.MobileSyncException) {
+            assertTrue(e.message!!.contains("local_x"))
+        }
+
+        assertEquals(0, count(ACCOUNTS))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenLegacyTempIdInTwoSoupsAndReferenceFromThirdSoup_whenSyncUp_thenCreatesFailSafelyAndReferenceIsKept() {
+        registerRecordSoup(TASKS)
+        manager.createLocal(ACCOUNTS, account("local_x"))
+        manager.createLocal(CONTACTS, contact("local_y"))
+        manager.createLocal(TASKS, JSONObject().put("Id", "local_t").put("WhoId", "local_x").put("attributes", JSONObject().put("type", "Task")))
+        // Simulate data written by an older version, where ids were only unique per soup
+        val entry = queueEntries().getJSONObject(1)
+        entry.put(SyncQueue.RECORD_ID, "local_x")
+        store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+        val contactRow = findRecord(CONTACTS, "local_y")!!
+        contactRow.put("Id", "local_x")
+        store.update(CONTACTS, contactRow, contactRow.getLong(SmartStore.SOUP_ENTRY_ID))
+        client.nextIds.addAll(listOf("001A", "003C", "00TT"))
+
+        val sync = runQueueSync()
+
+        // Which record the Task points to cannot be told: nothing is sent, nothing is rewritten
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(emptyList<String>(), client.requestLines())
+        val entries = queueEntries()
+        assertEquals(3, entries.length())
+        assertEquals("local_x", entries.getJSONObject(2).getJSONObject(SyncQueue.CHANGES).getString("WhoId"))
+        assertEquals(1, entries.getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+        assertEquals(1, entries.getJSONObject(1).getInt(SyncQueue.ATTEMPTS))
+        assertNotNull(findRecord(ACCOUNTS, "local_x"))
+    }
+
+    @Test
     fun test_givenEmptyIdInCreateAnswer_whenSyncUp_thenSyncFailsAndNothingIsConsumed() {
         manager.createLocal(ACCOUNTS, account("local_1"))
         client.responder = { Reply(201, """{"id":"","success":true}""") }
@@ -1930,6 +1975,69 @@ class QueueSyncUpTaskTest {
         assertEquals(listOf(1, 0, 0, 0), (0 until 4).map { entries.getJSONObject(it).optInt(SyncQueue.ATTEMPTS) })
     }
 
+    /**
+     * Nobody owns X when the deferred upsert looks it up (404, cached); a later write gives X to B. The next edit of B
+     * must not go before the upsert (it would be overwritten by it on retry): the destination is looked up again.
+     */
+    @Test
+    fun test_givenDeferredUpsertLookedUpAs404_whenLaterWriteGivesItsExternalIdToRecord_thenNextEditOfThatRecordWaits() {
+        insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Name" to "b"))
+        val parent = "local_p"
+        manager.createLocal(ACCOUNTS, account(parent).put("Name", "x".repeat(300))) // P, rejected
+        manager.createLocal(ACCOUNTS, account("local_u").put("Name", "older").put("ExtId__c", "X").put("ParentId", parent))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "X"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "newer"))
+        var acquired = false
+        client.responder = {
+            when {
+                it.method == RestRequest.RestMethod.GET -> if (acquired) Reply(200, """{"Id":"001B"}""") else Reply(404, "[]")
+                it.method == RestRequest.RestMethod.POST -> Reply(400, "bad")
+                it.method == RestRequest.RestMethod.PATCH -> {
+                    acquired = true
+                    null
+                }
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(
+            listOf(
+                "POST Account",
+                "GET Account/ExtId__c/X?fields=Id",
+                "PATCH Account/001B",
+                "GET Account/ExtId__c/X?fields=Id"
+            ),
+            client.requestLines()
+        )
+        val entries = queueEntries()
+        assertEquals(3, entries.length())
+        assertEquals(
+            listOf("CREATE", "CREATE", "UPDATE"),
+            (0 until 3).map { entries.getJSONObject(it).getString(SyncQueue.KIND) }
+        )
+        assertEquals("newer", entries.getJSONObject(2).getJSONObject(SyncQueue.CHANGES).getString("Name"))
+    }
+
+    @Test
+    fun test_givenRejectedUpdateUnderFifteenCharId_whenNewerUpdateUnderEighteenCharIdInOtherSoup_thenItWaits() {
+        val id15 = "001A00000000001"
+        val id18 = "001A00000000001AAA"
+        insertCleanRecord(ACCOUNTS, id15, "Account")
+        insertCleanRecord(CONTACTS, id18, "Account")
+        manager.updateLocal(ACCOUNTS, id15, JSONObject().put("Name", "older"))
+        manager.updateLocal(CONTACTS, id18, JSONObject().put("Name", "newer"))
+        client.responder = { if (it.method == RestRequest.RestMethod.PATCH) Reply(400, "bad") else null }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PATCH Account/$id15"), client.requestLines())
+        assertEquals(2, queueEntries().length())
+    }
+
     @Test
     fun test_givenLoneRejectedUpsert_whenSyncUp_thenNoLookup() {
         client.responder = { if (it.method == RestRequest.RestMethod.PATCH) Reply(400, "bad") else null }
@@ -2329,6 +2437,7 @@ class QueueSyncUpTaskTest {
         private const val DB_NAME = "queueSyncUpTaskTestDb"
         private const val ACCOUNTS = "accounts"
         private const val CONTACTS = "contacts"
+        private const val TASKS = "tasks"
     }
 
     // endregion

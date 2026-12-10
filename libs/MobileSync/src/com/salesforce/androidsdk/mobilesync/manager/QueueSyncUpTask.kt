@@ -86,8 +86,14 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     /** Number of entries after the one being replayed (a destination lookup is useless when 0) */
     private var remaining = 0
 
-    /** Ids of the blocked records, to also defer the entries that point to them */
+    /** Ids of the blocked records (see [orderKey]), to also defer the entries that point to them */
     private val blockedIds = HashSet<String>()
+
+    /** The deferred upsert CREATEs of this run (entry id to entry): their destination is looked up again after a write */
+    private val deferredUpserts = ArrayList<Pair<Long, JSONObject>>()
+
+    /** Entry ids of [deferredUpserts] whose destination may have changed since it was resolved (a write succeeded) */
+    private val staleUpserts = HashSet<Long>()
 
     private val store: SmartStore
         get() = syncManager.smartStore
@@ -110,6 +116,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             checkIfStopRequested()
             val entry = SyncQueue.readEntry(store, entryId)
             remaining = entryIds.size - i - 1
+            if (entry != null && staleUpserts.isNotEmpty()) refreshDeferredDestinations(target, entry)
             if (entry != null && entry.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name) {
                 if (isDeferred(target, entryId, entry)) {
                     defer(target, entryId, entry)
@@ -138,6 +145,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val soupName = entry.optString(SyncQueue.SOUP_NAME)
         val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
         val recordId = mapId(soupName, entry.optString(SyncQueue.RECORD_ID))
+        val key = orderKey(recordId)
         val kind = entry.optString(SyncQueue.KIND)
         // Deleting a record that never reached the server makes no call: nothing to order
         if (kind == SyncQueue.Kind.DELETE.name && SyncTarget.isLocalId(recordId)) return false
@@ -146,18 +154,18 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             if ((soupName to recordId) in blockedRecords) return true
         } else {
             // A server record is one record whatever the soup that holds a copy of it
-            if ((sobjectType to recordId) in blockedTypedIds || sobjectType in blockedTypes) return true
+            if ((sobjectType to key) in blockedTypedIds || sobjectType in blockedTypes) return true
         }
-        if (entry.optString(SyncQueue.PARENT_REF) in blockedIds) return true
+        if (orderKey(entry.optString(SyncQueue.PARENT_REF)) in blockedIds) return true
         val changes = entry.optJSONObject(SyncQueue.CHANGES)
-        if (changes != null && changes.keys().asSequence().any { (changes.opt(it) as? String) in blockedIds }) return true
+        if (changes != null && changes.keys().asSequence().any { (changes.opt(it) as? String)?.let(::orderKey) in blockedIds }) return true
         // An upsert can land on an existing record that has a blocked entry
         val externalId = if (kind == SyncQueue.Kind.CREATE.name) target.entryUpsertExternalId(entry) else null
         if (externalId != null) {
             if ((sobjectType to externalId) in blockedUpserts) return true
             val destination = resolveDestination(target, entryId, entry, sobjectType, externalId)
             return when (destination.kind) {
-                QueueSyncUpTarget.DestinationKind.FOUND -> (sobjectType to destination.id!!) in blockedTypedIds
+                QueueSyncUpTarget.DestinationKind.FOUND -> (sobjectType to orderKey(destination.id!!)) in blockedTypedIds
                 QueueSyncUpTarget.DestinationKind.NOT_FOUND -> false
                 else -> {
                     blockedTypes.add(sobjectType)
@@ -177,6 +185,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     private fun defer(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject) {
         val soupName = entry.optString(SyncQueue.SOUP_NAME)
         block(target, soupName, mapId(soupName, entry.optString(SyncQueue.RECORD_ID)), entry)
+        if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name && target.entryUpsertExternalId(entry) != null) {
+            deferredUpserts.add(entryId to entry)
+        }
         if (remaining > 0) blockDestination(target, entryId, entry, counted = false)
     }
 
@@ -186,9 +197,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             target.entryUpsertExternalId(entry)?.let { blockedUpserts.add(sobjectType to it) }
         }
         if (recordId.isNotEmpty()) {
-            blockedTypedIds.add(sobjectType to recordId)
+            blockedTypedIds.add(sobjectType to orderKey(recordId))
             blockedRecords.add(soupName to recordId)
-            blockedIds.add(recordId)
+            blockedIds.add(orderKey(recordId))
         }
     }
 
@@ -209,6 +220,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 target.entryUnsupportedExternalIdType(entry)
             kind == SyncQueue.Kind.UPDATE && target.entryImpreciseUpdateProblem(entry) != null ->
                 target.entryImpreciseUpdateProblem(entry)
+            kind == SyncQueue.Kind.CREATE && isAmbiguousReference(soupName, recordId) ->
+                "Local id $recordId is used in several soups and other entries point to it: which record they mean cannot be told"
             !store.hasSoup(soupName) -> "Soup $soupName does not exist"
             recordEntryId == -1L -> "Record $recordId does not exist in $soupName"
             else -> null
@@ -231,7 +244,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         when (result.outcome) {
             Outcome.SUCCESS -> {
                 // Only a write the server accepted (2xx) can move an external id
-                if (result.serverChanged) destinations.clear()
+                if (result.serverChanged) {
+                    destinations.clear()
+                    for ((id, _) in deferredUpserts) staleUpserts.add(id)
+                }
                 onSuccess(target, entryId, entry, kind, soupName, recordId, recordEntryId, result.serverId)
             }
             Outcome.RECORD_ERROR -> recordError(target, entryId, entry, soupName, recordId, recordEntryId, result.error ?: "Unknown error")
@@ -396,6 +412,50 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     }
 
     /**
+     * After a write that succeeded, the record a deferred upsert would land on may have changed (an
+     * external id was given to another record). Before an entry that addresses a server record (or is
+     * an upsert itself) of the same object type is considered, the destination is looked up again, so
+     * that the edit waits when it now targets the destination of the deferred upsert.
+     */
+    @Throws(Exception::class)
+    private fun refreshDeferredDestinations(target: QueueSyncUpTarget, entry: JSONObject) {
+        val soupName = entry.optString(SyncQueue.SOUP_NAME)
+        val recordId = mapId(soupName, entry.optString(SyncQueue.RECORD_ID))
+        val addressesServerRecord = !SyncTarget.isLocalId(recordId) ||
+            (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name && target.entryUpsertExternalId(entry) != null)
+        if (!addressesServerRecord) return
+        val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
+        for ((entryId, deferred) in deferredUpserts) {
+            if (entryId in staleUpserts && deferred.optString(SyncQueue.SOBJECT_TYPE) == sobjectType) {
+                staleUpserts.remove(entryId)
+                blockDestination(target, entryId, deferred, counted = false)
+            }
+        }
+    }
+
+    /**
+     * True when a temp id older versions let two soups share is the target of references: the
+     * `parentRef` or `changes` of a pending entry cannot be attributed to one of the records
+     */
+    @Throws(JSONException::class)
+    private fun isAmbiguousReference(soupName: String, recordId: String): Boolean {
+        if (!SyncTarget.isLocalId(recordId)) return false
+        if (SyncQueue.soupsUsingId(store, null, recordId).size < 2) return false
+        return SyncQueue.findPendingEntriesReferencing(store, recordId).any { other ->
+            other.opt(SyncQueue.PARENT_REF) == recordId ||
+                other.optJSONObject(SyncQueue.CHANGES)?.let { c -> c.keys().asSequence().any { c.opt(it) == recordId } } == true
+        }
+    }
+
+    /**
+     * The id used to compare records for ordering: the 15- and 18-character forms of a server id
+     * are the same record (the 18 characters are the 15 plus a case checksum). Local ids and rows
+     * lookups are not affected.
+     */
+    private fun orderKey(id: String): String =
+        if (id.length == 18 && !SyncTarget.isLocalId(id)) id.substring(0, 15) else id
+
+    /**
      * An upsert CREATE that was rejected or deferred may be meant for an existing record: later entries
      * that address that record (any soup) must not go before it. The destination is resolved by the id
      * lookup: found, its id is blocked; not found, nothing more to block; inconclusive, every later entry
@@ -409,8 +469,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val destination = resolveDestination(target, entryId, entry, sobjectType, externalId, counted)
         when (destination.kind) {
             QueueSyncUpTarget.DestinationKind.FOUND -> {
-                blockedTypedIds.add(sobjectType to destination.id!!)
-                blockedIds.add(destination.id)
+                blockedTypedIds.add(sobjectType to orderKey(destination.id!!))
+                blockedIds.add(orderKey(destination.id))
             }
             QueueSyncUpTarget.DestinationKind.NOT_FOUND -> {}
             else -> blockedTypes.add(sobjectType)

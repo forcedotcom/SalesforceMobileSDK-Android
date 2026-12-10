@@ -196,7 +196,7 @@ object SyncQueue {
                     throw MobileSyncException("A record with id $givenId already exists in $soupName")
                 }
                 // Local ids are used as references between soups: they are unique in the whole store
-                val otherSoup = soupUsingId(store, soupName, givenId)
+                val otherSoup = soupsUsingId(store, soupName, givenId).firstOrNull()
                 if (otherSoup != null) {
                     throw MobileSyncException("The id $givenId is already used in $otherSoup: local ids must be unique in the store")
                 }
@@ -205,7 +205,7 @@ object SyncQueue {
                 // Same rules as for a given id: unused in this soup and in every other soup of the store
                 var candidate = localIdGenerator()
                 while (store.lookupSoupEntryId(soupName, ID_FIELD, candidate) != -1L ||
-                    soupUsingId(store, soupName, candidate) != null
+                    soupsUsingId(store, soupName, candidate).isNotEmpty()
                 ) {
                     candidate = localIdGenerator()
                 }
@@ -222,21 +222,23 @@ object SyncQueue {
     }
 
     /**
-     * Returns the name of a soup other than [soupName] that has a record or a queue entry with the
-     * given id, or null.
+     * Returns the soups, other than [soupName], that have a record or a queue entry with the given
+     * id, plus [soupName] itself when one of its queue entries has it (its row may be gone while the
+     * CREATE is still queued: a replacement would be remapped with the old CREATE). The record of
+     * [soupName] itself is checked by the caller.
      */
-    private fun soupUsingId(store: SmartStore, soupName: String, id: String): String? {
-        val sql = "SELECT {$QUEUE_SOUP:$SOUP_NAME} FROM {$QUEUE_SOUP} " +
-            "WHERE {$QUEUE_SOUP:$RECORD_ID} = '${sqlEscape(id)}' AND {$QUEUE_SOUP:$SOUP_NAME} != '${sqlEscape(soupName)}'"
-        queryAll(store, sql) { row -> row.getString(0) }.firstOrNull()?.let { return it }
+    internal fun soupsUsingId(store: SmartStore, soupName: String?, id: String): List<String> {
+        val result = LinkedHashSet<String>()
+        val sql = "SELECT DISTINCT {$QUEUE_SOUP:$SOUP_NAME} FROM {$QUEUE_SOUP} WHERE {$QUEUE_SOUP:$RECORD_ID} = '${sqlEscape(id)}'"
+        result.addAll(queryAll(store, sql) { row -> row.getString(0) })
         for (other in store.allSoupNames) {
             if (other != soupName && other != QUEUE_SOUP && store.hasIndexForPath(other, ID_FIELD) &&
                 store.lookupSoupEntryId(other, ID_FIELD, id) != -1L
             ) {
-                return other
+                result.add(other)
             }
         }
-        return null
+        return result.toList()
     }
 
     internal fun updateLocal(store: SmartStore, soupName: String, id: String, changes: JSONObject): JSONObject {
