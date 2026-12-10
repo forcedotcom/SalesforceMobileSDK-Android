@@ -74,4 +74,11 @@ public class Features {
     public static final String FEATURE_TOKEN_FORMAT_JWT                = "JT";
     public static final String FEATURE_TOKEN_FORMAT_OPAQUE             = "OT";
     public static final String FEATURE_BEACON                          = "BN";
+
+    // App-registered markers — the SDK never registers these itself. The app calls
+    // SalesforceSDKManager.getInstance().registerUsedAppFeature(...) at startup (global, never persisted).
+    /** App is written in Kotlin. Registered by the Kotlin templates and by apps built with the Mobile SDK skills. */
+    public static final String FEATURE_APP_USES_KOTLIN                 = "KT";
+    /** App was created or modified by a Mobile SDK consumer skill (ios-mobile-sdk, android-mobile-sdk). */
+    public static final String FEATURE_APP_USES_SKILLS                 = "SK";
 }
