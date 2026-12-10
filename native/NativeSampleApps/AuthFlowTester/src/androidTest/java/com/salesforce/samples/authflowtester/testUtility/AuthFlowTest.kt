@@ -29,14 +29,15 @@ package com.salesforce.samples.authflowtester.testUtility
 import android.Manifest
 import android.content.Intent
 import android.os.Build
-import android.view.accessibility.AccessibilityEvent
 import androidx.annotation.VisibleForTesting
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.test.ext.junit.rules.ActivityScenarioRule
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
+import androidx.test.uiautomator.By
 import androidx.test.uiautomator.UiDevice
+import androidx.test.uiautomator.Until
 import com.salesforce.androidsdk.app.Features
 import com.salesforce.androidsdk.accounts.UserAccount
 import com.salesforce.androidsdk.rest.ApiVersionStrings
@@ -57,6 +58,7 @@ import com.salesforce.samples.authflowtester.pageObjects.NativeLoginPageObject
 import com.salesforce.samples.authflowtester.testUtility.KnownAppConfig.CA_OPAQUE
 import com.salesforce.samples.authflowtester.testUtility.KnownLoginHostConfig.ADVANCED_AUTH
 import com.salesforce.samples.authflowtester.testUtility.KnownLoginHostConfig.COMMUNITY_AUTH
+import com.salesforce.samples.authflowtester.testUtility.KnownLoginHostConfig.NATIVE_LOGIN
 import com.salesforce.samples.authflowtester.testUtility.KnownLoginHostConfig.REGULAR_AUTH
 import com.salesforce.samples.authflowtester.testUtility.ScopeSelection.EMPTY
 import org.junit.After
@@ -69,7 +71,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.TimeoutException
 
 /**
  * Total polling window after submitting credentials we expect to be
@@ -81,6 +82,7 @@ import java.util.concurrent.TimeoutException
 private const val LOGIN_FAILURE_SETTLE_MS: Long = 5_000
 private const val DPOP_BINDING_ERROR = "missing required dpop_jkt for code binding"
 private const val DPOP_BINDING_ERROR_TIMEOUT_MS: Long = 60_000
+private const val CHROME_PACKAGE = "com.android.chrome"
 
 private const val POLL_INTERVAL_MS: Long = 500
 
@@ -123,16 +125,30 @@ abstract class AuthFlowTest {
     val app = AuthFlowTesterPageObject(composeTestRule)
 
     val user: KnownUserConfig by lazy {
-        val minSdk = InstrumentationRegistry.getInstrumentation().targetContext
-            .applicationInfo.minSdkVersion
-        val userNumber = (Build.VERSION.SDK_INT - minSdk) % KnownUserConfig.entries.toTypedArray().count()
-        KnownUserConfig.entries[userNumber]
+        userConfigForApiLevel(REGULAR_AUTH)
     }
 
     // For MultiUser tests
     val otherUser: KnownUserConfig by lazy {
-        val userNumber = (user.ordinal + 1) % KnownUserConfig.entries.toTypedArray().count()
-        KnownUserConfig.entries[userNumber]
+        testConfig.otherUserConfig(REGULAR_AUTH, user)
+    }
+
+    protected fun userConfigForApiLevel(knownLoginHostConfig: KnownLoginHostConfig): KnownUserConfig {
+        val arguments = InstrumentationRegistry.getArguments()
+        if (arguments.getString("singleApiPrRun") == "true") {
+            return testConfig.userConfigForSingleApiPrGroup(
+                knownLoginHostConfig = knownLoginHostConfig,
+                testGroup = arguments.getString("uiTestGroup")
+                    ?: throw IllegalStateException("singleApiPrRun requires the uiTestGroup instrumentation argument."),
+            )
+        }
+        val minSdk = InstrumentationRegistry.getInstrumentation().targetContext
+            .applicationInfo.minSdkVersion
+        return testConfig.userConfigForApiLevel(
+            knownLoginHostConfig = knownLoginHostConfig,
+            apiLevel = Build.VERSION.SDK_INT,
+            minSdk = minSdk,
+        )
     }
 
     /**
@@ -516,9 +532,10 @@ abstract class AuthFlowTest {
             useWelcomeDiscovery -> Features.FEATURE_LOGIN_SERVER_WELCOME_DISCOVERY
             // Pool server (login.salesforce.com, login.*.salesforce.com) registers L1, not L4.
             useLoginPoolHost -> Features.FEATURE_LOGIN_SERVER_PRODUCTION
-            // community_auth is a *.my.site.com Experience Cloud site, not a *.my.salesforce.com
-            // My Domain host, so the SDK classifies it L5 (Other) rather than L4 (My Domain).
-            knownLoginHostConfig == COMMUNITY_AUTH -> Features.FEATURE_LOGIN_SERVER_OTHER
+            // Experience Cloud endpoints are *.my.site.com, not *.my.salesforce.com My Domains,
+            // so the SDK classifies both community and Native Login hosts as L5 (Other).
+            knownLoginHostConfig == COMMUNITY_AUTH || knownLoginHostConfig == NATIVE_LOGIN ->
+                Features.FEATURE_LOGIN_SERVER_OTHER
             else -> Features.FEATURE_LOGIN_SERVER_MY_DOMAIN
         }
         val expectedAMarker = when {
@@ -610,9 +627,10 @@ abstract class AuthFlowTest {
         val expectedBMarker = if (shouldHaveBW) Features.FEATURE_BROWSER_LOGIN_FORCE_FLAG else null
         val expectedLMarker = when {
             usesWelcomeDiscovery -> Features.FEATURE_LOGIN_SERVER_WELCOME_DISCOVERY
-            // community_auth is a *.my.site.com Experience Cloud site, not a *.my.salesforce.com
-            // My Domain host, so the SDK classifies it L5 (Other) rather than L4 (My Domain).
-            knownLoginHostConfig == COMMUNITY_AUTH -> Features.FEATURE_LOGIN_SERVER_OTHER
+            // Experience Cloud endpoints are *.my.site.com, not *.my.salesforce.com My Domains,
+            // so the SDK classifies both community and Native Login hosts as L5 (Other).
+            knownLoginHostConfig == COMMUNITY_AUTH || knownLoginHostConfig == NATIVE_LOGIN ->
+                Features.FEATURE_LOGIN_SERVER_OTHER
             else -> Features.FEATURE_LOGIN_SERVER_MY_DOMAIN
         }
         val expectedAMarker = when {
@@ -707,7 +725,7 @@ abstract class AuthFlowTest {
     fun loginNativeAndValidate(
         app: AppConfig,
         useDPoP: Boolean,
-        setup: NativeLoginSetup = testConfig.nativeLoginSetup(),
+        setup: NativeLoginSetup = testConfig.nativeLoginSetup(userConfigForApiLevel(KnownLoginHostConfig.NATIVE_LOGIN)),
         isMultiUser: Boolean = false,
         validateApi: Boolean = true,
     ) {
@@ -733,13 +751,13 @@ abstract class AuthFlowTest {
         expectedRtMarkerByUsername[username] = SalesforceSDKManager.getInstance()
             .userAccountManager.currentUser?.lastTokenRotationTime?.isNotBlank() == true
         this.app.validateUser(
-            COMMUNITY_AUTH,
-            KnownUserConfig.FIRST,
+            KnownLoginHostConfig.NATIVE_LOGIN,
+            setup.knownUserConfig,
             isMultiUser = isMultiUser,
             expectAdvancedAuth = false,
             isDpop = useDPoP,
             expectedBMarker = null,
-            // The SDK classifies the Native Login URL; the community_auth *.my.site.com site is L5.
+            // The SDK classifies the Native Login Experience Cloud URL as L5.
             expectedLMarker = Features.FEATURE_LOGIN_SERVER_OTHER,
             expectedAMarker = Features.FEATURE_AUTH_TYPE_NATIVE,
             isJwt = app.issuesJwt,
@@ -777,7 +795,7 @@ abstract class AuthFlowTest {
     fun loginNativeExpectingRejection(
         app: AppConfig,
         useDPoP: Boolean,
-        setup: NativeLoginSetup = testConfig.nativeLoginSetup(),
+        setup: NativeLoginSetup = testConfig.nativeLoginSetup(userConfigForApiLevel(KnownLoginHostConfig.NATIVE_LOGIN)),
     ): NativeLoginRejection {
         configureNativeLogin(setup, app, useDPoP)
         val userCountBefore = SalesforceSDKManager.getInstance().userAccountManager.authenticatedUsers?.size ?: 0
@@ -955,28 +973,21 @@ abstract class AuthFlowTest {
                 }
             }
         }
+        submitCredentials.run()
         if (expectDPoPBindingError) {
-            // Toasts are not in the view hierarchy; their text arrives as a notification-state
-            // accessibility event. executeAndWaitForEvent sees events from the start of the
-            // submission without replacing UiAutomator's own accessibility listener.
-            try {
-                InstrumentationRegistry.getInstrumentation().uiAutomation.executeAndWaitForEvent(
-                    submitCredentials,
-                    { event ->
-                        event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
-                            event.text.any { it.contains(DPOP_BINDING_ERROR) }
-                    },
+            // The server rejects the unbound /authorize request itself and renders the error
+            // (query-string encoded) as page content in the Custom Tab rather than redirecting
+            // back to the app, so the SDK never sees it and no toast is shown.
+            val encodedError = DPOP_BINDING_ERROR.replace(" ", "%20")
+            assert(
+                UiDevice.getInstance(InstrumentationRegistry.getInstrumentation()).wait(
+                    Until.hasObject(By.pkg(CHROME_PACKAGE).textContains(encodedError)),
                     DPOP_BINDING_ERROR_TIMEOUT_MS,
                 )
-            } catch (e: TimeoutException) {
-                throw AssertionError(
-                    "Expected the SDK to show the DPoP binding error ($DPOP_BINDING_ERROR) after a " +
-                        "rejected unbound login",
-                    e,
-                )
+            ) {
+                "Expected the Custom Tab to show the DPoP binding error ($encodedError) after a " +
+                    "rejected unbound login"
             }
-        } else {
-            submitCredentials.run()
         }
 
         val deadline = System.currentTimeMillis() + LOGIN_FAILURE_SETTLE_MS
@@ -1204,9 +1215,10 @@ abstract class AuthFlowTest {
         }
         val expectedLMarker = when {
             useLoginPoolHost -> Features.FEATURE_LOGIN_SERVER_PRODUCTION
-            // community_auth is a *.my.site.com Experience Cloud site, not a *.my.salesforce.com
-            // My Domain host, so the SDK classifies it L5 (Other) rather than L4 (My Domain).
-            knownLoginHostConfig == COMMUNITY_AUTH -> Features.FEATURE_LOGIN_SERVER_OTHER
+            // Experience Cloud endpoints are *.my.site.com, not *.my.salesforce.com My Domains,
+            // so the SDK classifies both community and Native Login hosts as L5 (Other).
+            knownLoginHostConfig == COMMUNITY_AUTH || knownLoginHostConfig == NATIVE_LOGIN ->
+                Features.FEATURE_LOGIN_SERVER_OTHER
             else -> Features.FEATURE_LOGIN_SERVER_MY_DOMAIN
         }
         app.validateUserAgent(
