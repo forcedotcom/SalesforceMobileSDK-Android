@@ -72,11 +72,50 @@ abstract public class SyncManagerTestCase extends ManagerTestCase {
     protected static final String CONTACTS_SOUP = "contacts";
     protected static final String ACCOUNT_ID = "AccountId";
 
+    /** Server records to delete in tearDown, by name: "<sObjectType>|<nameField>" -> names */
+    private final Map<String, Set<String>> namesToDeleteOnServer = new HashMap<>();
+
     @Override
     public void tearDown() throws Exception {
-        deleteSyncs();
-        deleteGlobalSyncs();
-        super.tearDown();
+        try {
+            deleteRegisteredNamesOnServer();
+        } finally {
+            deleteSyncs();
+            deleteGlobalSyncs();
+            super.tearDown();
+        }
+    }
+
+    /**
+     * Register names of records a test is about to create on the server (typically through a sync up).
+     * All server records with these names are deleted in tearDown, whatever the outcome of the test
+     * (and including duplicates that a bug could have created, which local ids cannot identify).
+     * Call it BEFORE the sync up.
+     */
+    protected void deleteOnServerInTearDown(String sObjectType, String nameField, String... names) {
+        final String key = sObjectType + "|" + nameField;
+        if (!namesToDeleteOnServer.containsKey(key)) namesToDeleteOnServer.put(key, new HashSet<String>());
+        namesToDeleteOnServer.get(key).addAll(Arrays.asList(names));
+    }
+
+    private void deleteRegisteredNamesOnServer() throws Exception {
+        for (Map.Entry<String, Set<String>> entry : namesToDeleteOnServer.entrySet()) {
+            final String[] typeAndField = entry.getKey().split("\\|");
+            final String quotedNames = TextUtils.join(",", wrapInQuotes(entry.getValue()));
+            final String soql = String.format("SELECT %s FROM %s WHERE %s IN (%s)", Constants.ID, typeAndField[0], typeAndField[1], quotedNames);
+            final RestResponse response = restClient.sendSync(RestRequest.getRequestForQuery(ApiVersionStrings.getVersionNumber(targetContext), soql));
+            final JSONArray records = response.asJSONObject().getJSONArray(RECORDS);
+            final Set<String> ids = new HashSet<>();
+            for (int i = 0; i < records.length(); i++) ids.add(records.getJSONObject(i).getString(Constants.ID));
+            if (!ids.isEmpty()) deleteRecordsByIdOnServer(ids, typeAndField[0]);
+        }
+        namesToDeleteOnServer.clear();
+    }
+
+    private static java.util.List<String> wrapInQuotes(Collection<String> names) {
+        final java.util.List<String> quoted = new java.util.ArrayList<>();
+        for (String name : names) quoted.add("'" + name.replace("'", "\\'") + "'");
+        return quoted;
     }
 
     /**

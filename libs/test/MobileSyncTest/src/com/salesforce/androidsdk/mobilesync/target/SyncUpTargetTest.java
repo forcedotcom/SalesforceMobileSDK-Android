@@ -639,7 +639,11 @@ public class SyncUpTargetTest extends SyncManagerTestCase {
         deleteRecordsByIdOnServer(new HashSet<String>(Arrays.asList(remotelyDeletedId)), Constants.ACCOUNT);
 
         // Create an account locally
+        // Server cleanup of the created and of the re-created account does not depend on the assertions
+        // below (by name, so it also removes duplicates); the deleted id is not cleaned up by tearDown
         String createdName = createRecordName(Constants.ACCOUNT);
+        idToFields.remove(remotelyDeletedId);
+        deleteOnServerInTearDown(Constants.ACCOUNT, Constants.NAME, createdName, remotelyDeletedName);
         createAccountsLocally(new String[]{createdName});
 
         // Sync up
@@ -659,11 +663,6 @@ public class SyncUpTargetTest extends SyncManagerTestCase {
         checkDbStateFlags(idToFieldsRecreated.keySet(), false, false, false, ACCOUNTS_SOUP);
         checkServer(idToFieldsRecreated, Constants.ACCOUNT);
         checkServerCountByName(Constants.ACCOUNT, Constants.NAME, remotelyDeletedName, 1);
-
-        // Adding to idToFields so that they get deleted in tearDown
-        idToFields.remove(remotelyDeletedId);
-        idToFields.putAll(idToFieldsCreated);
-        idToFields.putAll(idToFieldsRecreated);
     }
 
     /**

@@ -822,6 +822,8 @@ public class ParentChildrenSyncTest extends ParentChildrenSyncTestCase {
         final Map<String, String> contactIdToName = createRecordsOnServer(1, Constants.CONTACT);
         String contactId = contactIdToName.keySet().toArray(new String[0])[0];
         String contactName = contactIdToName.get(contactId);
+        // Server cleanup does not depend on the assertions below (it also removes duplicates)
+        deleteOnServerInTearDown(Constants.CONTACT, Constants.LAST_NAME, contactName);
 
         // Sync down remote contact
         final SyncDownTarget contactSyncDownTarget = new SoqlSyncDownTarget("SELECT Id, LastName, LastModifiedDate FROM Contact WHERE Id = '" + contactId + "'");
@@ -829,6 +831,7 @@ public class ParentChildrenSyncTest extends ParentChildrenSyncTestCase {
 
         // Create account locally and make the contact its child
         String accountName = createRecordName(Constants.ACCOUNT);
+        deleteOnServerInTearDown(Constants.ACCOUNT, Constants.NAME, accountName);
         JSONObject[] localAccounts = createAccountsLocally(new String[]{accountName});
         String localAccountId = localAccounts[0].getString(Constants.ID);
         Map<String, Object> fieldsLocallyUpdated = new HashMap<>();
@@ -857,10 +860,6 @@ public class ParentChildrenSyncTest extends ParentChildrenSyncTestCase {
         checkServerCountByName(Constants.CONTACT, Constants.LAST_NAME, contactName, 1);
         Map<String, Map<String, Object>> contactIdToFields = getIdToFieldsByName(CONTACTS_SOUP, new String[]{Constants.LAST_NAME, ACCOUNT_ID}, Constants.LAST_NAME, new String[]{contactName});
         Assert.assertEquals("Wrong accountId in db", accountId, contactIdToFields.get(newContactId).get(ACCOUNT_ID));
-
-        // Cleanup
-        deleteRecordsByIdOnServer(new HashSet<>(Arrays.asList(accountId)), Constants.ACCOUNT);
-        deleteRecordsByIdOnServer(new HashSet<>(Arrays.asList(newContactId)), Constants.CONTACT);
     }
 
     /**
