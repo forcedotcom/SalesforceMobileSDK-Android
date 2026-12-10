@@ -619,6 +619,53 @@ public class SyncUpTargetTest extends SyncManagerTestCase {
     }
 
     /**
+     * Sync down the test accounts, update one locally and delete it on the server (it will need to be recreated, i.e. a re-run),
+     * create another account locally (which is synced up successfully in the first pass),
+     * sync up with merge mode OVERWRITE,
+     * check that the locally created account was created exactly once (no duplicate from the re-run)
+     */
+    @Test
+    public void testSyncUpWithLocallyUpdatedRemotelyDeletedRecordFollowedByLocallyCreatedRecord() throws Exception {
+        // First sync down
+        trySyncDown(MergeMode.OVERWRITE);
+
+        // Update one entry locally and delete it on server
+        // NB: it was synced down so it comes before the locally created record in the sync up order
+        String[] allIds = idToFields.keySet().toArray(new String[0]);
+        Arrays.sort(allIds);
+        String remotelyDeletedId = allIds[0];
+        Map<String, Map<String, Object>> idToFieldsLocallyUpdated = makeLocalChanges(idToFields, ACCOUNTS_SOUP, new String[]{remotelyDeletedId});
+        String remotelyDeletedName = (String) idToFieldsLocallyUpdated.get(remotelyDeletedId).get(Constants.NAME);
+        deleteRecordsByIdOnServer(new HashSet<String>(Arrays.asList(remotelyDeletedId)), Constants.ACCOUNT);
+
+        // Create an account locally
+        // Server cleanup of the created and of the re-created account does not depend on the assertions
+        // below (by name, so it also removes duplicates); the deleted id is not cleaned up by tearDown
+        String createdName = createRecordName(Constants.ACCOUNT);
+        idToFields.remove(remotelyDeletedId);
+        deleteOnServerInTearDown(Constants.ACCOUNT, Constants.NAME, createdName, remotelyDeletedName);
+        createAccountsLocally(new String[]{createdName});
+
+        // Sync up
+        trySyncUp(2, MergeMode.OVERWRITE);
+
+        // Locally created account should have a server id, not be dirty and be there only once
+        Map<String, Map<String, Object>> idToFieldsCreated = getIdToFieldsByName(ACCOUNTS_SOUP, new String[]{Constants.NAME, Constants.DESCRIPTION}, Constants.NAME, new String[]{createdName});
+        Assert.assertEquals("Locally created account should be in db exactly once", 1, idToFieldsCreated.size());
+        checkDbStateFlags(idToFieldsCreated.keySet(), false, false, false, ACCOUNTS_SOUP);
+        checkServer(idToFieldsCreated, Constants.ACCOUNT);
+        checkServerCountByName(Constants.ACCOUNT, Constants.NAME, createdName, 1);
+
+        // Remotely deleted account should have been recreated with a new id
+        Map<String, Map<String, Object>> idToFieldsRecreated = getIdToFieldsByName(ACCOUNTS_SOUP, new String[]{Constants.NAME, Constants.DESCRIPTION}, Constants.NAME, new String[]{remotelyDeletedName});
+        Assert.assertEquals("Remotely deleted account should be in db exactly once", 1, idToFieldsRecreated.size());
+        Assert.assertFalse("Remotely deleted account should have a new id", idToFieldsRecreated.containsKey(remotelyDeletedId));
+        checkDbStateFlags(idToFieldsRecreated.keySet(), false, false, false, ACCOUNTS_SOUP);
+        checkServer(idToFieldsRecreated, Constants.ACCOUNT);
+        checkServerCountByName(Constants.ACCOUNT, Constants.NAME, remotelyDeletedName, 1);
+    }
+
+    /**
      * Sync down the test accounts, modify a few, create accounts locally, sync up specifying different create and update field list,
      * check smartstore and server afterwards
      */
