@@ -1979,6 +1979,45 @@ class QueueSyncUpTaskTest {
      * Nobody owns X when the deferred upsert looks it up (404, cached); a later write gives X to B. The next edit of B
      * must not go before the upsert (it would be overwritten by it on retry): the destination is looked up again.
      */
+    /** A stale deferred upsert may now resolve to record B: a create of another object type that refers to B must wait too. */
+    @Test
+    fun test_givenStaleDeferredUpsert_whenCreateOfOtherTypeReferencesItsNewDestination_thenCreateWaits() {
+        registerRecordSoup(TASKS)
+        val b = "001A00000000002AAA"
+        insertCleanRecord(ACCOUNTS, b, "Account", mapOf("Name" to "b"))
+        val parent = "local_p"
+        manager.createLocal(ACCOUNTS, account(parent).put("Name", "x".repeat(300))) // P, rejected
+        manager.createLocal(ACCOUNTS, account("local_u").put("Name", "older").put("ExtId__c", "X").put("ParentId", parent))
+        manager.updateLocal(ACCOUNTS, b, JSONObject().put("ExtId__c", "X"))
+        manager.createLocal(TASKS, JSONObject().put("WhoId", b).put("attributes", JSONObject().put("type", "Task")))
+        var acquired = false
+        client.responder = {
+            when {
+                it.method == RestRequest.RestMethod.GET -> if (acquired) Reply(200, """{"Id":"$b"}""") else Reply(404, "[]")
+                it.method == RestRequest.RestMethod.POST -> Reply(400, "bad")
+                it.method == RestRequest.RestMethod.PATCH -> {
+                    acquired = true
+                    null
+                }
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(
+            listOf(
+                "POST Account",
+                "GET Account/ExtId__c/X?fields=Id",
+                "PATCH Account/$b",
+                "GET Account/ExtId__c/X?fields=Id"
+            ),
+            client.requestLines()
+        )
+        assertEquals(3, queueEntries().length())
+    }
+
     @Test
     fun test_givenDeferredUpsertLookedUpAs404_whenLaterWriteGivesItsExternalIdToRecord_thenNextEditOfThatRecordWaits() {
         insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Name" to "b"))

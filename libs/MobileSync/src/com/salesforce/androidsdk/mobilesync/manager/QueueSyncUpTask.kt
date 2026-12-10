@@ -423,14 +423,26 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val recordId = mapId(soupName, entry.optString(SyncQueue.RECORD_ID))
         val addressesServerRecord = !SyncTarget.isLocalId(recordId) ||
             (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name && target.entryUpsertExternalId(entry) != null)
-        if (!addressesServerRecord) return
+        // An entry of any type may refer to the record the upsert now resolves to (parentRef or a value in changes)
+        val refersToServerRecord = refersToServerId(entry)
+        if (!addressesServerRecord && !refersToServerRecord) return
         val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
         for ((entryId, deferred) in deferredUpserts) {
-            if (entryId in staleUpserts && deferred.optString(SyncQueue.SOBJECT_TYPE) == sobjectType) {
+            if (entryId in staleUpserts && (refersToServerRecord || deferred.optString(SyncQueue.SOBJECT_TYPE) == sobjectType)) {
                 staleUpserts.remove(entryId)
                 blockDestination(target, entryId, deferred, counted = false)
             }
         }
+    }
+
+    /** Whether the parentRef or a string value of the changes of [entry] looks like a server id (15 or 18 alphanumerics, not a local id). */
+    private fun refersToServerId(entry: JSONObject): Boolean {
+        fun isServerId(value: String?) =
+            value != null && (value.length == 15 || value.length == 18) && !SyncTarget.isLocalId(value) &&
+                value.all { it.code < 128 && it.isLetterOrDigit() }
+        if (isServerId(entry.optString(SyncQueue.PARENT_REF, null))) return true
+        val changes = entry.optJSONObject(SyncQueue.CHANGES) ?: return false
+        return changes.keys().asSequence().any { isServerId(changes.opt(it) as? String) }
     }
 
     /**
