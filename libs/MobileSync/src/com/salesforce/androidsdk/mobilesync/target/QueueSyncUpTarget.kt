@@ -290,22 +290,28 @@ open class QueueSyncUpTarget : SyncUpTarget {
     /** Gets the id of the record with the given external id (`GET /sobjects/<type>/<field>/<value>?fields=Id`) */
     private fun lookupServerId(syncManager: SyncManager, sobjectType: String, externalId: String): ReplayResult {
         val request = lookupRequest(syncManager, sobjectType, externalId)
-        val response = try {
-            syncManager.sendSyncWithMobileSyncUserAgent(request)
+        // The upsert was accepted (204): whatever goes wrong from here on (send, status, body read or decode,
+        // missing id), the write is not rejected, so the failure keeps `accepted`
+        return try {
+            val response = syncManager.sendSyncWithMobileSyncUserAgent(request)
+            if (!response.isSuccess) {
+                // Stopping the sync keeps the entry (and later ones, a DELETE for instance) for a retry.
+                lastError = response.asString()
+                ReplayResult(
+                    Outcome.TRANSPORT_ERROR,
+                    error = "Upsert accepted but the record could not be looked up (HTTP ${response.statusCode}): ${lastError ?: ""}",
+                    accepted = true
+                )
+            } else {
+                serverIdResult(response.asJSONObject().opt(Constants.ID), "looking up").let {
+                    if (it.outcome == Outcome.SUCCESS) it else ReplayResult(it.outcome, error = it.error, accepted = true)
+                }
+            }
         } catch (e: IOException) {
-            return ReplayResult(Outcome.TRANSPORT_ERROR, error = e.message ?: e.toString(), accepted = true)
+            ReplayResult(Outcome.TRANSPORT_ERROR, error = e.message ?: e.toString(), accepted = true)
+        } catch (e: JSONException) {
+            ReplayResult(Outcome.TRANSPORT_ERROR, error = "Upsert accepted but the lookup answer is unusable: ${e.message}", accepted = true)
         }
-        if (!response.isSuccess) {
-            // The upsert was accepted (204) but its record cannot be identified: this is not a rejection of
-            // the write. Stopping the sync keeps the entry (and later ones, a DELETE for instance) for a retry.
-            lastError = response.asString()
-            return ReplayResult(
-                Outcome.TRANSPORT_ERROR,
-                error = "Upsert accepted but the record could not be looked up (HTTP ${response.statusCode}): ${lastError ?: ""}",
-                accepted = true
-            )
-        }
-        return serverIdResult(response.asJSONObject().opt(Constants.ID), "looking up")
     }
 
     private fun lookupRequest(syncManager: SyncManager, sobjectType: String, externalId: String) =

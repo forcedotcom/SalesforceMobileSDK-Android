@@ -70,7 +70,11 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     /** (object type, id) of the blocked records: what an upsert lookup is compared with */
     private val blockedTypedIds = HashSet<Pair<String, String>>()
 
-    /** (object type, external id value) of the blocked upsert CREATEs, which have no server id to compare */
+    /**
+     * (object type, lowercased external id value) of the blocked upsert CREATEs, which have no server id to
+     * compare. Lowercased since an external id field may match case-insensitively (`Acme` and `ACME` are one
+     * key): on a case-sensitive field this only defers a little more, never reorders writes.
+     */
     private val blockedUpserts = HashSet<Pair<String, String>>()
 
     /**
@@ -168,7 +172,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         // An upsert can land on an existing record that has a blocked entry
         val externalId = if (kind == SyncQueue.Kind.CREATE.name) target.entryUpsertExternalId(entry) else null
         if (externalId != null) {
-            if ((sobjectType to externalId) in blockedUpserts) return true
+            if ((sobjectType to externalId.lowercase()) in blockedUpserts) return true
             val destination = resolveDestination(target, entryId, entry, sobjectType, externalId)
             return when (destination.kind) {
                 QueueSyncUpTarget.DestinationKind.FOUND -> (sobjectType to orderKey(destination.id!!)) in blockedTypedIds
@@ -205,7 +209,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     private fun block(target: QueueSyncUpTarget, soupName: String, recordId: String, entry: JSONObject) {
         val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
         if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name) {
-            target.entryUpsertExternalId(entry)?.let { blockedUpserts.add(sobjectType to it) }
+            target.entryUpsertExternalId(entry)?.let { blockedUpserts.add(sobjectType to it.lowercase()) }
         }
         if (recordId.isNotEmpty()) {
             blockedTypedIds.add(sobjectType to orderKey(recordId))

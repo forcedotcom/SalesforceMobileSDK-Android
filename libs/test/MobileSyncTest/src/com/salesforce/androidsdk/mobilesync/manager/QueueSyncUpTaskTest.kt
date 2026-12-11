@@ -2413,6 +2413,56 @@ class QueueSyncUpTaskTest {
     }
 
     @Test
+    fun test_givenRejectedUpsertWithMissingDestination_whenLaterUpsertDiffersByCase_thenItWaits() {
+        manager.createLocal(ACCOUNTS, account("local_a").put("ExtId__c", "Acme"))
+        manager.createLocal(ACCOUNTS, account("local_b").put("ExtId__c", "ACME"))
+        client.responder = {
+            when {
+                it.method == RestRequest.RestMethod.GET -> Reply(404, "[]")
+                it.path.endsWith("Acme") -> Reply(400, "bad")
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        // A newer write on "ACME" must not create the record that the older "Acme" write would later overwrite
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(0, client.requests.count { it.path.endsWith("ACME") && it.method == RestRequest.RestMethod.PATCH })
+        assertEquals(2, queueEntries().length())
+    }
+
+    private fun assertAcceptedSurvivesNextRejection(lookupReply: Reply) {
+        manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
+        manager.deleteLocal(ACCOUNTS, "local_1")
+        client.responder = {
+            if (it.method == RestRequest.RestMethod.PATCH) Reply(204, "") else lookupReply
+        }
+        assertEquals(SyncState.Status.FAILED, runQueueSync(QueueSyncUpTarget("ExtId__c")).status)
+        assertTrue(queueEntries().getJSONObject(0).optBoolean(SyncQueue.ACCEPTED_UNRESOLVED))
+
+        client.requests.clear()
+        client.responder = {
+            if (it.method == RestRequest.RestMethod.PATCH) Reply(400, "bad") else Reply(404, "not found")
+        }
+        assertEquals(SyncState.Status.DONE, runQueueSync(QueueSyncUpTarget("ExtId__c")).status)
+        assertEquals(2, queueEntries().length())
+        assertEquals(0, client.requests.count { it.method == RestRequest.RestMethod.DELETE })
+    }
+
+    @Test
+    fun test_givenAcceptedUpsertAndLookupBodyIsNotJson_whenRejectedNextRun_thenDeleteIntentSurvives() =
+        assertAcceptedSurvivesNextRejection(Reply(200, "not json"))
+
+    @Test
+    fun test_givenAcceptedUpsertAndLookupHasNoId_whenRejectedNextRun_thenDeleteIntentSurvives() =
+        assertAcceptedSurvivesNextRejection(Reply(200, "{}"))
+
+    @Test
+    fun test_givenAcceptedUpsertAndLookupHasBlankId_whenRejectedNextRun_thenDeleteIntentSurvives() =
+        assertAcceptedSurvivesNextRejection(Reply(200, """{"Id":" "}"""))
+
+    @Test
     fun test_givenGeneratedIdCollidesWithAnotherSoup_whenCreateLocal_thenGenerationRetries() {
         manager.createLocal(ACCOUNTS, account("local_dup"))
         val ids = ArrayDeque(listOf("local_dup", "local_ok"))
