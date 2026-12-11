@@ -67,6 +67,9 @@ object SyncQueue {
     /** Set on a CREATE whose external id value was a local id when it was written: it stays a plain create after the id is remapped */
     const val PLAIN_CREATE = "plainCreate"
 
+    /** Set on a CREATE whose upsert the server accepted (204) without the record being identified: a DELETE of the record must not discard it as "never sent" */
+    const val ACCEPTED_UNRESOLVED = "acceptedUnresolved"
+
     /** Reserved, never written by the write API yet */
     const val BASE = "base"
     const val STATUS = "status"
@@ -331,6 +334,16 @@ object SyncQueue {
             "AND {$QUEUE_SOUP:$RECORD_ID} = '${sqlEscape(recordId)}' " +
             "AND {$QUEUE_SOUP:$SEQUENCE} > $sequence ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
         return queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }
+    }
+
+    /** Points the entries (any status) of the record [fromId] of the soup to [toId]: only their `recordId` changes */
+    @Throws(JSONException::class)
+    internal fun renameRecordId(store: SmartStore, soupName: String, fromId: String, toId: String) {
+        for (e in entriesAfter(store, soupName, fromId, -1)) {
+            e.put(RECORD_ID, toId)
+            store.update(QUEUE_SOUP, e, e.getLong(SmartStore.SOUP_ENTRY_ID))
+                ?: throw IllegalStateException("Failed to update queue entry")
+        }
     }
 
     /** Deletes every entry (any status) for the record */

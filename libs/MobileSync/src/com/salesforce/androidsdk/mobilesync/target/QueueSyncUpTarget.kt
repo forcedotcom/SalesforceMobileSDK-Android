@@ -121,12 +121,14 @@ open class QueueSyncUpTarget : SyncUpTarget {
      * @property serverId For a successful CREATE, the id given by the server
      * @property error For a failure, the error body returned by the server
      * @property serverChanged True if the server accepted a write (2xx); false for a DELETE answered 404 or a failure
+     * @property accepted True for a failure that happened after the server accepted an upsert (its record could not be identified)
      */
     internal class ReplayResult(
         val outcome: Outcome,
         val serverId: String? = null,
         val error: String? = null,
-        val serverChanged: Boolean = outcome == Outcome.SUCCESS
+        val serverChanged: Boolean = outcome == Outcome.SUCCESS,
+        val accepted: Boolean = false
     )
 
     /**
@@ -288,14 +290,19 @@ open class QueueSyncUpTarget : SyncUpTarget {
     /** Gets the id of the record with the given external id (`GET /sobjects/<type>/<field>/<value>?fields=Id`) */
     private fun lookupServerId(syncManager: SyncManager, sobjectType: String, externalId: String): ReplayResult {
         val request = lookupRequest(syncManager, sobjectType, externalId)
-        val response = syncManager.sendSyncWithMobileSyncUserAgent(request)
+        val response = try {
+            syncManager.sendSyncWithMobileSyncUserAgent(request)
+        } catch (e: IOException) {
+            return ReplayResult(Outcome.TRANSPORT_ERROR, error = e.message ?: e.toString(), accepted = true)
+        }
         if (!response.isSuccess) {
             // The upsert was accepted (204) but its record cannot be identified: this is not a rejection of
             // the write. Stopping the sync keeps the entry (and later ones, a DELETE for instance) for a retry.
             lastError = response.asString()
             return ReplayResult(
                 Outcome.TRANSPORT_ERROR,
-                error = "Upsert accepted but the record could not be looked up (HTTP ${response.statusCode}): ${lastError ?: ""}"
+                error = "Upsert accepted but the record could not be looked up (HTTP ${response.statusCode}): ${lastError ?: ""}",
+                accepted = true
             )
         }
         return serverIdResult(response.asJSONObject().opt(Constants.ID), "looking up")

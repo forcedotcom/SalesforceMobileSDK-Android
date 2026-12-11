@@ -151,7 +151,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val key = orderKey(recordId)
         val kind = entry.optString(SyncQueue.KIND)
         // Deleting a record that never reached the server makes no call: nothing to order
-        if (kind == SyncQueue.Kind.DELETE.name && SyncTarget.isLocalId(recordId)) return false
+        // (unless the server accepted an upsert of it that could not be resolved: the record may exist there)
+        if (kind == SyncQueue.Kind.DELETE.name && SyncTarget.isLocalId(recordId)) {
+            return (soupName to recordId) in blockedRecords && hasAcceptedUnresolvedCreate(soupName, recordId)
+        }
         if (SyncTarget.isLocalId(recordId)) {
             // Local ids are unique in the store: the soup tells nothing more
             if ((soupName to recordId) in blockedRecords) return true
@@ -178,6 +181,11 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         }
         return false
     }
+
+    private fun hasAcceptedUnresolvedCreate(soupName: String, recordId: String): Boolean =
+        SyncQueue.entriesAfter(store, soupName, recordId, -1).any {
+            it.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name && it.optBoolean(SyncQueue.ACCEPTED_UNRESOLVED)
+        }
 
     /**
      * Leaves the entry untouched (no send, no attempt, no error), and blocks what depends on it. A deferred
@@ -255,6 +263,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             }
             Outcome.RECORD_ERROR -> recordError(target, entryId, entry, soupName, recordId, recordEntryId, result.error ?: "Unknown error")
             Outcome.TRANSPORT_ERROR -> {
+                if (result.accepted) entry.put(SyncQueue.ACCEPTED_UNRESOLVED, true) // persisted by recordFailure
                 recordFailure(entryId, entry, result.error ?: "Unknown error")
                 throw MobileSyncException("Sync up of $kind $sobjectType $recordId failed: ${result.error}")
             }
@@ -310,9 +319,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                             store.delete(soupName, existing)
                             // The deleted row held the later local edits of that record: they are
                             // queued after this CREATE, so they go over the surviving row, in order
-                            applyLaterEntries(record, soupName, existingId, entry.getLong(SyncQueue.SEQUENCE))
+                            applyLaterEntries(record, soupName, listOf(serverId, existingId), entry.getLong(SyncQueue.SEQUENCE))
                             // The edits queued under the other form of the id now belong to the surviving row
-                            if (existingId != serverId) rewritePendingEntries(target, soupName, existingId, serverId)
+                            // (only their recordId: the alias is a server id, not a temp id)
+                            if (existingId != serverId) SyncQueue.renameRecordId(store, soupName, existingId, serverId)
                         }
                         record.put(target.idFieldName, serverId)
                         record.remove(SyncTarget.LAST_ERROR) // the CREATE went through
@@ -342,8 +352,11 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
     /** Applies the `changes` of the entries queued after [sequence] for the record, in sequence order, and its pending DELETE */
     @Throws(JSONException::class)
-    private fun applyLaterEntries(record: JSONObject, soupName: String, recordId: String, sequence: Long) {
-        for (later in SyncQueue.entriesAfter(store, soupName, recordId, sequence)) {
+    private fun applyLaterEntries(record: JSONObject, soupName: String, recordIds: List<String>, sequence: Long) {
+        // The edits of both rows (temp row and duplicate) are replayed in the order they were queued
+        val entries = recordIds.distinct().flatMap { SyncQueue.entriesAfter(store, soupName, it, sequence) }
+            .sortedBy { it.getLong(SyncQueue.SEQUENCE) }
+        for (later in entries) {
             when (later.optString(SyncQueue.KIND)) {
                 SyncQueue.Kind.UPDATE.name -> later.optJSONObject(SyncQueue.CHANGES)?.let { changes ->
                     for (key in changes.keys()) record.put(key, changes.get(key))

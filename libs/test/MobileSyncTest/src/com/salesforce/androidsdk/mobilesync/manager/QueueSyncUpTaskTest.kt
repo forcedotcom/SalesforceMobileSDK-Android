@@ -250,6 +250,70 @@ class QueueSyncUpTaskTest {
     }
 
     @Test
+    fun test_givenAcceptedUnresolvedUpsertThenRejectedOnNextRun_whenSyncUp_thenDeleteIntentStillSurvives() {
+        manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
+        manager.deleteLocal(ACCOUNTS, "local_1")
+        client.responder = {
+            if (it.method == RestRequest.RestMethod.PATCH) Reply(204, "") else Reply(404, "not found")
+        }
+        assertEquals(SyncState.Status.FAILED, runQueueSync(QueueSyncUpTarget("ExtId__c")).status)
+
+        // Second run: the upsert is now rejected at the record level
+        client.requests.clear()
+        client.responder = {
+            if (it.method == RestRequest.RestMethod.PATCH) Reply(400, "bad") else Reply(404, "not found")
+        }
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        // The server accepted an upsert on the first run: the record may exist there, so the DELETE is kept
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(2, queueEntries().length())
+        assertEquals(0, client.requests.count { it.method == RestRequest.RestMethod.DELETE })
+    }
+
+    @Test
+    fun test_givenEditsOnBothRowsOfAMergedRecord_whenSyncUp_thenSurvivingRowHasLatestEdit() {
+        insertCleanRecord(ACCOUNTS, "001ABCDEFGHIJKL", "Account", mapOf("Name" to "orig"))
+        manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
+        manager.updateLocal(ACCOUNTS, "001ABCDEFGHIJKL", JSONObject().put("Name", "middle"))
+        manager.updateLocal(ACCOUNTS, "local_1", JSONObject().put("Name", "latest"))
+        client.responder = {
+            when {
+                it.method == RestRequest.RestMethod.PATCH -> Reply(204, "")
+                it.method == RestRequest.RestMethod.GET -> Reply(200, """{"Id":"001ABCDEFGHIJKLMNO","attributes":{}}""")
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(1, count(ACCOUNTS))
+        assertEquals("latest", findRecord(ACCOUNTS, "001ABCDEFGHIJKLMNO")!!.getString("Name"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenUnrelatedCreateWhoseExternalKeyEqualsShortIdAlias_whenSyncUp_thenStillUpsert() {
+        insertCleanRecord(ACCOUNTS, "001ABCDEFGHIJKL", "Account", mapOf("Phone" to "old"))
+        manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
+        manager.updateLocal(ACCOUNTS, "001ABCDEFGHIJKL", JSONObject().put("Phone", "new"))
+        manager.createLocal(ACCOUNTS, account("local_2").put("ExtId__c", "001ABCDEFGHIJKL"))
+        client.responder = {
+            when {
+                it.method == RestRequest.RestMethod.PATCH -> Reply(204, "")
+                it.method == RestRequest.RestMethod.GET -> Reply(200, """{"Id":"001ABCDEFGHIJKLMNO","attributes":{}}""")
+                else -> null
+            }
+        }
+
+        runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertTrue(client.requests.any { it.method == RestRequest.RestMethod.PATCH && it.path.contains("/ExtId__c/001ABCDEFGHIJKL") })
+        assertEquals(0, client.requests.count { it.method == RestRequest.RestMethod.POST })
+    }
+
+    @Test
     fun test_givenUpsertAnswering204AndUnresolvedIdWithQueuedDelete_whenSyncUp_thenDeleteIntentSurvives() {
         manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
         manager.deleteLocal(ACCOUNTS, "local_1")
