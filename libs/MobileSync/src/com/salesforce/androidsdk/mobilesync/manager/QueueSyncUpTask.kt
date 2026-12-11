@@ -238,7 +238,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val result = if (kind == SyncQueue.Kind.DELETE && SyncTarget.isLocalId(recordId)) {
             QueueSyncUpTarget.ReplayResult(Outcome.SUCCESS, serverChanged = false)
         } else try {
-            target.replay(syncManager, kind, sobjectType, recordId, changes)
+            target.replay(syncManager, kind, sobjectType, recordId, changes, entry.optBoolean(SyncQueue.PLAIN_CREATE))
         } catch (e: Exception) {
             // No usable answer (IOException, unparseable body, missing id...): the sync fails
             recordFailure(entryId, entry, e.message ?: e.toString())
@@ -290,11 +290,15 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                     idMap[soupName to recordId] = serverId
                     refMap[recordId] = serverId
                     // Rewrite the entries first: the check below must see them under the server id
-                    rewritePendingEntries(soupName, recordId, serverId)
+                    rewritePendingEntries(target, soupName, recordId, serverId)
                     if (record != null) {
                         // The server record may already be in the soup (sync down, upsert that hit an existing record)
-                        val existing = store.lookupSoupEntryId(soupName, target.idFieldName, serverId)
-                        if (existing != -1L && existing != recordEntryId) {
+                        // The row may hold the same record under its other (15 / 18 chars) form of the id
+                        val existing = equivalentIds(serverId)
+                            .map { store.lookupSoupEntryId(soupName, target.idFieldName, it) }
+                            .firstOrNull { it != -1L && it != recordEntryId } ?: -1L
+                        if (existing != -1L) {
+                            val existingId = store.retrieve(soupName, existing).optJSONObject(0)?.optString(target.idFieldName) ?: serverId
                             // Fields the upsert did not carry stay as the existing row has them; the CREATE row's own win
                             store.retrieve(soupName, existing).optJSONObject(0)?.let { other ->
                                 for (key in other.keys()) {
@@ -306,7 +310,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                             store.delete(soupName, existing)
                             // The deleted row held the later local edits of that record: they are
                             // queued after this CREATE, so they go over the surviving row, in order
-                            applyLaterEntries(record, soupName, serverId, entry.getLong(SyncQueue.SEQUENCE))
+                            applyLaterEntries(record, soupName, existingId, entry.getLong(SyncQueue.SEQUENCE))
+                            // The edits queued under the other form of the id now belong to the surviving row
+                            if (existingId != serverId) rewritePendingEntries(target, soupName, existingId, serverId)
                         }
                         record.put(target.idFieldName, serverId)
                         record.remove(SyncTarget.LAST_ERROR) // the CREATE went through
@@ -368,8 +374,16 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     /** Replaces [localId] by [serverId] in the pending entries that reference it: as `recordId` for the
      * entries of [soupName] (the soup of the created record), as `parentRef` or `changes` value for any entry */
     @Throws(JSONException::class)
-    private fun rewritePendingEntries(soupName: String, localId: String, serverId: String) {
+    private fun rewritePendingEntries(target: QueueSyncUpTarget, soupName: String, localId: String, serverId: String) {
         for (pending in SyncQueue.findPendingEntriesReferencing(store, localId)) {
+            // A local id in the external id field means a plain create: remapping must not turn it into an upsert
+            val extField = target.externalIdFieldName
+            if (extField != null && pending.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name &&
+                pending.optJSONObject(SyncQueue.CHANGES)?.opt(extField) == localId
+            ) {
+                pending.put(SyncQueue.PLAIN_CREATE, true)
+                updateOrThrow(SyncQueue.QUEUE_SOUP, pending, pending.getLong(SmartStore.SOUP_ENTRY_ID))
+            }
             if (SyncQueue.replaceId(pending, soupName, localId, serverId)) {
                 updateOrThrow(SyncQueue.QUEUE_SOUP, pending, pending.getLong(SmartStore.SOUP_ENTRY_ID))
             }
@@ -476,6 +490,20 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
      * are the same record (the 18 characters are the 15 plus a case checksum). Local ids and rows
      * lookups are not affected.
      */
+    private fun equivalentIds(id: String): List<String> = when {
+        SyncTarget.isLocalId(id) -> listOf(id)
+        id.length == 18 -> listOf(id, id.substring(0, 15))
+        id.length == 15 && id.all { it.code < 128 && it.isLetterOrDigit() } -> listOf(id, id + checksumSuffix(id))
+        else -> listOf(id)
+    }
+
+    /** The 3 characters that extend a 15-char Salesforce id to its 18-char form */
+    private fun checksumSuffix(id15: String): String =
+        (0 until 3).map { chunk ->
+            val bits = (0 until 5).sumOf { i -> if (id15[chunk * 5 + i] in 'A'..'Z') 1 shl i else 0 }
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"[bits]
+        }.joinToString("")
+
     private fun orderKey(id: String): String =
         if (id.length == 18 && !SyncTarget.isLocalId(id)) id.substring(0, 15) else id
 

@@ -200,7 +200,7 @@ class QueueSyncUpTaskTest {
     }
 
     @Test
-    fun test_givenUpsertAnswering204AndRecordLevelLookupFailure_whenSyncUp_thenRecordLevelError() {
+    fun test_givenUpsertAnswering204AndRecordLevelLookupFailure_whenSyncUp_thenSyncFailsAndEntryKept() {
         manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
         client.responder = {
             if (it.method == RestRequest.RestMethod.PATCH) Reply(204, "") else Reply(404, "not found")
@@ -208,10 +208,61 @@ class QueueSyncUpTaskTest {
 
         val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
 
-        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(SyncState.Status.FAILED, sync.status)
         assertEquals(1, queueEntries().length())
-        assertEquals(1, queueEntries().getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
         assertNotNull(findRecord(ACCOUNTS, "local_1"))
+    }
+
+    @Test
+    fun test_givenCreateWhoseExternalIdIsEarlierCreatesLocalId_whenSyncUp_thenStaysPlainPost() {
+        manager.createLocal(ACCOUNTS, account("local_a"))
+        manager.createLocal(ACCOUNTS, account("local_b").put("ExtId__c", "local_a"))
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        // A local id as external id value is a plain create; remapping it to a server id must not make it a PATCH upsert
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("POST Account", "POST Account"), client.requestLines())
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenUpsertHittingRowStoredUnderShortIdWithNewerEdit_whenSyncUp_thenRowsReconciledAndEditSent() {
+        insertCleanRecord(ACCOUNTS, "001ABCDEFGHIJKL", "Account", mapOf("Phone" to "old"))
+        manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
+        manager.updateLocal(ACCOUNTS, "001ABCDEFGHIJKL", JSONObject().put("Phone", "new"))
+        client.responder = {
+            when {
+                it.method == RestRequest.RestMethod.PATCH -> Reply(204, "")
+                it.method == RestRequest.RestMethod.GET -> Reply(200, """{"Id":"001ABCDEFGHIJKLMNO","attributes":{}}""")
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(1, count(ACCOUNTS))
+        assertNull(findRecord(ACCOUNTS, "001ABCDEFGHIJKL"))
+        assertNotNull(findRecord(ACCOUNTS, "001ABCDEFGHIJKLMNO"))
+        assertEquals("PATCH Account/001ABCDEFGHIJKLMNO", client.requestLines().last())
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenUpsertAnswering204AndUnresolvedIdWithQueuedDelete_whenSyncUp_thenDeleteIntentSurvives() {
+        manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
+        manager.deleteLocal(ACCOUNTS, "local_1")
+        client.responder = {
+            if (it.method == RestRequest.RestMethod.PATCH) Reply(204, "") else Reply(404, "not found")
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        // The upsert was accepted, its record is unknown: the DELETE must not be dropped as "never sent"
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        assertEquals(2, queueEntries().length())
+        assertEquals(0, client.requests.count { it.method == RestRequest.RestMethod.DELETE })
     }
 
     @Test

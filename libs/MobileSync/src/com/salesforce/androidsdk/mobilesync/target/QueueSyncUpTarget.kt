@@ -137,6 +137,7 @@ open class QueueSyncUpTarget : SyncUpTarget {
      * @param sobjectType Type of the record
      * @param recordId Id of the record (a server id, except for a CREATE)
      * @param changes Fields to send (null for a DELETE)
+     * @param plainCreate For a CREATE: the external id value was a local id when written, so it is a plain create even though remapping made the value look like a server id
      * @return The outcome; IOException (no response) propagates
      */
     @Throws(JSONException::class, IOException::class)
@@ -145,14 +146,15 @@ open class QueueSyncUpTarget : SyncUpTarget {
         kind: SyncQueue.Kind,
         sobjectType: String,
         recordId: String,
-        changes: JSONObject?
+        changes: JSONObject?,
+        plainCreate: Boolean = false
     ): ReplayResult {
         lastError = null
         val fields = changes?.let {
             buildFieldsMap(it, it.keys().asSequence().toList(), idFieldName, modificationDateFieldName)
         } ?: HashMap()
         return when (kind) {
-            SyncQueue.Kind.CREATE -> create(syncManager, sobjectType, changes, fields)
+            SyncQueue.Kind.CREATE -> create(syncManager, sobjectType, changes, fields, plainCreate)
             SyncQueue.Kind.UPDATE -> {
                 val status = updateOnServer(syncManager, sobjectType, recordId, fields)
                 result(status)
@@ -186,7 +188,7 @@ open class QueueSyncUpTarget : SyncUpTarget {
 
     /** [upsertExternalId] of a queue entry: no key if its external id value was flagged as imprecise when written */
     internal fun entryUpsertExternalId(entry: JSONObject): String? =
-        if (isImprecise(entry)) null else upsertExternalId(entry.optJSONObject(SyncQueue.CHANGES))
+        if (isImprecise(entry) || entry.optBoolean(SyncQueue.PLAIN_CREATE)) null else upsertExternalId(entry.optJSONObject(SyncQueue.CHANGES))
 
     /** [unsupportedExternalIdType] of a queue entry, including a value flagged as imprecise when written */
     internal fun entryUnsupportedExternalIdType(entry: JSONObject): String? =
@@ -256,11 +258,12 @@ open class QueueSyncUpTarget : SyncUpTarget {
         syncManager: SyncManager,
         sobjectType: String,
         changes: JSONObject?,
-        fields: Map<String, Any>
+        fields: Map<String, Any>,
+        plainCreate: Boolean
     ): ReplayResult {
         // Same decision as createOnServer(syncManager, record, fieldlist): the check on local ids is
         // there for an external id field that is the id field and holds a local id
-        val externalId = upsertExternalId(changes)
+        val externalId = if (plainCreate) null else upsertExternalId(changes)
         val request = if (externalId != null) {
             // The server rejects an upsert whose body repeats the external id field (INVALID_FIELD):
             // the value travels in the path only. The queued changes and the record keep the field.
@@ -287,8 +290,13 @@ open class QueueSyncUpTarget : SyncUpTarget {
         val request = lookupRequest(syncManager, sobjectType, externalId)
         val response = syncManager.sendSyncWithMobileSyncUserAgent(request)
         if (!response.isSuccess) {
+            // The upsert was accepted (204) but its record cannot be identified: this is not a rejection of
+            // the write. Stopping the sync keeps the entry (and later ones, a DELETE for instance) for a retry.
             lastError = response.asString()
-            return result(response.statusCode)
+            return ReplayResult(
+                Outcome.TRANSPORT_ERROR,
+                error = "Upsert accepted but the record could not be looked up (HTTP ${response.statusCode}): ${lastError ?: ""}"
+            )
         }
         return serverIdResult(response.asJSONObject().opt(Constants.ID), "looking up")
     }

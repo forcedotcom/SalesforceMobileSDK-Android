@@ -64,6 +64,9 @@ object SyncQueue {
      */
     const val IMPRECISE_FIELDS = "impreciseFields"
 
+    /** Set on a CREATE whose external id value was a local id when it was written: it stays a plain create after the id is remapped */
+    const val PLAIN_CREATE = "plainCreate"
+
     /** Reserved, never written by the write API yet */
     const val BASE = "base"
     const val STATUS = "status"
