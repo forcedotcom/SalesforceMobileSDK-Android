@@ -284,7 +284,16 @@ open class QueueSyncUpTarget : SyncUpTarget {
             // An upsert that updated an existing record has no body: look the server id up
             return lookupServerId(syncManager, sobjectType, externalId)
         }
-        return serverIdResult(response.asJSONObject().opt(Constants.LID), "creating")
+        // The server accepted the create (2xx): whatever goes wrong reading the answer, the record may exist there
+        return try {
+            serverIdResult(response.asJSONObject().opt(Constants.LID), "creating").let {
+                if (it.outcome == Outcome.SUCCESS) it else ReplayResult(it.outcome, error = it.error, accepted = true)
+            }
+        } catch (e: IOException) {
+            ReplayResult(Outcome.TRANSPORT_ERROR, error = "Create accepted but the answer is unreadable: ${e.message}", accepted = true)
+        } catch (e: JSONException) {
+            ReplayResult(Outcome.TRANSPORT_ERROR, error = "Create accepted but the answer is unusable: ${e.message}", accepted = true)
+        }
     }
 
     /** Gets the id of the record with the given external id (`GET /sobjects/<type>/<field>/<value>?fields=Id`) */

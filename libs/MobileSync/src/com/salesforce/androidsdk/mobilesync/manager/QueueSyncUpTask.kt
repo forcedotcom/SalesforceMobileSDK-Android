@@ -183,6 +183,13 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 }
             }
         }
+        // An UPDATE that gives a blocked upsert's external id to its record, together with other fields, cannot be sent: the
+        // older upsert would land on that record at the next run and overwrite those newer fields. (Alone, the key is
+        // harmless: later entries of that record wait.)
+        if (kind == SyncQueue.Kind.UPDATE.name && changes != null && changes.length() > 1) {
+            val assigned = target.upsertExternalId(changes)
+            if (assigned != null && (sobjectType to assigned.lowercase()) in blockedUpserts) return true
+        }
         return false
     }
 

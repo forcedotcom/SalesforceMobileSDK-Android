@@ -2413,6 +2413,42 @@ class QueueSyncUpTaskTest {
     }
 
     @Test
+    fun test_givenRejectedUpsertWithMissingDestination_whenCombinedUpdateAssignsItsKeyAndChangesOtherFields_thenUpdateWaits() {
+        insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Name" to "b"))
+        manager.createLocal(ACCOUNTS, account("local_u").put("Name", "older").put("ExtId__c", "X"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "X").put("Name", "newer"))
+        client.responder = {
+            when {
+                it.method == RestRequest.RestMethod.GET -> Reply(404, "[]")
+                it.path.contains("/ExtId__c/") -> Reply(400, "bad")
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        // Sent now, the update would be removed and the retried upsert would land on 001B and overwrite its newer name
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(0, client.requests.count { it.path.endsWith("001B") })
+        assertEquals(2, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenUpsertAnswering201WithUnusableBody_whenRejectedNextRun_thenDeleteIntentSurvives() {
+        manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
+        manager.deleteLocal(ACCOUNTS, "local_1")
+        client.responder = { if (it.method == RestRequest.RestMethod.PATCH) Reply(201, "not json") else Reply(404, "not found") }
+        assertEquals(SyncState.Status.FAILED, runQueueSync(QueueSyncUpTarget("ExtId__c")).status)
+        assertTrue(queueEntries().getJSONObject(0).optBoolean(SyncQueue.ACCEPTED_UNRESOLVED))
+
+        client.requests.clear()
+        client.responder = { if (it.method == RestRequest.RestMethod.PATCH) Reply(400, "bad") else Reply(404, "not found") }
+        assertEquals(SyncState.Status.DONE, runQueueSync(QueueSyncUpTarget("ExtId__c")).status)
+        assertEquals(2, queueEntries().length())
+        assertEquals(0, client.requests.count { it.method == RestRequest.RestMethod.DELETE })
+    }
+
+    @Test
     fun test_givenRejectedUpsertWithMissingDestination_whenLaterUpsertDiffersByCase_thenItWaits() {
         manager.createLocal(ACCOUNTS, account("local_a").put("ExtId__c", "Acme"))
         manager.createLocal(ACCOUNTS, account("local_b").put("ExtId__c", "ACME"))
