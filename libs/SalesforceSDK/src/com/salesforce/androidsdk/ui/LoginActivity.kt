@@ -444,7 +444,12 @@ open class LoginActivity : FragmentActivity() {
 
         // If the intent is a callback from Chrome and not another recognized intent URL, process it and do nothing else.
         if (isCustomTabAuthFinishedCallback(intent) && intent.data?.let { (isQrCodeLoginUrlIntent(intent) || isSalesforceWelcomeDiscoveryMobileUrl(it)) } != true) {
-            browserAuthManager.handleRedirectIntent(intent)
+            // Prefer the manager's redirect handler (uses snapshotted attempt context including
+            // codeVerifier). Fall back to completeAdvAuthFlow when there is no active attempt
+            // context (e.g. Activity recreated without a new launch, or test-only delivery).
+            if (!browserAuthManager.handleRedirectIntent(intent)) {
+                completeAdvAuthFlow(intent)
+            }
             return
         }
 
