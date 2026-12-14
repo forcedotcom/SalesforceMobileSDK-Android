@@ -27,7 +27,16 @@
 package com.salesforce.androidsdk.auth
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import okhttp3.Request
 import okhttp3.TlsVersion
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import java.net.InetAddress
+import java.net.Socket
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -74,5 +83,61 @@ class HttpAccessTlsTest {
         val tlsVersions = httpAccess.createNewClientBuilder().build().connectionSpecs.first().tlsVersions
         assertNotNull(tlsVersions)
         assertEquals(setOf(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2), tlsVersions!!.toSet())
+    }
+
+    @Test
+    fun test_givenTls13OnlyServer_whenRequestMade_thenNegotiatesTls13() {
+        assertEquals(TlsVersion.TLS_1_3, negotiatedTlsVersion(arrayOf("TLSv1.3")))
+    }
+
+    @Test
+    fun test_givenTls12OnlyServer_whenRequestMade_thenFallsBackToTls12() {
+        assertEquals(TlsVersion.TLS_1_2, negotiatedTlsVersion(arrayOf("TLSv1.2")))
+    }
+
+    /**
+     * Performs a real TLS handshake between a client built by [HttpAccess] and a local
+     * server restricted to [serverProtocols], and returns the negotiated TLS version.
+     */
+    private fun negotiatedTlsVersion(serverProtocols: Array<String>): TlsVersion? {
+        val host = InetAddress.getByName("localhost").canonicalHostName
+        val certificate = HeldCertificate.Builder().addSubjectAlternativeName(host).build()
+        val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+        val clientCertificates = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+
+        val server = MockWebServer()
+        server.useHttps(RestrictedProtocolsSocketFactory(serverCertificates.sslSocketFactory(), serverProtocols), false)
+        server.enqueue(MockResponse().setBody("ok"))
+        server.start(InetAddress.getByName(host), 0)
+        try {
+            val client = httpAccess.createNewClientBuilder()
+                .sslSocketFactory(clientCertificates.sslSocketFactory(), clientCertificates.trustManager)
+                .build()
+            client.newCall(Request.Builder().url(server.url("/")).build()).execute().use { response ->
+                assertEquals(200, response.code)
+                return response.handshake?.tlsVersion
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    /** Wraps a server socket factory so accepted sockets only enable [protocols]. */
+    private class RestrictedProtocolsSocketFactory(
+        private val delegate: SSLSocketFactory,
+        private val protocols: Array<String>,
+    ) : SSLSocketFactory() {
+        override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+        override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+        override fun createSocket(s: Socket, host: String?, port: Int, autoClose: Boolean): Socket =
+            restrict(delegate.createSocket(s, host, port, autoClose))
+        override fun createSocket(host: String?, port: Int): Socket = restrict(delegate.createSocket(host, port))
+        override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+            restrict(delegate.createSocket(host, port, localHost, localPort))
+        override fun createSocket(host: InetAddress?, port: Int): Socket = restrict(delegate.createSocket(host, port))
+        override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+            restrict(delegate.createSocket(address, port, localAddress, localPort))
+
+        private fun restrict(socket: Socket): Socket = socket.also { (it as SSLSocket).enabledProtocols = protocols }
     }
 }
