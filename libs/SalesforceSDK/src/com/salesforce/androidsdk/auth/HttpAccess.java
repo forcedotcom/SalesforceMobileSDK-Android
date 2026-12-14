@@ -125,12 +125,16 @@ public class HttpAccess {
     /**
      * Creates a new OkHttp Client Builder with appropriate connection spec
      * and user agent interceptor.
+     * <p>
+     * The connection spec offers TLS 1.3 with TLS 1.2 as a fallback, so TLS 1.3-only
+     * endpoints (and TLS 1.3 key exchange groups provided by the platform, such as
+     * hybrid ML-KEM) can be negotiated.
      *
      * @return the okHttpClient.Builder
      */
     public OkHttpClient.Builder createNewClientBuilder() {
         ConnectionSpec connectionSpec = new ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
-                .tlsVersions(TlsVersion.TLS_1_2)
+                .tlsVersions(TlsVersion.TLS_1_3, TlsVersion.TLS_1_2)
                 .build();
         return new OkHttpClient.Builder()
                 .connectionSpecs(Collections.singletonList(connectionSpec))
