@@ -445,9 +445,12 @@ open class LoginActivity : FragmentActivity() {
         // If the intent is a callback from Chrome and not another recognized intent URL, process it and do nothing else.
         if (isCustomTabAuthFinishedCallback(intent) && intent.data?.let { (isQrCodeLoginUrlIntent(intent) || isSalesforceWelcomeDiscoveryMobileUrl(it)) } != true) {
             // Prefer the manager's redirect handler (uses snapshotted attempt context including
-            // codeVerifier). Fall back to completeAdvAuthFlow when there is no active attempt
-            // context (e.g. Activity recreated without a new launch, or test-only delivery).
-            if (!browserAuthManager.handleRedirectIntent(intent)) {
+            // codeVerifier). Fall back to completeAdvAuthFlow ONLY when there is no active attempt
+            // context (attemptOAuthConfig == null), e.g. Activity recreated without a new browser
+            // launch, or test-driven delivery. When the manager rejects due to URI mismatch
+            // (attempt is active but URI doesn't match), do NOT fall back — the redirect is not
+            // for this attempt and must be ignored.
+            if (!browserAuthManager.handleRedirectIntent(intent) && browserAuthManager.attemptOAuthConfig == null) {
                 completeAdvAuthFlow(intent)
             }
             return
@@ -1069,6 +1072,16 @@ open class LoginActivity : FragmentActivity() {
         launcher: androidx.activity.result.ActivityResultLauncher<Intent>,
         isAdminLogin: Boolean,
     ) {
+        // A-marker and BW global must be registered BEFORE manager.launch() builds the
+        // authorization URL, because getUserAgent() (called inside buildAuthorizeUrl) reads
+        // registered features into the sdkInfo URL parameter.  Pre-set the manager's completion
+        // flags so registerAuthTypeFeatureGlobal reads the correct isCompletedViaAdminTab value;
+        // manager.launch() will re-set them to identical values, which is harmless.
+        browserAuthManager.isCompletedViaBrowserTab = true
+        browserAuthManager.isCompletedViaAdminTab = isAdminLogin
+        registerAuthTypeFeatureGlobal()
+        SalesforceSDKManager.getInstance().registerUsedAppFeature(FEATURE_BROWSER_LOGIN)
+
         browserAuthManager.launch(
             url = url,
             launcher = launcher,
@@ -1080,9 +1093,6 @@ open class LoginActivity : FragmentActivity() {
             onCancelled = buildBrowserOnCancelled(),
             topBarColor = viewModel.topBarColor,
         )
-        // Register feature markers in the same order as the original loadLoginPageInCustomTab.
-        registerAuthTypeFeatureGlobal()
-        SalesforceSDKManager.getInstance().registerUsedAppFeature(FEATURE_BROWSER_LOGIN)
     }
 
     /**
@@ -1091,13 +1101,16 @@ open class LoginActivity : FragmentActivity() {
      */
     private fun buildBrowserOnCompleted(): (String?, String?, String?, BrowserAttemptContext) -> Unit =
         { code, error, errorDesc, attempt ->
-            // Sync the ViewModel context with the snapshotted attempt so code exchange
-            // always uses the verifier and config that were active at launch time.
-            viewModel.codeVerifier = attempt.codeVerifier
-            viewModel.oAuthConfig = attempt.oAuthConfig
             when {
-                error != null -> onAuthFlowError(error, errorDesc)
+                error != null ->
+                    // Do NOT overwrite viewModel context on error — a stale tab returning an
+                    // OAuth error must not replace the verifier/config for the current login.
+                    onAuthFlowError(error, errorDesc)
                 else -> {
+                    // Sync the ViewModel context with the snapshotted attempt so code exchange
+                    // always uses the verifier and config that were active at launch time.
+                    viewModel.codeVerifier = attempt.codeVerifier
+                    viewModel.oAuthConfig = attempt.oAuthConfig
                     viewModel.showServerPicker.value = false
                     viewModel.loading.value = true
                     viewModel.onWebServerFlowComplete(

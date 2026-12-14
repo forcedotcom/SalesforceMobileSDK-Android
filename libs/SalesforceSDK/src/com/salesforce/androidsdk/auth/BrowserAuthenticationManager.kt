@@ -213,9 +213,10 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         this.onCompleted = onCompleted
         this.onCancelled = onCancelled
 
-        // Mark the most recent attempt as browser-based.
+        // Mark the most recent attempt as browser-based; explicitly clear the admin flag for
+        // non-admin attempts so a previous admin completion does not bleed into this one.
         isCompletedViaBrowserTab = true
-        if (isAdminLogin) isCompletedViaAdminTab = true
+        isCompletedViaAdminTab = isAdminLogin
 
         // Reset state machine for a fresh attempt.
         resultHandled = false
@@ -279,6 +280,9 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         }.onFailure { throwable ->
             e(TAG, "Unable to launch Advanced Authentication, Chrome browser not installed.", throwable)
             makeText(context, "To log in, install Chrome.", LENGTH_LONG).show()
+            // Fire the cancellation callback so LoginActivity resets its UI (e.g. clearWebView)
+            // as the original loadLoginPageInCustomTab did by calling clearWebView() on failure.
+            onCancelled?.invoke()
         }
     }
 
