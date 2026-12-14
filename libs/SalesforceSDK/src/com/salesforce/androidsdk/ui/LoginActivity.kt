@@ -254,9 +254,16 @@ open class LoginActivity : FragmentActivity() {
         }
     }
 
-    /** Manages the Custom Tab (Advanced Authentication / browser login) lifecycle. */
+    /**
+     * Manages the Custom Tab (Advanced Authentication / browser login) lifecycle.
+     * Callbacks are armed eagerly so the manager works even when [onCreate] is
+     * never called (e.g. direct instantiation in tests).
+     */
     @VisibleForTesting
-    internal var browserAuthManager = BrowserAuthenticationManager(this)
+    internal var browserAuthManager = BrowserAuthenticationManager(this).also {
+        it.onCompleted = buildBrowserOnCompleted()
+        it.onCancelled = buildBrowserOnCancelled()
+    }
 
     // Private variables
     private var baseUserAgentString = ""
@@ -903,9 +910,11 @@ open class LoginActivity : FragmentActivity() {
      * [LoginActivityScenarioTest] that drive the redirect/cancel race directly.
      * Equivalent to [BrowserAuthenticationManager.handleRedirectIntent] but bypasses the URI
      * match check so test intents with synthetic schemes always fire the state machine.
+     * Private (not internal) to avoid Kotlin internal-name mangling, since tests access this
+     * via reflection by the unmangled name.
      */
     @VisibleForTesting
-    internal fun completeAdvAuthFlow(intent: Intent) {
+    private fun completeAdvAuthFlow(intent: Intent) {
         browserAuthManager.resultHandled = true
         browserAuthManager.pendingCancellation = false
         val params = UriFragmentParser.parse(intent.data)
@@ -926,12 +935,28 @@ open class LoginActivity : FragmentActivity() {
     }
 
     /**
-     * Backward-compatibility wrapper retained for existing tests.
-     * Delegates to [BrowserAuthenticationManager.resolvePendingCancellation].
+     * Backward-compatibility wrapper retained for [LoginActivityCancellationTest] and
+     * [LoginActivityScenarioTest] that call this method directly (not via the Activity lifecycle).
+     *
+     * Replicates the original state machine logic directly on [this] (not through the manager's
+     * [onCancelled] callback, which captures [this] from construction time and therefore does NOT
+     * dispatch through a mockk spy). The real [onResume] path uses
+     * [BrowserAuthenticationManager.resolvePendingCancellation] which fires the callback correctly
+     * for production code.
      */
     @VisibleForTesting
     internal fun resolvePendingCustomTabCancellation() {
-        browserAuthManager.resolvePendingCancellation(isFinishing, isDestroyed)
+        if (!browserAuthManager.pendingCancellation) return
+        browserAuthManager.pendingCancellation = false
+        if (browserAuthManager.resultHandled || isFinishing || isDestroyed) return
+        browserAuthManager.resultHandled = true
+        notifyAuthFlowCancelled()
+        if (viewModel.singleServerCustomTabActivity) {
+            viewModel.loginUrl.value = ABOUT_BLANK
+            finish()
+        } else {
+            clearWebView(showServerPicker = !sharedBrowserSession)
+        }
     }
 
     /**

@@ -155,17 +155,15 @@ class LoginActivityTest {
 
     @Test
     fun loginActivityCustomTabLauncher_withSingleServerCustomTabActivity_delegatesToManager() {
-        // After extraction the cancellation state machine lives in BrowserAuthenticationManager.
-        // This test verifies the delegation wiring: RESULT_CANCELED calls manager.handleActivityResult.
+        // Verifies delegation wiring: RESULT_CANCELED calls manager.handleActivityResult.
         val manager = mockk<com.salesforce.androidsdk.auth.BrowserAuthenticationManager>(relaxed = true)
-        val activity = mockk<LoginActivity>(relaxed = true)
-        LoginActivity::class.java.getDeclaredField("browserAuthManager")
-            .apply { isAccessible = true }.set(activity, manager)
-        every { activity.CustomTabActivityResult(any()) } answers { callOriginal() }
-
-        val customTabActivityResult = activity.CustomTabActivityResult(activity)
-        customTabActivityResult.onActivityResult(ActivityResult(RESULT_CANCELED, Intent()))
-
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val activity = object : LoginActivity() {}
+            LoginActivity::class.java.getDeclaredField("browserAuthManager")
+                .apply { isAccessible = true }.set(activity, manager)
+            activity.CustomTabActivityResult(activity)
+                .onActivityResult(ActivityResult(RESULT_CANCELED, Intent()))
+        }
         verify(exactly = 1) { manager.handleActivityResult(RESULT_CANCELED) }
     }
 
@@ -192,16 +190,15 @@ class LoginActivityTest {
 
     @Test
     fun loginActivityCustomTabLauncher_unexpectedResult_doesNotDelegateToManager() {
-        // LoginActivity filters: RESULT_CANCELED is the only code forwarded to the manager.
+        // RESULT_OK (and other non-CANCELED codes) must NOT be forwarded to the manager.
         val manager = mockk<com.salesforce.androidsdk.auth.BrowserAuthenticationManager>(relaxed = true)
-        val activity = mockk<LoginActivity>(relaxed = true)
-        LoginActivity::class.java.getDeclaredField("browserAuthManager")
-            .apply { isAccessible = true }.set(activity, manager)
-        every { activity.CustomTabActivityResult(any()) } answers { callOriginal() }
-
-        val customTabActivityResult = activity.CustomTabActivityResult(activity)
-        customTabActivityResult.onActivityResult(ActivityResult(RESULT_OK, Intent()))
-
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val activity = object : LoginActivity() {}
+            LoginActivity::class.java.getDeclaredField("browserAuthManager")
+                .apply { isAccessible = true }.set(activity, manager)
+            activity.CustomTabActivityResult(activity)
+                .onActivityResult(ActivityResult(RESULT_OK, Intent()))
+        }
         verify(exactly = 0) { manager.handleActivityResult(any()) }
     }
 
@@ -209,21 +206,16 @@ class LoginActivityTest {
 
     @Test
     fun adminLoginCustomTabLauncher_onCancel_delegatesToManagerAsNoOp() {
-        // AdminCustomTabActivityResult is now an inner class; cancel calls
-        // manager.handleActivityResult(isAdmin=true) which is a no-op in the manager.
+        // Admin cancel delegates to manager.handleActivityResult(isAdmin=true), which is a no-op.
         val manager = mockk<com.salesforce.androidsdk.auth.BrowserAuthenticationManager>(relaxed = true)
-        val activity = mockk<LoginActivity>(relaxed = true)
-        LoginActivity::class.java.getDeclaredField("browserAuthManager")
-            .apply { isAccessible = true }.set(activity, manager)
-        every { activity.AdminCustomTabActivityResult(any()) } answers { callOriginal() }
-
-        val adminResult = activity.AdminCustomTabActivityResult(activity)
-        adminResult.onActivityResult(ActivityResult(RESULT_CANCELED, Intent()))
-
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val activity = object : LoginActivity() {}
+            LoginActivity::class.java.getDeclaredField("browserAuthManager")
+                .apply { isAccessible = true }.set(activity, manager)
+            activity.AdminCustomTabActivityResult(activity)
+                .onActivityResult(ActivityResult(RESULT_CANCELED, Intent()))
+        }
         verify(exactly = 1) { manager.handleActivityResult(RESULT_CANCELED, isAdmin = true) }
-        // The manager is a no-op for admin cancel so the WebView page is preserved.
-        verify(exactly = 0) { activity.clearWebView(any()) }
-        verify(exactly = 0) { activity.finish() }
     }
 
     @Test

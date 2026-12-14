@@ -229,11 +229,16 @@ internal class BrowserAuthenticationManager(private val context: Context) {
                     "matching intent-filter in this app's AndroidManifest.xml. " +
                     "Add an intent-filter with scheme '$scheme' to LoginActivity.")
             if (context.applicationInfo.flags and FLAG_DEBUGGABLE != 0) {
-                AlertDialog.Builder(context)
-                    .setTitle(sf__advanced_auth_manifest_error_title)
-                    .setMessage(context.getString(sf__advanced_auth_manifest_error_message, scheme))
-                    .setPositiveButton(android.R.string.ok) { _, _ -> }
-                    .show()
+                runCatching {
+                    AlertDialog.Builder(context)
+                        .setTitle(sf__advanced_auth_manifest_error_title)
+                        .setMessage(context.getString(sf__advanced_auth_manifest_error_message, scheme))
+                        .setPositiveButton(android.R.string.ok) { _, _ -> }
+                        .show()
+                }.onFailure { t ->
+                    // Context may not be an Activity (e.g. application context in tests).
+                    w(TAG, "Could not show redirect scheme misconfiguration dialog: ${t.message}")
+                }
             }
             return
         }

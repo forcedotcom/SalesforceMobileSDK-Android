@@ -515,11 +515,8 @@ class BrowserAuthenticationManagerTest {
     // region §1.8 Redirect-Scheme Normalization (PR #3086 on the manager)
 
     @Test
-    fun isCallbackSchemeRegistered_registeredScheme_returnsTrue() {
-        val pm = mockk<PackageManager>()
-        @Suppress("DEPRECATION")
-        every { pm.queryIntentActivities(any(), any<Int>()) } returns listOf(mockk())
-        // Test via launch with a custom callbackSchemeRegistered that reflects the PM result.
+    fun isCallbackSchemeRegistered_registeredScheme_allowsLaunch_viaCustomCheck() {
+        // Verify the callbackSchemeRegistered hook is called and that a 'true' return allows launch.
         var checked = false
         val launcher = stubLauncher()
         val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
@@ -534,18 +531,15 @@ class BrowserAuthenticationManagerTest {
             sharedBrowserSession = false,
             onCompleted = ::onCompleted,
             onCancelled = ::onCancelled,
-            callbackSchemeRegistered = { uri ->
-                checked = true
-                pm.queryIntentActivities(Intent(Intent.ACTION_VIEW, uri.toUri()), 0).isNotEmpty()
-            },
+            callbackSchemeRegistered = { checked = true; true },
             sdkManager = sdkManager,
         )
         assertTrue("isCallbackSchemeRegistered was not invoked", checked)
-        verify(exactly = 1) { launcher.launch(any(), any()) }
+        verify(exactly = 1) { launcher.launch(any()) }
     }
 
     @Test
-    fun isCallbackSchemeRegistered_registeredScheme_allowsLaunch() {
+    fun isCallbackSchemeRegistered_registeredScheme_allowsLaunch_viaCallback() {
         val pm = mockk<PackageManager>()
         @Suppress("DEPRECATION")
         every { pm.queryIntentActivities(any(), any<Int>()) } returns listOf(mockk())
@@ -565,7 +559,7 @@ class BrowserAuthenticationManagerTest {
             callbackSchemeRegistered = { true },
             sdkManager = sdkManager,
         )
-        verify(exactly = 1) { launcher.launch(any(), any()) }
+        verify(exactly = 1) { launcher.launch(any()) }
     }
 
     @Test
@@ -574,19 +568,22 @@ class BrowserAuthenticationManagerTest {
         val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
         every { sdkManager.customTabBrowser } returns null
         every { sdkManager.useEphemeralSessionForAdvancedAuth } returns false
-        manager.launch(
-            url = "https://example.com/authorize",
-            launcher = launcher,
-            oAuthConfig = defaultConfig,
-            codeVerifier = "v",
-            isAdminLogin = false,
-            sharedBrowserSession = false,
-            onCompleted = ::onCompleted,
-            onCancelled = ::onCancelled,
-            callbackSchemeRegistered = { false }, // scheme not registered
-            sdkManager = sdkManager,
-        )
-        verify(exactly = 0) { launcher.launch(any(), any()) }
+        // Run on main thread because the debug-build AlertDialog requires a Looper.
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            manager.launch(
+                url = "https://example.com/authorize",
+                launcher = launcher,
+                oAuthConfig = defaultConfig,
+                codeVerifier = "v",
+                isAdminLogin = false,
+                sharedBrowserSession = false,
+                onCompleted = ::onCompleted,
+                onCancelled = ::onCancelled,
+                callbackSchemeRegistered = { false }, // scheme not registered
+                sdkManager = sdkManager,
+            )
+        }
+        verify(exactly = 0) { launcher.launch(any()) }
     }
 
     @Test
