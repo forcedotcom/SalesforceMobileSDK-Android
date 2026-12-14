@@ -99,11 +99,7 @@ import androidx.biometric.BiometricPrompt
 import androidx.biometric.BiometricPrompt.AuthenticationCallback
 import androidx.biometric.BiometricPrompt.AuthenticationResult
 import androidx.biometric.BiometricPrompt.PromptInfo
-import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsClient
-import androidx.browser.customtabs.CustomTabsIntent
-import androidx.browser.customtabs.CustomTabsIntent.OPEN_IN_BROWSER_STATE_OFF
-import androidx.browser.customtabs.ExperimentalInitialNavigationCanLeaveBrowser
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
@@ -116,10 +112,9 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Observer
 import com.salesforce.androidsdk.R.color.sf__background
 import com.salesforce.androidsdk.R.color.sf__background_dark
-import com.salesforce.androidsdk.R.drawable.sf__action_back
-import com.salesforce.androidsdk.R.string.sf__advanced_auth_manifest_error_message
-import com.salesforce.androidsdk.R.string.sf__advanced_auth_manifest_error_title
 import com.salesforce.androidsdk.R.string.cannot_use_another_apps_login_qr_code
+import com.salesforce.androidsdk.auth.BrowserAttemptContext
+import com.salesforce.androidsdk.auth.BrowserAuthenticationManager
 import com.salesforce.androidsdk.R.string.sf__app_blocked_error
 import com.salesforce.androidsdk.R.string.sf__biometric_opt_in_title
 import com.salesforce.androidsdk.R.string.sf__lightning_url_code_exchange_error
@@ -259,13 +254,13 @@ open class LoginActivity : FragmentActivity() {
         }
     }
 
+    /** Manages the Custom Tab (Advanced Authentication / browser login) lifecycle. */
+    @VisibleForTesting
+    internal var browserAuthManager = BrowserAuthenticationManager(this)
+
     // Private variables
     private var baseUserAgentString = ""
     private var wasBackgrounded = false
-    private var completedViaBrowserTab = false
-    private var completedViaAdminCustomTab = false
-    private var customTabResultHandled = false
-    private var pendingCustomTabCancellation = false
     private var accountAuthenticatorResponse: AccountAuthenticatorResponse? = null
     private var accountAuthenticatorResult: Bundle? = null
     private var newUserIntent = false
@@ -303,8 +298,10 @@ open class LoginActivity : FragmentActivity() {
     }
 
     private fun initializeLogin(savedInstanceState: Bundle?) {
-        customTabResultHandled = savedInstanceState?.getBoolean(CUSTOM_TAB_RESULT_HANDLED) ?: false
-        pendingCustomTabCancellation = savedInstanceState?.getBoolean(PENDING_CUSTOM_TAB_CANCELLATION) ?: false
+        // Restore browser-auth state; re-arm callbacks so an in-flight attempt can complete.
+        browserAuthManager.restoreState(savedInstanceState)
+        browserAuthManager.onCompleted = buildBrowserOnCompleted()
+        browserAuthManager.onCancelled = buildBrowserOnCancelled()
         enableEdgeToEdge()
         if (viewModel.dynamicBackgroundTheme.value == DARK) {
             SalesforceSDKManager.getInstance().setViewNavigationVisibility(this)
@@ -385,15 +382,14 @@ open class LoginActivity : FragmentActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putBoolean(CUSTOM_TAB_RESULT_HANDLED, customTabResultHandled)
-        outState.putBoolean(PENDING_CUSTOM_TAB_CANCELLATION, pendingCustomTabCancellation)
+        browserAuthManager.saveState(outState)
         super.onSaveInstanceState(outState)
     }
 
     override fun onResume() {
         super.onResume()
         wasBackgrounded = false
-        resolvePendingCustomTabCancellation()
+        browserAuthManager.resolvePendingCancellation(isFinishing, isDestroyed)
         if (isFinishing) return
 
         // If debug LoginOptions were changed reload the webview.
@@ -415,10 +411,10 @@ open class LoginActivity : FragmentActivity() {
                     return
                 }
                 // Login Options may have changed the auth surface (e.g. disabled Web Server Flow).
-                // Reset completedViaBrowserTab so a subsequent in-app WebView login does not
-                // inherit the browser-tab path.  If reloadWebView() re-launches a Custom Tab,
-                // loadLoginPageInCustomTab() will set it back to true before login completes.
-                completedViaBrowserTab = false
+                // Reset completion flags so a subsequent in-app WebView login does not inherit the
+                // browser-tab path.  If reloadWebView() re-launches a Custom Tab, manager.launch()
+                // will set them back to true before login completes.
+                browserAuthManager.resetCompletionFlags()
                 // Re-register the A-marker global so it reflects the updated flow type (e.g.
                 // user agent vs web server) chosen in Login Options. loadLoginPageInCustomTab()
                 // will call this again if a Custom Tab is ultimately launched.
@@ -441,7 +437,7 @@ open class LoginActivity : FragmentActivity() {
 
         // If the intent is a callback from Chrome and not another recognized intent URL, process it and do nothing else.
         if (isCustomTabAuthFinishedCallback(intent) && intent.data?.let { (isQrCodeLoginUrlIntent(intent) || isSalesforceWelcomeDiscoveryMobileUrl(it)) } != true) {
-            completeAdvAuthFlow(intent)
+            browserAuthManager.handleRedirectIntent(intent)
             return
         }
 
@@ -661,10 +657,10 @@ open class LoginActivity : FragmentActivity() {
         }
 
         // BW: promote transient global to per-user, then clear global.
-        // completedViaBrowserTab is true for both regular and Login for Admin Custom Tab paths.
-        // The global was set in loadLoginPageInCustomTab() so it appears in UA during login.
+        // isCompletedViaBrowserTab is true for both regular and Login for Admin Custom Tab paths.
+        // The global was set in launchBrowserCustomTab() so it appears in UA during login.
         sdkManager.unregisterUsedAppFeature(FEATURE_BROWSER_LOGIN)
-        if (completedViaBrowserTab) {
+        if (browserAuthManager.isCompletedViaBrowserTab) {
             sdkManager.registerUsedAppFeature(FEATURE_BROWSER_LOGIN, userAccount)
         } else {
             sdkManager.unregisterUsedAppFeature(FEATURE_BROWSER_LOGIN, userAccount)
@@ -679,8 +675,8 @@ open class LoginActivity : FragmentActivity() {
         )
         @Suppress("DEPRECATION")
         val bMarker = selectBMarker(
-            completedViaBrowserTab,
-            completedViaAdminCustomTab,
+            browserAuthManager.isCompletedViaBrowserTab,
+            browserAuthManager.isCompletedViaAdminTab,
             isMdmForcedBrowserLogin(),
             sdkManager.forceAdvancedAuthentication,
         )
@@ -691,9 +687,8 @@ open class LoginActivity : FragmentActivity() {
                 sdkManager.unregisterUsedAppFeature(marker, userAccount)
             }
         }
-        // Reset the admin tab flag alongside completedViaBrowserTab
-        completedViaAdminCustomTab = false
-        completedViaBrowserTab = false
+        // Reset browser completion flags after telemetry is recorded.
+        browserAuthManager.resetCompletionFlags()
 
         // QR: write per-user and clear transient global
         val usedQrLogin = sdkManager.isGlobalFeatureRegistered(FEATURE_QR_CODE_LOGIN)
@@ -903,15 +898,20 @@ open class LoginActivity : FragmentActivity() {
         return intent.data != null
     }
 
-    private fun completeAdvAuthFlow(intent: Intent) {
-        customTabResultHandled = true
-        pendingCustomTabCancellation = false
+    /**
+     * Backward-compatibility wrapper retained for tests in [LoginActivityCancellationTest] and
+     * [LoginActivityScenarioTest] that drive the redirect/cancel race directly.
+     * Equivalent to [BrowserAuthenticationManager.handleRedirectIntent] but bypasses the URI
+     * match check so test intents with synthetic schemes always fire the state machine.
+     */
+    @VisibleForTesting
+    internal fun completeAdvAuthFlow(intent: Intent) {
+        browserAuthManager.resultHandled = true
+        browserAuthManager.pendingCancellation = false
         val params = UriFragmentParser.parse(intent.data)
         val error = params["error"]
-        // Did we fail?
         when {
             error != null -> onAuthFlowError(error, params["error_description"])
-
             else -> {
                 viewModel.showServerPicker.value = false
                 viewModel.loading.value = true
@@ -925,24 +925,45 @@ open class LoginActivity : FragmentActivity() {
         }
     }
 
+    /**
+     * Backward-compatibility wrapper retained for existing tests.
+     * Delegates to [BrowserAuthenticationManager.resolvePendingCancellation].
+     */
+    @VisibleForTesting
+    internal fun resolvePendingCustomTabCancellation() {
+        browserAuthManager.resolvePendingCancellation(isFinishing, isDestroyed)
+    }
+
+    /**
+     * Backward-compatibility wrapper retained for [LoginActivityScenarioTest].
+     * Delegates to [BrowserAuthenticationManager.launch] with the caller-supplied
+     * [callbackSchemeRegistered] override (used in tests to bypass manifest checks).
+     */
+    @VisibleForTesting
+    internal fun loadLoginPageInCustomTab(
+        loginUrl: String,
+        launcher: androidx.activity.result.ActivityResultLauncher<Intent>,
+        callbackSchemeRegistered: (String) -> Boolean = browserAuthManager::isCallbackSchemeRegistered,
+    ) {
+        browserAuthManager.launch(
+            url = loginUrl,
+            launcher = launcher,
+            oAuthConfig = viewModel.oAuthConfig,
+            codeVerifier = viewModel.codeVerifier ?: "",
+            isAdminLogin = false,
+            sharedBrowserSession = sharedBrowserSession,
+            onCompleted = buildBrowserOnCompleted(),
+            onCancelled = buildBrowserOnCancelled(),
+            topBarColor = viewModel.topBarColor,
+            callbackSchemeRegistered = callbackSchemeRegistered,
+        )
+        registerAuthTypeFeatureGlobal()
+        SalesforceSDKManager.getInstance().registerUsedAppFeature(FEATURE_BROWSER_LOGIN)
+    }
+
     private fun notifyAuthFlowCancelled() {
         if (!isFinishing && !isDestroyed && !viewModel.authFinished.value) {
             onAuthFlowCancelled()
-        }
-    }
-
-    @VisibleForTesting
-    internal fun resolvePendingCustomTabCancellation() {
-        if (!pendingCustomTabCancellation) return
-        pendingCustomTabCancellation = false
-        if (customTabResultHandled || isFinishing || isDestroyed) return
-        customTabResultHandled = true
-        notifyAuthFlowCancelled()
-        if (viewModel.singleServerCustomTabActivity) {
-            viewModel.loginUrl.value = ABOUT_BLANK
-            finish()
-        } else {
-            clearWebView(showServerPicker = !sharedBrowserSession)
         }
     }
 
@@ -1004,7 +1025,72 @@ open class LoginActivity : FragmentActivity() {
             suppressInitialCustomTabLaunch = false
             suppressedCustomTabUrl = url
         } else {
-            loadLoginPageInCustomTab(url, customTabLauncher)
+            launchBrowserCustomTab(url, customTabLauncher, isAdminLogin = false)
+        }
+    }
+
+    /**
+     * Launches a browser Custom Tab by delegating to [browserAuthManager], then
+     * registers the auth-type and browser-login feature markers.
+     */
+    @VisibleForTesting
+    internal fun launchBrowserCustomTab(
+        url: String,
+        launcher: androidx.activity.result.ActivityResultLauncher<Intent>,
+        isAdminLogin: Boolean,
+    ) {
+        browserAuthManager.launch(
+            url = url,
+            launcher = launcher,
+            oAuthConfig = viewModel.oAuthConfig,
+            codeVerifier = viewModel.codeVerifier ?: "",
+            isAdminLogin = isAdminLogin,
+            sharedBrowserSession = sharedBrowserSession,
+            onCompleted = buildBrowserOnCompleted(),
+            onCancelled = buildBrowserOnCancelled(),
+            topBarColor = viewModel.topBarColor,
+        )
+        // Register feature markers in the same order as the original loadLoginPageInCustomTab.
+        registerAuthTypeFeatureGlobal()
+        SalesforceSDKManager.getInstance().registerUsedAppFeature(FEATURE_BROWSER_LOGIN)
+    }
+
+    /**
+     * Builds the onCompleted callback for [browserAuthManager]. Also used to re-arm the
+     * callback after Activity recreation ([initializeLogin]).
+     */
+    private fun buildBrowserOnCompleted(): (String?, String?, String?, BrowserAttemptContext) -> Unit =
+        { code, error, errorDesc, attempt ->
+            // Sync the ViewModel context with the snapshotted attempt so code exchange
+            // always uses the verifier and config that were active at launch time.
+            viewModel.codeVerifier = attempt.codeVerifier
+            viewModel.oAuthConfig = attempt.oAuthConfig
+            when {
+                error != null -> onAuthFlowError(error, errorDesc)
+                else -> {
+                    viewModel.showServerPicker.value = false
+                    viewModel.loading.value = true
+                    viewModel.onWebServerFlowComplete(
+                        code,
+                        ::onAuthFlowError,
+                        ::onAuthFlowSuccess,
+                        onAuthFlowFinished = ::onAuthFlowFinished,
+                    )
+                }
+            }
+        }
+
+    /**
+     * Builds the onCancelled callback for [browserAuthManager]. Also used to re-arm the
+     * callback after Activity recreation ([initializeLogin]).
+     */
+    private fun buildBrowserOnCancelled(): () -> Unit = {
+        notifyAuthFlowCancelled()
+        if (viewModel.singleServerCustomTabActivity) {
+            viewModel.loginUrl.value = ABOUT_BLANK
+            finish()
+        } else {
+            clearWebView(showServerPicker = !sharedBrowserSession)
         }
     }
 
@@ -1114,7 +1200,7 @@ open class LoginActivity : FragmentActivity() {
         suppressInitialCustomTabLaunch = false
         suppressedCustomTabUrl?.let { url ->
             suppressedCustomTabUrl = null
-            loadLoginPageInCustomTab(url, customTabLauncher)
+            launchBrowserCustomTab(url, customTabLauncher, isAdminLogin = false)
         }
     }
 
@@ -1191,8 +1277,7 @@ open class LoginActivity : FragmentActivity() {
             return
         }
         val loginUrl = viewModel.browserCustomTabUrl.value ?: return
-        completedViaAdminCustomTab = true
-        loadLoginPageInCustomTab(loginUrl, adminLoginCustomTabLauncher)
+        launchBrowserCustomTab(loginUrl, adminLoginCustomTabLauncher, isAdminLogin = true)
     }
 
     internal fun registerAuthTypeFeatureGlobal() {
@@ -1207,178 +1292,13 @@ open class LoginActivity : FragmentActivity() {
         allAMarkers.forEach { sdkManager.unregisterUsedAppFeature(it) }
 
         val hybrid = sdkManager.useHybridAuthentication
-        val webServer = viewModel.useWebServerFlow() || completedViaAdminCustomTab
+        val webServer = viewModel.useWebServerFlow() || browserAuthManager.isCompletedViaAdminTab
         when {
             webServer && !hybrid -> sdkManager.registerUsedAppFeature(FEATURE_AUTH_TYPE_WEB_SERVER_NON_HYBRID)
             webServer && hybrid  -> sdkManager.registerUsedAppFeature(FEATURE_AUTH_TYPE_WEB_SERVER_HYBRID)
             !webServer && !hybrid -> sdkManager.registerUsedAppFeature(FEATURE_AUTH_TYPE_USER_AGENT_NON_HYBRID)
             else                  -> sdkManager.registerUsedAppFeature(FEATURE_AUTH_TYPE_USER_AGENT_HYBRID)
         }
-    }
-
-    @OptIn(ExperimentalInitialNavigationCanLeaveBrowser::class)
-    @VisibleForTesting
-    internal fun loadLoginPageInCustomTab(
-        loginUrl: String,
-        customTabLauncher: ActivityResultLauncher<Intent>,
-        callbackSchemeRegistered: (String) -> Boolean = ::isCallbackSchemeRegistered,
-    ) {
-        completedViaBrowserTab = true
-        registerAuthTypeFeatureGlobal()
-        val sdkManager = SalesforceSDKManager.getInstance()
-        sdkManager.registerUsedAppFeature(FEATURE_BROWSER_LOGIN)
-
-        val customTabBrowser = sdkManager.customTabBrowser
-        val customTabBrowserExists = doesBrowserExist(customTabBrowser)
-        val customTabsIntent = CustomTabsIntent.Builder().apply {
-            /*
-             * Set a custom animation to slide in and out for Chrome custom tab
-             * so it doesn't look like a swizzle out of the app and back in
-             */
-            setStartAnimations(this@LoginActivity, slide_in_left, slide_out_right)
-            setExitAnimations(this@LoginActivity, slide_in_left, slide_out_right)
-
-            // Replace the default 'Close Tab' button with a custom back arrow instead of 'x'
-            setCloseButtonIcon(decodeResource(resources, sf__action_back))
-            setShareState(CustomTabsIntent.SHARE_STATE_OFF)
-
-            // Use app provided color if set.  Fallback to the default login background color.
-            setDefaultColorSchemeParams(
-                CustomTabColorSchemeParams.Builder()
-                    .setToolbarColor(customTabToolbarColor(viewModel.topBarColor).toArgb())
-                    .build()
-            )
-
-            // Remove all unnecessary features
-            setBookmarksButtonEnabled(false)
-            setInitialNavigationAllowedToLeaveBrowser(false)
-            setDownloadButtonEnabled(false)
-            setOpenInBrowserButtonState(OPEN_IN_BROWSER_STATE_OFF)
-            setInstantAppsEnabled(false)
-            setBackgroundInteractionEnabled(false)
-            configureEphemeralBrowsing(
-                enabled = sdkManager.useEphemeralSessionForAdvancedAuth,
-                requestedBrowser = customTabBrowser.takeIf { customTabBrowserExists },
-            )
-        }.build()
-
-        /*
-         * Set the package explicitly to the browser configured by the
-         * application if any.
-         * NB: The default browser on the device is used:
-         * - If getCustomTabBrowser() returns null
-         * - Or if the specified browser is not installed
-         */
-        if (customTabBrowserExists) {
-            customTabsIntent.intent.setPackage(customTabBrowser)
-        }
-
-        val urlString = buildCustomTabAuthorizeUrl(loginUrl, completedViaAdminCustomTab)
-
-        if (!callbackSchemeRegistered(viewModel.oAuthConfig.redirectUri)) {
-            val scheme = viewModel.oAuthConfig.redirectUri.toUri().scheme?.lowercase()
-                ?: viewModel.oAuthConfig.redirectUri
-            e(TAG, "Advanced auth misconfiguration: redirect URI scheme '$scheme' has no " +
-                    "matching intent-filter in this app's AndroidManifest.xml. " +
-                    "Add an intent-filter with scheme '$scheme' to LoginActivity.")
-            if (applicationInfo.flags and FLAG_DEBUGGABLE != 0) {
-                AlertDialog.Builder(this@LoginActivity)
-                    .setTitle(sf__advanced_auth_manifest_error_title)
-                    .setMessage(getString(sf__advanced_auth_manifest_error_message, scheme))
-                    .setPositiveButton(android.R.string.ok) { _, _ -> }
-                    .show()
-            }
-            return
-        }
-
-        runCatching {
-            customTabsIntent.intent.setData(urlString.toUri())
-            customTabResultHandled = false
-            pendingCustomTabCancellation = false
-            customTabLauncher.launch(customTabsIntent.intent)
-        }.onFailure { throwable ->
-            e(TAG, "Unable to launch Advanced Authentication, Chrome browser not installed.", throwable)
-            runOnUiThread {
-                makeText(this@LoginActivity, "To log in, install Chrome.", LENGTH_LONG).show()
-            }
-            clearWebView()
-        }
-    }
-
-    @VisibleForTesting
-    internal fun CustomTabsIntent.Builder.configureEphemeralBrowsing(
-        enabled: Boolean,
-        requestedBrowser: String?,
-        isSupported: (Context, String) -> Boolean = CustomTabsClient::isEphemeralBrowsingSupported,
-    ) {
-        if (!enabled) return
-
-        val provider = requestedBrowser ?: CustomTabsClient.getPackageName(this@LoginActivity, null)
-        if (provider != null && !isSupported(this@LoginActivity, provider)) {
-            w(
-                TAG,
-                "Ephemeral browsing was requested, but Custom Tabs provider '$provider' does not " +
-                    "advertise support. The browser may use a regular session.",
-            )
-        }
-        setEphemeralBrowsingEnabled(true)
-    }
-
-    /**
-     * Appends `sdkInfo` and `auth_trigger` to the authorize URL for the native browser (Custom
-     * Tab) path only — the WebView path's real `User-Agent` header already carries this
-     * information, so [LoginViewModel.generateAuthorizationUrl]'s WebView URL is left untouched.
-     * Also appends `prompt=login` (unless a shared browser session is in use) to prevent the
-     * browser cookie from bypassing login if it exists.
-     */
-    @VisibleForTesting
-    internal fun buildCustomTabAuthorizeUrl(
-        loginUrl: String,
-        isAdminLogin: Boolean,
-        sdkManager: SalesforceSDKManager = SalesforceSDKManager.getInstance(),
-    ): String {
-        @Suppress("DEPRECATION")
-        val authTrigger = selectAuthTrigger(
-            isAdminLogin,
-            isMdmForcedBrowserLogin(),
-            sdkManager.forceAdvancedAuthentication,
-        )
-        val sdkInfo = Uri.encode(sdkManager.getUserAgent(""))
-        val urlWithSdkInfo = "$loginUrl&sdkInfo=$sdkInfo&auth_trigger=$authTrigger"
-        return if (sharedBrowserSession) urlWithSdkInfo else urlWithSdkInfo + PROMPT_LOGIN
-    }
-
-    private fun doesBrowserExist(customTabBrowser: String?) =
-        when (customTabBrowser) {
-            null -> false
-            else -> runCatching {
-                packageManager?.getApplicationInfo(customTabBrowser, 0) != null
-            }.onFailure { throwable ->
-                w(TAG, "$customTabBrowser does not exist on this device", throwable)
-            }.getOrDefault(false)
-        }
-
-    /**
-     * Returns true if the app's manifest contains an intent-filter that handles [redirectUri],
-     * false otherwise.  A missing registration causes the custom tab redirect to be silently
-     * dropped by Android, leaving the user on a blank screen at the end of the advanced-auth flow.
-     *
-     * URI schemes are case-insensitive and Android delivers the redirect with a lowercase scheme,
-     * but intent-filter matching is case-sensitive, so the scheme is lowercased before probing.
-     */
-    @VisibleForTesting
-    @Suppress("DEPRECATION")
-    internal fun isCallbackSchemeRegistered(redirectUri: String): Boolean {
-        val uri = redirectUri.toUri()
-        val probeUri = uri.buildUpon().scheme(uri.scheme?.lowercase()).build()
-        val probeIntent = Intent(Intent.ACTION_VIEW, probeUri).apply {
-            addCategory(Intent.CATEGORY_BROWSABLE)
-            setPackage(packageName)  // scope to this app; avoids <queries> requirement
-        }
-        return packageManager
-            ?.queryIntentActivities(probeIntent, MATCH_DEFAULT_ONLY)
-            .isNullOrEmpty()
-            .not()
     }
 
     // endregion
@@ -1687,7 +1607,7 @@ open class LoginActivity : FragmentActivity() {
             val authFlowFinished = formattedUrl.startsWith(callbackUrl)
 
             if (authFlowFinished) {
-                completedViaBrowserTab = false
+                browserAuthManager.resetCompletionFlags()
                 SalesforceSDKManager.getInstance()
                     .unregisterUsedAppFeature(FEATURE_BROWSER_LOGIN)
                 val params = UriFragmentParser.parse(request.url)
@@ -1808,13 +1728,10 @@ open class LoginActivity : FragmentActivity() {
 
         internal const val NEW_USER = "new_user"
         private const val SETUP_REQUEST_CODE = 72
-        private const val CUSTOM_TAB_RESULT_HANDLED = "custom_tab_result_handled"
-        private const val PENDING_CUSTOM_TAB_CANCELLATION = "pending_custom_tab_cancellation"
         private const val TAG = "LoginActivity"
-        private const val PROMPT_LOGIN = "&prompt=login"
 
-        // `auth_trigger` values sent to /services/oauth2/authorize on the native browser (Custom
-        // Tab) path. Same string literals as iOS's kSFOAuthAuthTrigger* constants.
+        // `auth_trigger` values re-exported from BrowserAuthenticationManager for
+        // companion-object references in tests and other SDK code.
         @VisibleForTesting
         internal const val AUTH_TRIGGER_ORG_CONFIG = "org_config"
         @VisibleForTesting
@@ -2237,24 +2154,27 @@ open class LoginActivity : FragmentActivity() {
     ) : ActivityResultCallback<ActivityResult> {
 
         override fun onActivityResult(result: ActivityResult) {
-            // Check if the user backed out of the custom tab.
-            if (result.resultCode == RESULT_CANCELED && !activity.customTabResultHandled
-                && !activity.isFinishing && !activity.isDestroyed
-            ) {
-                // Android can deliver this result before the OAuth redirect. Resolve it on
-                // resume, after onNewIntent has a chance to handle that redirect.
-                activity.pendingCustomTabCancellation = true
+            // Android can deliver RESULT_CANCELED before the OAuth redirect. Delegate to the
+            // manager so the state machine can resolve the race on onResume.
+            if (result.resultCode == RESULT_CANCELED) {
+                activity.browserAuthManager.handleActivityResult(RESULT_CANCELED)
             }
         }
     }
 
     /**
      * Activity result callback for the "Login for Admin" custom tab.
+     * Cancelling here is a no-op — the manager's handleActivityResult(isAdmin=true) returns
+     * immediately, leaving the existing WebView login page intact.
      */
     @VisibleForTesting
-    internal class AdminCustomTabActivityResult : ActivityResultCallback<ActivityResult> {
+    internal inner class AdminCustomTabActivityResult(
+        private val activity: LoginActivity = this@LoginActivity,
+    ) : ActivityResultCallback<ActivityResult> {
         override fun onActivityResult(result: ActivityResult) {
-            // Intentional no-op: keep the existing WebView visible on cancel.
+            if (result.resultCode == RESULT_CANCELED) {
+                activity.browserAuthManager.handleActivityResult(RESULT_CANCELED, isAdmin = true)
+            }
         }
     }
 
