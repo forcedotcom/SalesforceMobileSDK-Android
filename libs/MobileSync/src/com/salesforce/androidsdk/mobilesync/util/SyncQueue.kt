@@ -358,22 +358,89 @@ object SyncQueue {
     }
 
     /**
-     * Returns the pending entries that may reference [localId] (as `recordId`, `parentRef` or a
-     * value of `changes`). TODO: include PARKED entries when parking arrives: a parked entry still
-     * holds the local id and must be remapped too. The result can contain entries that do not reference it: callers check.
+     * Returns the entries (any status, a parked entry still holds the id and must be remapped too) that
+     * may reference [id] (as `recordId`, `parentRef` or a value of `changes`). [id] is a local id, or the
+     * old server id of a record that was re-created. The result can contain entries that do not reference
+     * it: callers check.
      */
     @Throws(JSONException::class)
-    internal fun findPendingEntriesReferencing(store: SmartStore, localId: String): List<JSONObject> {
-        val pending = "{$QUEUE_SOUP:$STATUS} = '${Status.PENDING.name}'"
+    internal fun findEntriesReferencing(store: SmartStore, id: String): List<JSONObject> {
         // The raw JSON of an id made of simple characters appears verbatim in the entry, so a LIKE
         // narrows the scan (`_` in the pattern is a wildcard, which can only widen the result)
-        val sql = if (SIMPLE_ID.matches(localId)) {
-            "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} WHERE $pending AND {$QUEUE_SOUP:_soup} LIKE '%$localId%'"
+        val sql = if (SIMPLE_ID.matches(id)) {
+            "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} WHERE {$QUEUE_SOUP:_soup} LIKE '%$id%'"
         } else {
-            "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} WHERE $pending"
+            "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP}"
         }
         return queryAll(store, "$sql ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC") { row ->
             row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) }
+        }
+    }
+
+    /** Returns the entries with status [Status.PARKED], ordered by [SEQUENCE] */
+    @Throws(JSONException::class)
+    internal fun parkedEntries(store: SmartStore): List<JSONObject> {
+        val sql = "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} " +
+            "WHERE {$QUEUE_SOUP:$STATUS} = '${Status.PARKED.name}' ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
+        return queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }
+    }
+
+    /** Returns the [Status.PENDING] entries with a sequence higher than [sequence], ordered by sequence */
+    @Throws(JSONException::class)
+    internal fun pendingEntriesAfter(store: SmartStore, sequence: Long): List<JSONObject> {
+        val sql = "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} " +
+            "WHERE {$QUEUE_SOUP:$STATUS} = '${Status.PENDING.name}' AND {$QUEUE_SOUP:$SEQUENCE} > $sequence " +
+            "ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
+        return queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }
+    }
+
+    /**
+     * Sets the status of the entries to [Status.PARKED] (status only: `lastError` and `attempts` are left
+     * as they are), in one transaction. Not public API: the inspection API of a later story builds on it.
+     */
+    @Throws(JSONException::class)
+    internal fun park(store: SmartStore, entryIds: Collection<Long>) = setStatus(store, entryIds, Status.PARKED)
+
+    /** Puts the entries back to [Status.PENDING] (they are replayed in `sequence` order by the next run) */
+    @Throws(JSONException::class)
+    internal fun unpark(store: SmartStore, entryIds: Collection<Long>) = setStatus(store, entryIds, Status.PENDING)
+
+    private fun setStatus(store: SmartStore, entryIds: Collection<Long>, status: Status) {
+        inTransaction(store, QUEUE_SOUP) {
+            for (entryId in entryIds) {
+                val entry = readEntry(store, entryId) ?: continue
+                entry.put(STATUS, status.name)
+                store.update(QUEUE_SOUP, entry, entryId, false)
+                    ?: throw MobileSyncException("Failed to update entry $entryId of $QUEUE_SOUP")
+            }
+        }
+    }
+
+    /** Number of ids per query of [dropEntries] */
+    private const val DROP_CHUNK_SIZE = 500
+
+    /**
+     * Removes every entry (any status) of the records [ids] of soup [soupName], matched on soup name and
+     * `recordId`. Called by the sync-down save paths for the ids they saved: the server version wins over
+     * the queued edits. CREATE entries keep a local id until they succeed, so they are never matched.
+     *
+     * Does nothing if the store has no queue soup. Meant to run inside the transaction of the save (a
+     * nested transaction when called alone): the caller holds `synchronized(store.database)`.
+     *
+     * @param store The store holding the queue soup and the record soups
+     * @param soupName Record soup of the saved records
+     * @param ids Ids of the saved records
+     */
+    @Throws(JSONException::class)
+    internal fun dropEntries(store: SmartStore, soupName: String, ids: Collection<String>) {
+        if (ids.isEmpty() || !store.hasSoup(QUEUE_SOUP)) return
+        for (chunk in ids.toSet().chunked(DROP_CHUNK_SIZE)) {
+            val inList = chunk.joinToString(",") { "'${sqlEscape(it)}'" }
+            val sql = "SELECT {$QUEUE_SOUP:${SmartStore.SOUP_ENTRY_ID}} FROM {$QUEUE_SOUP} " +
+                "WHERE {$QUEUE_SOUP:$SOUP_NAME} = '${sqlEscape(soupName)}' AND {$QUEUE_SOUP:$RECORD_ID} IN ($inList)"
+            for (entryId in queryAll(store, sql) { row -> row.getLong(0) }) {
+                store.delete(QUEUE_SOUP, arrayOf(entryId), false)
+            }
         }
     }
 

@@ -29,10 +29,6 @@ package com.salesforce.androidsdk.mobilesync.manager
 import com.salesforce.androidsdk.mobilesync.manager.SyncManager.SyncUpdateCallback
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget
 import com.salesforce.androidsdk.mobilesync.util.SyncState
-import com.salesforce.androidsdk.mobilesync.util.SyncState.MergeMode
-import com.salesforce.androidsdk.util.JSONObjectHelper
-import org.json.JSONArray
-import org.json.JSONException
 import kotlin.math.max
 
 /**
@@ -51,23 +47,14 @@ class SyncDownTask(syncManager: SyncManager, sync: SyncState, callback: SyncUpda
         val totalSize = target.totalSize
         sync.totalSize = totalSize
         updateSync(sync, SyncState.Status.RUNNING, 0, callback)
-        val idField = sync.target.idFieldName
 
-        // Get ids of records to leave alone
-        var idsToSkip: Set<String>? = null
-        if (mergeMode == MergeMode.LEAVE_IF_CHANGED) {
-            idsToSkip = target.getIdsToSkip(syncManager, soupName)
-        }
         while (records != null) {
             val recordsIn = records
             checkIfStopRequested()
 
-            // Figure out records to save
-            val recordsToSave =
-                idsToSkip?.let { removeWithIds(recordsIn, it, idField) } ?: recordsIn
-
             // Save to smartstore.
-            target.saveRecordsToLocalStore(syncManager, soupName, recordsToSave, sync.id)
+            // (LEAVE_IF_CHANGED: dirty records are skipped inside the save transaction)
+            target.saveRecordsToLocalStore(syncManager, soupName, recordsIn, sync.id, mergeMode)
             countSaved += recordsIn.length()
             maxTimeStamp = max(maxTimeStamp, target.getLatestModificationTimeStamp(recordsIn))
 
@@ -89,24 +76,5 @@ class SyncDownTask(syncManager: SyncManager, sync: SyncState, callback: SyncUpda
         if (!target.isSyncDownSortedByLatestModification) {
             sync.maxTimeStamp = maxTimeStamp
         }
-    }
-
-    @Throws(JSONException::class)
-    private fun removeWithIds(
-        records: JSONArray,
-        idsToSkip: Set<String>,
-        idField: String
-    ): JSONArray {
-        val arr = JSONArray()
-        for (i in 0 until records.length()) {
-            val record = records.getJSONObject(i)
-
-            // Keep ?
-            val id = JSONObjectHelper.optString(record, idField)
-            if (id == null || !idsToSkip.contains(id)) {
-                arr.put(record)
-            }
-        }
-        return arr
     }
 }

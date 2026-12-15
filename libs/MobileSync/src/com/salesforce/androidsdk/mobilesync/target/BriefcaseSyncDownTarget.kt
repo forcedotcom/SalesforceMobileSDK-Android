@@ -32,6 +32,7 @@ import com.salesforce.androidsdk.mobilesync.manager.SyncManager
 import com.salesforce.androidsdk.mobilesync.util.BriefcaseObjectInfo
 import com.salesforce.androidsdk.mobilesync.util.Constants
 import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
+import com.salesforce.androidsdk.mobilesync.util.SyncQueue
 import com.salesforce.androidsdk.rest.PrimingRecordsResponse
 import com.salesforce.androidsdk.rest.RestRequest
 import com.salesforce.androidsdk.util.JSONObjectHelper
@@ -311,18 +312,22 @@ open class BriefcaseSyncDownTarget internal constructor(
         synchronized(smartStore.database) {
             try {
                 smartStore.beginTransaction()
+                // Ids saved per soup: their queued edits are dropped, the server version wins
+                val savedIds = LinkedHashMap<String, MutableList<String>>()
                 for (i in 0 until records.length()) {
                     val record = records.getJSONObject(i)
                     val info = getMatchingBriefcaseInfo(record)
                     if (info != null) {
                         addSyncId(record, syncId)
-                        cleanAndSaveInSmartStore(
+                        cleanAndSaveInSmartStoreStrict(
                             smartStore,
                             info.soupName,
                             record,
-                            info.idFieldName,
-                            false
+                            info.idFieldName
                         )
+                        record.optString(info.idFieldName).takeIf { it.isNotEmpty() }?.let {
+                            savedIds.getOrPut(info.soupName) { mutableListOf() }.add(it)
+                        }
                     } else {
                         // That should never happened
                         MobileSyncLogger.e(
@@ -334,6 +339,7 @@ open class BriefcaseSyncDownTarget internal constructor(
                         )
                     }
                 }
+                for ((soup, ids) in savedIds) SyncQueue.dropEntries(smartStore, soup, ids)
                 smartStore.setTransactionSuccessful()
             } finally {
                 smartStore.endTransaction()

@@ -1,0 +1,634 @@
+/*
+ * Copyright (c) 2026-present, salesforce.com, inc.
+ * All rights reserved.
+ * Redistribution and use of this software in source and binary forms, with or
+ * without modification, are permitted provided that the following conditions
+ * are met:
+ * - Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ * - Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ * - Neither the name of salesforce.com, inc. nor the names of its contributors
+ * may be used to endorse or promote products derived from this software without
+ * specific prior written permission of salesforce.com, inc.
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+package com.salesforce.androidsdk.mobilesync.manager
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.salesforce.androidsdk.mobilesync.app.MobileSyncSDKManager
+import com.salesforce.androidsdk.mobilesync.manager.QueueSyncUpTaskTest.FakeRestClient
+import com.salesforce.androidsdk.mobilesync.manager.QueueSyncUpTaskTest.Reply
+import com.salesforce.androidsdk.mobilesync.target.BriefcaseSyncDownTarget
+import com.salesforce.androidsdk.mobilesync.target.ParentChildrenSyncDownTarget
+import com.salesforce.androidsdk.mobilesync.target.ParentChildrenSyncTargetHelper
+import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget
+import com.salesforce.androidsdk.mobilesync.target.SoqlSyncDownTarget
+import com.salesforce.androidsdk.mobilesync.target.SyncTarget
+import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget
+import com.salesforce.androidsdk.mobilesync.util.BriefcaseObjectInfo
+import com.salesforce.androidsdk.mobilesync.util.ChildrenInfo
+import com.salesforce.androidsdk.mobilesync.util.ParentInfo
+import com.salesforce.androidsdk.mobilesync.util.SyncOptions
+import com.salesforce.androidsdk.mobilesync.util.SyncQueue
+import com.salesforce.androidsdk.mobilesync.util.SyncState
+import com.salesforce.androidsdk.mobilesync.util.SyncState.MergeMode
+import com.salesforce.androidsdk.mobilesync.util.SyncUpdateCallbackQueue
+import com.salesforce.androidsdk.smartstore.store.IndexSpec
+import com.salesforce.androidsdk.smartstore.store.QuerySpec
+import com.salesforce.androidsdk.smartstore.store.SmartStore
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertNotEquals
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Tests of the consistency between sync down and the sync up change queue: records saved by a
+ * sync down drop the queue entries of the same records (matched on soup name and record id).
+ * Network-free: sync down pages come from a fake rest client or are given to the save paths directly.
+ */
+@RunWith(AndroidJUnit4::class)
+class QueueSyncDownConsistencyTest {
+
+    private lateinit var store: SmartStore
+    private lateinit var manager: SyncManager
+    private lateinit var client: FakeRestClient
+
+    @Before
+    fun setUp() {
+        SyncManager.reset()
+        MobileSyncSDKManager.getInstance().removeGlobalSmartStore(DB_NAME)
+        store = MobileSyncSDKManager.getInstance().getGlobalSmartStore(DB_NAME)
+        manager = SyncManager.getInstance(null, null, store)
+        client = FakeRestClient()
+        manager.restClient = client
+        registerRecordSoup(ACCOUNTS)
+        registerRecordSoup(CONTACTS)
+    }
+
+    @After
+    fun tearDown() {
+        SyncManager.reset()
+        MobileSyncSDKManager.getInstance().removeGlobalSmartStore(DB_NAME)
+    }
+
+    // region OVERWRITE / LEAVE_IF_CHANGED (criteria 17, 18, 19)
+
+    @Test
+    fun test_givenOverwrite_whenSyncDownOfRecordWithEntries_thenRecordCleanAndItsEntriesGone() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(ACCOUNTS, "001B")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "local1"))
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Phone", "local2"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "localB"))
+        SyncQueue.park(store, listOf(queueEntries().getJSONObject(1).getLong(SmartStore.SOUP_ENTRY_ID)))
+        serve(serverRecord("001A", "server-a"))
+
+        val sync = runSyncDown(MergeMode.OVERWRITE)
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        val record = findRecord(ACCOUNTS, "001A")!!
+        assertEquals("server-a", record.getString("Name"))
+        assertFalse(record.getBoolean(SyncTarget.LOCAL))
+        assertFalse(record.getBoolean(SyncTarget.LOCALLY_UPDATED))
+        val entries = queueEntries()
+        assertEquals(1, entries.length())
+        assertEquals("001B", entries.getJSONObject(0).getString(SyncQueue.RECORD_ID))
+    }
+
+    @Test
+    fun test_givenLeaveIfChanged_whenSyncDownOfDirtyAndCleanRecords_thenDirtyRecordAndEntriesKept() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(ACCOUNTS, "001C")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "local1"))
+        serve(serverRecord("001A", "server-a"), serverRecord("001C", "server-c"))
+
+        val sync = runSyncDown(MergeMode.LEAVE_IF_CHANGED)
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals("local1", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
+        assertEquals("server-c", findRecord(ACCOUNTS, "001C")!!.getString("Name"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenPendingDelete_whenSyncDown_thenOverwriteUndeletesAndLeaveIfChangedKeeps() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        manager.deleteLocal(ACCOUNTS, "001A")
+        serve(serverRecord("001A", "server-a"))
+
+        runSyncDown(MergeMode.LEAVE_IF_CHANGED)
+        assertTrue(findRecord(ACCOUNTS, "001A")!!.getBoolean(SyncTarget.LOCALLY_DELETED))
+        assertEquals(1, queueEntries().length())
+
+        runSyncDown(MergeMode.OVERWRITE)
+        val record = findRecord(ACCOUNTS, "001A")!!
+        assertFalse(record.getBoolean(SyncTarget.LOCALLY_DELETED))
+        assertEquals("server-a", record.getString("Name"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenStoreBackedGetIdsToSkipOverride_whenSaveRecords_thenOwnPolicyAndDirtyRecordBothKept() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(ACCOUNTS, "001B")
+        insertCleanRecord(ACCOUNTS, "001C")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "local1"))
+        // The override reads the store (here: the record of 001B) while the save transaction is open
+        val target = object : SoqlSyncDownTarget("SELECT Id FROM Account") {
+            override fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> {
+                val rows = syncManager.smartStore.query(
+                    QuerySpec.buildSmartQuerySpec("SELECT {$soupName:Id} FROM {$soupName} WHERE {$soupName:Id} = '001B'", 10), 0
+                )
+                return super.getIdsToSkip(syncManager, soupName) + (0 until rows.length()).map { "001B" }
+            }
+        }
+        val records = JSONArray()
+            .put(serverRecord("001A", "server-a")).put(serverRecord("001B", "server-b")).put(serverRecord("001C", "server-c"))
+
+        target.saveRecordsToLocalStore(manager, ACCOUNTS, records, 1L, MergeMode.LEAVE_IF_CHANGED)
+
+        assertEquals("local1", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
+        assertEquals("server-c", findRecord(ACCOUNTS, "001C")!!.getString("Name"))
+        assertNotEquals("server-b", findRecord(ACCOUNTS, "001B")!!.optString("Name"))
+    }
+
+    @Test
+    fun test_givenSameRecordIdInOtherSoup_whenSyncDown_thenEntryOfOtherSoupKept() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(CONTACTS, "001A")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "x"))
+        manager.updateLocal(CONTACTS, "001A", JSONObject().put("Name", "y"))
+        serve(serverRecord("001A", "server-a"))
+
+        runSyncDown(MergeMode.OVERWRITE)
+
+        val entries = queueEntries()
+        assertEquals(1, entries.length())
+        assertEquals(CONTACTS, entries.getJSONObject(0).getString(SyncQueue.SOUP_NAME))
+    }
+
+    @Test
+    fun test_givenStoreWithoutQueueSoup_whenSyncDown_thenRecordsSaved() {
+        store.dropSoup(SyncQueue.QUEUE_SOUP)
+        serve(serverRecord("001A", "server-a"))
+
+        val sync = runSyncDown(MergeMode.OVERWRITE)
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals("server-a", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
+    }
+
+    @Test
+    fun test_givenLocalCreateEntry_whenSyncDown_thenCreateEntryKept() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        serve(serverRecord("001A", "server-a"))
+
+        runSyncDown(MergeMode.OVERWRITE)
+
+        assertEquals(1, queueEntries().length())
+        assertNotNull(findRecord(ACCOUNTS, "local_1"))
+    }
+
+    // endregion
+
+    // region Save paths (criteria 20, 23, 25b)
+
+    @Test
+    fun test_givenMoreIdsThanChunk_whenSaveRecords_thenAllMatchingEntriesDropped() {
+        val n = 620
+        val records = JSONArray()
+        for (i in 0 until n) {
+            insertCleanRecord(ACCOUNTS, "001N$i")
+            manager.updateLocal(ACCOUNTS, "001N$i", JSONObject().put("Name", "l$i"))
+            records.put(serverRecord("001N$i", "s$i"))
+        }
+        insertCleanRecord(ACCOUNTS, "001KEEP")
+        manager.updateLocal(ACCOUNTS, "001KEEP", JSONObject().put("Name", "keep"))
+
+        SoqlSyncDownTarget("SELECT Id FROM Account").saveRecordsToLocalStore(manager, ACCOUNTS, records, 1L)
+
+        val entries = queueEntries()
+        assertEquals(1, entries.length())
+        assertEquals("001KEEP", entries.getJSONObject(0).getString(SyncQueue.RECORD_ID))
+    }
+
+    @Test
+    fun test_givenQuotesInIds_whenSaveRecords_thenEntriesDropped() {
+        insertCleanRecord(ACCOUNTS, "00'1")
+        manager.updateLocal(ACCOUNTS, "00'1", JSONObject().put("Name", "l"))
+
+        SoqlSyncDownTarget("SELECT Id FROM Account")
+            .saveRecordsToLocalStore(manager, ACCOUNTS, JSONArray().put(serverRecord("00'1", "s")), 1L)
+
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenCustomIdField_whenSaveRecords_thenEntriesDropped() {
+        // The write API needs an indexed Id: the record has both, the target uses MyId
+        store.registerSoup(
+            "custom",
+            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("MyId", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+        )
+        store.create(
+            "custom",
+            JSONObject().put("Id", "m1").put("MyId", "m1").put("attributes", JSONObject().put("type", "Thing"))
+                .put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_CREATED, false)
+                .put(SyncTarget.LOCALLY_UPDATED, false).put(SyncTarget.LOCALLY_DELETED, false)
+        )
+        manager.updateLocal("custom", "m1", JSONObject().put("Name", "l"))
+        assertEquals(1, queueEntries().length())
+        val target = SoqlSyncDownTarget("MyId", "LastModifiedDate", "SELECT MyId FROM Thing")
+
+        target.saveRecordsToLocalStore(
+            manager, "custom",
+            JSONArray().put(JSONObject().put("Id", "m1").put("MyId", "m1").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Thing"))),
+            1L
+        )
+
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenDirtyRecordWithEntry_whenCleanGhosts_thenRecordAndEntryKept() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(ACCOUNTS, "001B")
+        insertCleanRecord(ACCOUNTS, "001C")
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "l"))
+        // The server only knows A anymore
+        serve(serverRecord("001A", "server-a"))
+
+        val removed = SoqlSyncDownTarget("SELECT Id FROM Account").cleanGhosts(manager, ACCOUNTS, 1L)
+
+        assertEquals(1, removed) // C only
+        assertNotNull(findRecord(ACCOUNTS, "001B"))
+        assertNull(findRecord(ACCOUNTS, "001C"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenLeaveIfChanged_whenParentChildrenWithDirtyChild_thenTreeAndEntriesKept() {
+        insertCleanRecord(ACCOUNTS, "001P")
+        insertCleanRecord(CONTACTS, "003C")
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("Name", "local-child").put("AccountId", "001P"))
+        val tree = serverRecord("001P", "server-p").put(
+            "Contacts",
+            JSONObject().put("totalSize", 1).put("done", true).put("records", JSONArray().put(serverRecord("003C", "server-c", "Contact")))
+        )
+        client.responder = { if (it.method.name == "GET") Reply(200, JSONObject().put("totalSize", 1).put("done", true).put("records", JSONArray().put(tree)).toString()) else null }
+        val target = ParentChildrenSyncDownTarget(
+            ParentInfo("Account", ACCOUNTS),
+            listOf("Id", "Name"),
+            "",
+            ChildrenInfo("Contact", "Contacts", CONTACTS, "AccountId"),
+            listOf("Id", "Name"),
+            ParentChildrenSyncTargetHelper.RelationshipType.LOOKUP
+        )
+
+        val sync = manager.createSyncDown(target, SyncOptions.optionsForSyncDown(MergeMode.LEAVE_IF_CHANGED), ACCOUNTS, null)
+        val callbacks = SyncUpdateCallbackQueue(sync.id)
+        manager.runSync(sync, callbacks)
+        val result = waitTerminal(callbacks, sync.id)
+
+        assertEquals(SyncState.Status.DONE, result.status)
+        assertEquals("local-child", findRecord(CONTACTS, "003C")!!.getString("Name"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenBriefcaseWithDirtyRecordInSecondSoup_whenIdsToSkip_thenDirtyIdListedAndEntryKept() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(CONTACTS, "003C")
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("Name", "l"))
+        val target = BriefcaseSyncDownTarget(
+            listOf(
+                BriefcaseObjectInfo(ACCOUNTS, "Account", listOf("Id", "Name")),
+                BriefcaseObjectInfo(CONTACTS, "Contact", listOf("Id", "Name"))
+            )
+        )
+
+        val skipped = target.getIdsToSkip(manager, ACCOUNTS)
+        // What the sync down task saves: the page without the skipped ids
+        val page = JSONArray().put(serverRecord("001A", "s")).put(serverRecord("003C", "sc", "Contact"))
+        val toSave = JSONArray()
+        for (i in 0 until page.length()) if (!skipped.contains(page.getJSONObject(i).getString("Id"))) toSave.put(page.getJSONObject(i))
+        target.saveRecordsToLocalStore(manager, ACCOUNTS, toSave, 1L)
+
+        assertEquals(setOf("003C"), skipped)
+        assertEquals(1, queueEntries().length())
+        assertEquals("name-003C".let { "l" }, findRecord(CONTACTS, "003C")!!.getString("Name"))
+    }
+
+    @Test
+    fun test_givenParentChildrenTree_whenSaveRecords_thenEntriesDroppedInRightSoups() {
+        insertCleanRecord(ACCOUNTS, "001P")
+        insertCleanRecord(CONTACTS, "003C")
+        insertCleanRecord(ACCOUNTS, "003C") // same id in the parent soup: must stay
+        manager.updateLocal(ACCOUNTS, "001P", JSONObject().put("Name", "l"))
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("Name", "l"))
+        manager.updateLocal(ACCOUNTS, "003C", JSONObject().put("Name", "l"))
+        val target = ParentChildrenSyncDownTarget(
+            ParentInfo("Account", ACCOUNTS),
+            listOf("Id", "Name"),
+            null,
+            ChildrenInfo("Contact", "Contacts", CONTACTS, "AccountId"),
+            listOf("Id", "Name"),
+            ParentChildrenSyncTargetHelper.RelationshipType.LOOKUP
+        )
+        val tree = serverRecord("001P", "s").put("Contacts", JSONArray().put(serverRecord("003C", "sc", "Contact")))
+
+        target.saveRecordsToLocalStore(manager, ACCOUNTS, JSONArray().put(tree), 1L)
+
+        val entries = queueEntries()
+        assertEquals(1, entries.length())
+        assertEquals(ACCOUNTS, entries.getJSONObject(0).getString(SyncQueue.SOUP_NAME))
+        assertEquals("003C", entries.getJSONObject(0).getString(SyncQueue.RECORD_ID))
+    }
+
+    @Test
+    fun test_givenBriefcaseRecords_whenSaveRecords_thenEntriesDroppedPerSoup() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(CONTACTS, "003C")
+        insertCleanRecord(CONTACTS, "001A") // same id, other soup, not saved: must stay
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "l"))
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("Name", "l"))
+        manager.updateLocal(CONTACTS, "001A", JSONObject().put("Name", "l"))
+        val target = BriefcaseSyncDownTarget(
+            listOf(
+                BriefcaseObjectInfo(ACCOUNTS, "Account", listOf("Id", "Name")),
+                BriefcaseObjectInfo(CONTACTS, "Contact", listOf("Id", "Name"))
+            )
+        )
+        val records = JSONArray().put(serverRecord("001A", "s")).put(serverRecord("003C", "sc", "Contact"))
+
+        target.saveRecordsToLocalStore(manager, ACCOUNTS, records, 1L)
+
+        val entries = queueEntries()
+        assertEquals(1, entries.length())
+        assertEquals(CONTACTS, entries.getJSONObject(0).getString(SyncQueue.SOUP_NAME))
+        assertEquals("001A", entries.getJSONObject(0).getString(SyncQueue.RECORD_ID))
+    }
+
+    // endregion
+
+    // region Replay after the drop (criterion 25)
+
+    @Test
+    fun test_givenEntryDroppedDuringReplay_whenReplayReachesIt_thenSkippedWithoutRequest() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(ACCOUNTS, "001B")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "a"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "b"))
+        client.onRequest = { SyncQueue.dropEntries(store, ACCOUNTS, listOf("001B")) }
+
+        val sync = manager.createSyncUp(QueueSyncUpTarget(), SyncOptions.optionsForSyncUp(emptyList()), SyncQueue.QUEUE_SOUP, null)
+        val callbacks = SyncUpdateCallbackQueue(sync.id)
+        manager.runSync(sync, callbacks)
+        val result = waitTerminal(callbacks, sync.id)
+
+        assertEquals(SyncState.Status.DONE, result.status)
+        assertEquals(listOf("PATCH Account/001A"), client.requestLines())
+        assertEquals(0, queueEntries().length())
+    }
+
+    // endregion
+
+    // region Edit during a multi-page sync down (round 3) and failed writes
+
+    @Test
+    fun test_givenRecordEditedAfterStartBeforeItsPageSaved_whenSyncDownLeaveIfChanged_thenEditAndEntryKept() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(ACCOUNTS, "001B")
+        servePages(listOf(serverRecord("001A", "server-a")), listOf(serverRecord("001B", "server-b"))) {
+            // Page 2 is requested: the app edits a record of that page before it is saved
+            manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "local-b"))
+        }
+
+        val sync = runSyncDown(MergeMode.LEAVE_IF_CHANGED)
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals("server-a", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
+        assertEquals("local-b", findRecord(ACCOUNTS, "001B")!!.getString("Name"))
+        val entries = queueEntries()
+        assertEquals(1, entries.length())
+        assertEquals("001B", entries.getJSONObject(0).getString(SyncQueue.RECORD_ID))
+    }
+
+    @Test
+    fun test_givenRecordEditedAfterStartBeforeItsPageSaved_whenSyncDownOverwrite_thenServerWinsAndEntryDropped() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(ACCOUNTS, "001B")
+        servePages(listOf(serverRecord("001A", "server-a")), listOf(serverRecord("001B", "server-b"))) {
+            manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "local-b"))
+        }
+
+        runSyncDown(MergeMode.OVERWRITE)
+
+        assertEquals("server-b", findRecord(ACCOUNTS, "001B")!!.getString("Name"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenChildEditedAfterStartBeforeTreesSaved_whenParentChildrenLeaveIfChanged_thenWholeTreeAndEntryKept() {
+        insertCleanRecord(ACCOUNTS, "001P")
+        insertCleanRecord(ACCOUNTS, "001Q")
+        insertCleanRecord(CONTACTS, "003C")
+        val tree1 = tree("001Q", "server-q", serverRecord("003Z", "server-z", "Contact"))
+        val tree2 = tree("001P", "server-p", serverRecord("003C", "server-c", "Contact"))
+        servePages(listOf(tree1), listOf(tree2)) {
+            manager.updateLocal(CONTACTS, "003C", JSONObject().put("Name", "local-child").put("AccountId", "001P"))
+        }
+
+        val sync = runParentChildrenSyncDown(MergeMode.LEAVE_IF_CHANGED)
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals("server-q", findRecord(ACCOUNTS, "001Q")!!.getString("Name"))
+        assertEquals("name-001P", findRecord(ACCOUNTS, "001P")!!.getString("Name"))
+        assertEquals("local-child", findRecord(CONTACTS, "003C")!!.getString("Name"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenParentEditedAfterStartBeforeTreesSaved_whenParentChildrenLeaveIfChanged_thenChildrenNotSavedEither() {
+        insertCleanRecord(ACCOUNTS, "001P")
+        insertCleanRecord(ACCOUNTS, "001Q")
+        insertCleanRecord(CONTACTS, "003C")
+        val tree1 = tree("001Q", "server-q", serverRecord("003Z", "server-z", "Contact"))
+        val tree2 = tree("001P", "server-p", serverRecord("003C", "server-c", "Contact"))
+        servePages(listOf(tree1), listOf(tree2)) {
+            manager.updateLocal(ACCOUNTS, "001P", JSONObject().put("Name", "local-p"))
+        }
+
+        runParentChildrenSyncDown(MergeMode.LEAVE_IF_CHANGED)
+
+        assertEquals("local-p", findRecord(ACCOUNTS, "001P")!!.getString("Name"))
+        assertEquals("name-003C", findRecord(CONTACTS, "003C")!!.getString("Name"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenBriefcaseAndRecordDirtyAtSaveTime_whenSaveLeaveIfChanged_thenRecordAndEntryKept() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(CONTACTS, "003C")
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("Name", "local-c"))
+        val target = BriefcaseSyncDownTarget(
+            listOf(
+                BriefcaseObjectInfo(ACCOUNTS, "Account", listOf("Id", "Name")),
+                BriefcaseObjectInfo(CONTACTS, "Contact", listOf("Id", "Name"))
+            )
+        )
+        val page = JSONArray().put(serverRecord("001A", "s")).put(serverRecord("003C", "sc", "Contact"))
+
+        target.saveRecordsToLocalStore(manager, ACCOUNTS, page, 1L, MergeMode.LEAVE_IF_CHANGED)
+
+        assertEquals("s", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
+        assertEquals("local-c", findRecord(CONTACTS, "003C")!!.getString("Name"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenWriteNotDone_whenSaveRecords_thenSyncFailsAndNothingCommitted() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "local-a"))
+        val bad = serverRecord("001A", "server-a").put(SmartStore.SOUP_ENTRY_ID, 987654L) // no such row: update returns null
+
+        val failure = runCatching {
+            SoqlSyncDownTarget("SELECT Id FROM Account").saveRecordsToLocalStore(manager, ACCOUNTS, JSONArray().put(bad), 1L)
+        }.exceptionOrNull()
+
+        assertTrue(failure is SmartStore.SmartStoreException)
+        assertEquals("local-a", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    // endregion
+
+    // region Helpers
+
+    private fun tree(id: String, name: String, child: JSONObject) =
+        serverRecord(id, name).put("Contacts", JSONObject().put("totalSize", 1).put("done", true).put("records", JSONArray().put(child)))
+
+    /** Serves page 1 then page 2 (nextRecordsUrl); [onSecondPageRequested] runs when page 2 is requested, before it is saved. */
+    private fun servePages(page1: List<JSONObject>, page2: List<JSONObject>, onSecondPageRequested: () -> Unit) {
+        client.responder = {
+            if (it.method.name != "GET") null
+            else if (it.path.contains("/next-page")) {
+                onSecondPageRequested()
+                Reply(200, JSONObject().put("totalSize", 2).put("done", true).put("records", JSONArray(page2)).toString())
+            } else {
+                Reply(200, JSONObject().put("totalSize", 2).put("done", false).put("nextRecordsUrl", "/services/data/next-page").put("records", JSONArray(page1)).toString())
+            }
+        }
+    }
+
+    private fun runParentChildrenSyncDown(mergeMode: MergeMode): SyncState {
+        val target = ParentChildrenSyncDownTarget(
+            ParentInfo("Account", ACCOUNTS),
+            listOf("Id", "Name"),
+            "",
+            ChildrenInfo("Contact", "Contacts", CONTACTS, "AccountId"),
+            listOf("Id", "Name"),
+            ParentChildrenSyncTargetHelper.RelationshipType.LOOKUP
+        )
+        val sync = manager.createSyncDown(target, SyncOptions.optionsForSyncDown(mergeMode), ACCOUNTS, null)
+        val callbacks = SyncUpdateCallbackQueue(sync.id)
+        manager.runSync(sync, callbacks)
+        return waitTerminal(callbacks, sync.id)
+    }
+
+    private fun serve(vararg records: JSONObject) {
+        val page = JSONObject().put("totalSize", records.size).put("done", true).put("records", JSONArray(records.toList()))
+        client.responder = { if (it.method.name == "GET") Reply(200, page.toString()) else null }
+    }
+
+    private fun serverRecord(id: String, name: String, type: String = "Account") = JSONObject()
+        .put("Id", id)
+        .put("Name", name)
+        .put("LastModifiedDate", "2026-01-01T00:00:00.000+0000")
+        .put("attributes", JSONObject().put("type", type))
+
+    private fun runSyncDown(mergeMode: MergeMode): SyncState {
+        val target: SyncDownTarget = SoqlSyncDownTarget("SELECT Id, Name FROM Account")
+        val sync = manager.createSyncDown(target, SyncOptions.optionsForSyncDown(mergeMode), ACCOUNTS, null)
+        val callbacks = SyncUpdateCallbackQueue(sync.id)
+        manager.runSync(sync, callbacks)
+        return waitTerminal(callbacks, sync.id)
+    }
+
+    private fun waitTerminal(callbacks: SyncUpdateCallbackQueue, id: Long): SyncState {
+        while (true) {
+            val state = callbacks.getNextSyncUpdate(id)
+            if (state.status != SyncState.Status.RUNNING && state.status != SyncState.Status.NEW) return state
+        }
+    }
+
+    private fun findRecord(soupName: String, id: String): JSONObject? =
+        store.query(QuerySpec.buildExactQuerySpec(soupName, "Id", id, null, null, 10), 0).optJSONObject(0)
+
+    private fun queueEntries(): JSONArray = store.query(
+        QuerySpec.buildAllQuerySpec(SyncQueue.QUEUE_SOUP, SyncQueue.SEQUENCE, QuerySpec.Order.ascending, 1000),
+        0
+    )
+
+    private fun insertCleanRecord(soup: String, id: String) {
+        store.create(
+            soup,
+            JSONObject()
+                .put("Id", id)
+                .put("Name", "name-$id")
+                .put("attributes", JSONObject().put("type", "Account"))
+                .put(SyncTarget.LOCAL, false)
+                .put(SyncTarget.LOCALLY_CREATED, false)
+                .put(SyncTarget.LOCALLY_UPDATED, false)
+                .put(SyncTarget.LOCALLY_DELETED, false)
+        )
+    }
+
+    private fun registerRecordSoup(name: String) {
+        store.registerSoup(
+            name,
+            arrayOf(
+                IndexSpec("Id", SmartStore.Type.string),
+                IndexSpec("Name", SmartStore.Type.string),
+                IndexSpec("AccountId", SmartStore.Type.string),
+                IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string),
+                IndexSpec(SyncTarget.LOCALLY_CREATED, SmartStore.Type.string),
+                IndexSpec(SyncTarget.LOCALLY_UPDATED, SmartStore.Type.string),
+                IndexSpec(SyncTarget.LOCALLY_DELETED, SmartStore.Type.string),
+            )
+        )
+    }
+
+    private fun account(id: String) = JSONObject()
+        .put("Id", id)
+        .put("Name", "name-$id")
+        .put("attributes", JSONObject().put("type", "Account"))
+
+    companion object {
+        private const val DB_NAME = "queueSyncDownConsistencyTestDb"
+        private const val ACCOUNTS = "accounts"
+        private const val CONTACTS = "contacts"
+    }
+
+    // endregion
+}

@@ -1,0 +1,828 @@
+/*
+ * Copyright (c) 2026-present, salesforce.com, inc.
+ * All rights reserved.
+ * Redistribution and use of this software in source and binary forms, with or
+ * without modification, are permitted provided that the following conditions
+ * are met:
+ * - Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ * - Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ * - Neither the name of salesforce.com, inc. nor the names of its contributors
+ * may be used to endorse or promote products derived from this software without
+ * specific prior written permission of salesforce.com, inc.
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+package com.salesforce.androidsdk.mobilesync.manager
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.salesforce.androidsdk.mobilesync.app.MobileSyncSDKManager
+import com.salesforce.androidsdk.mobilesync.manager.QueueSyncUpTaskTest.FakeRestClient
+import com.salesforce.androidsdk.mobilesync.manager.QueueSyncUpTaskTest.Reply
+import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget
+import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget.PermanentErrorPolicy
+import com.salesforce.androidsdk.mobilesync.target.SyncTarget
+import com.salesforce.androidsdk.mobilesync.target.SyncUpTarget
+import com.salesforce.androidsdk.mobilesync.util.SyncOptions
+import com.salesforce.androidsdk.mobilesync.util.SyncQueue
+import com.salesforce.androidsdk.mobilesync.util.SyncState
+import com.salesforce.androidsdk.mobilesync.util.SyncState.MergeMode
+import com.salesforce.androidsdk.mobilesync.util.SyncUpdateCallbackQueue
+import com.salesforce.androidsdk.rest.RestRequest.RestMethod
+import com.salesforce.androidsdk.smartstore.store.IndexSpec
+import com.salesforce.androidsdk.smartstore.store.QuerySpec
+import com.salesforce.androidsdk.smartstore.store.SmartStore
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.IOException
+
+/**
+ * Tests of the error policy of the sync up change queue (PARK / STOP, maxAttempts, 404 on update, parked entries).
+ * Network-free: requests go to a fake rest client, records live in a global store.
+ */
+@RunWith(AndroidJUnit4::class)
+class QueueErrorPolicyTest {
+
+    private lateinit var store: SmartStore
+    private lateinit var manager: SyncManager
+    private lateinit var client: FakeRestClient
+
+    @Before
+    fun setUp() {
+        SyncManager.reset()
+        MobileSyncSDKManager.getInstance().removeGlobalSmartStore(DB_NAME)
+        store = MobileSyncSDKManager.getInstance().getGlobalSmartStore(DB_NAME)
+        manager = SyncManager.getInstance(null, null, store)
+        client = FakeRestClient()
+        manager.restClient = client
+        registerRecordSoup(ACCOUNTS)
+        registerRecordSoup(CONTACTS)
+    }
+
+    @After
+    fun tearDown() {
+        SyncManager.reset()
+        MobileSyncSDKManager.getInstance().removeGlobalSmartStore(DB_NAME)
+    }
+
+    // region PARK (criteria 1, 2, 3, 9, 15)
+
+    @Test
+    fun test_givenRejectedEntryUnderPark_whenSyncUp_thenEntryAndDependantsParkedOthersSent() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        insertCleanRecord(ACCOUNTS, "001S", "Account")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Phone", "r2"))
+        manager.updateLocal(ACCOUNTS, "001S", JSONObject().put("Name", "s1"))
+        client.responder = { if (it.path.endsWith("001R")) Reply(400, REJECTED) else null }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PATCH Account/001R", "PATCH Account/001S"), client.requestLines())
+        val entries = queueEntries()
+        assertEquals(2, entries.length()) // the entry of S was sent and removed
+        val e1 = entries.getJSONObject(0)
+        val e2 = entries.getJSONObject(1)
+        assertEquals("PARKED", e1.getString(SyncQueue.STATUS))
+        assertEquals("PARKED", e2.getString(SyncQueue.STATUS))
+        assertFalse(e1.isNull(SyncQueue.LAST_ERROR))
+        assertEquals(1, e1.getInt(SyncQueue.ATTEMPTS))
+        assertTrue(e2.isNull(SyncQueue.LAST_ERROR))
+        assertEquals(0, e2.optInt(SyncQueue.ATTEMPTS, 0))
+    }
+
+    @Test
+    fun test_givenRejectedCreateOfParent_whenSyncUp_thenWholeDependencyChainParked() {
+        insertCleanRecord(ACCOUNTS, "001X", "Account")
+        manager.createLocal(ACCOUNTS, account("local_p"))
+        manager.updateLocal(ACCOUNTS, "local_p", JSONObject().put("Phone", "p2"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_p"))
+        manager.updateLocal(CONTACTS, "local_c", JSONObject().put("LastName", "c2"))
+        manager.createLocal(CONTACTS, contact("local_g").put("ReportsToId", "local_c"))
+        manager.updateLocal(ACCOUNTS, "001X", JSONObject().put("Name", "x1"))
+        client.responder = { if (it.method == RestMethod.POST && it.path.endsWith("Account")) Reply(400, REJECTED) else null }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("POST Account", "PATCH Account/001X"), client.requestLines())
+        assertEquals(List(5) { "PARKED" }, statuses()) // the entry of the unrelated record was sent and removed
+    }
+
+    @Test
+    fun test_givenRejectedUpsertCreate_whenLaterUpsertSameExternalIdAndInconclusiveLookup_thenBothParked() {
+        manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
+        manager.createLocal(ACCOUNTS, account("local_2").put("ExtId__c", "ext-1"))
+        client.responder = { Reply(400, REJECTED) }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // The upsert, then the destination lookup of the rejected one (something follows it): inconclusive (400)
+        assertEquals(listOf(RestMethod.PATCH, RestMethod.GET), client.requests.map { it.method })
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+    }
+
+    @Test
+    fun test_givenRejectedUpsertCreate_whenLaterUpsertSameExternalIdAndLookupNotFound_thenBothParked() {
+        manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
+        manager.createLocal(ACCOUNTS, account("local_2").put("ExtId__c", "ext-1"))
+        client.responder = { if (it.method == RestMethod.GET) Reply(404, NOT_FOUND) else Reply(400, REJECTED) }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(RestMethod.PATCH, RestMethod.GET), client.requests.map { it.method })
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+    }
+
+    @Test
+    fun test_givenOnlyParkedEntries_whenSyncUpAgain_thenNothingSentAndDone() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        client.responder = { Reply(400, REJECTED) }
+        val first = runQueueSync()
+        client.requests.clear()
+        client.responder = null
+
+        val second = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, first.status)
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertEquals(0, second.totalSize)
+        assertEquals(0, client.requests.size)
+        assertEquals(listOf("PARKED"), statuses())
+    }
+
+    @Test
+    fun test_givenParkedEntry_whenNewUpdateLocal_thenNewEntryParkedWithoutSending() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync()
+        client.requests.clear()
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Phone", "p"))
+        assertEquals(listOf("PARKED", "PENDING"), statuses())
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(0, client.requests.size)
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+    }
+
+    @Test
+    fun test_givenParkedCreate_whenDeleteLocalOfNeverSyncedRecord_thenRecordAndAllEntriesGone() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync()
+        client.requests.clear()
+        manager.updateLocal(ACCOUNTS, "local_1", JSONObject().put("Phone", "p"))
+
+        manager.deleteLocal(ACCOUNTS, "local_1")
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(0, client.requests.size)
+        assertEquals(0, queueEntries().length())
+        assertNull(findRecord(ACCOUNTS, "local_1"))
+    }
+
+    @Test
+    fun test_givenUnparkedEntries_whenSyncUp_thenSentInSequenceOrder() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Phone", "r2"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync()
+        client.requests.clear()
+        client.responder = null
+        unparkAll()
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PATCH Account/001R", "PATCH Account/001R"), client.requestLines())
+        assertEquals("r1", client.requests[0].getRequestBodyAsJson().getString("Name"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenChildRejectedUnderPark_whenSyncUp_thenOnlyChildParked() {
+        manager.createLocal(ACCOUNTS, account("local_p"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_p"))
+        client.nextIds.add("001NEW")
+        client.responder = { if (it.path.endsWith("Contact")) Reply(400, REJECTED) else null }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("POST Account", "POST Contact"), client.requestLines())
+        assertEquals(listOf("PARKED"), statuses())
+        assertNotNull(findRecord(ACCOUNTS, "001NEW"))
+    }
+
+    // endregion
+
+    // region STOP (criteria 4, 16e)
+
+    @Test
+    fun test_givenRejectedEntryUnderStop_whenSyncUp_thenSyncFailsEntryStaysPendingAndLaterUntouched() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        insertCleanRecord(ACCOUNTS, "001S", "Account")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        manager.updateLocal(ACCOUNTS, "001S", JSONObject().put("Name", "s1"))
+        client.responder = { Reply(400, REJECTED) }
+        val target = QueueSyncUpTarget(onPermanentError = PermanentErrorPolicy.STOP)
+
+        val sync = runQueueSync(target)
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        assertEquals(1, client.requests.size)
+        val entries = queueEntries()
+        assertEquals(listOf("PENDING", "PENDING"), statuses())
+        assertEquals(1, entries.getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+        assertFalse(entries.getJSONObject(0).isNull(SyncQueue.LAST_ERROR))
+
+        client.responder = null
+        client.requests.clear()
+        val resync = runResync(sync)
+        assertEquals(SyncState.Status.DONE, resync.status)
+        assertEquals(listOf("PATCH Account/001R", "PATCH Account/001S"), client.requestLines())
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenLocalProblemEntryUnderStop_whenSyncUp_thenSyncFails() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        store.delete(ACCOUNTS, store.lookupSoupEntryId(ACCOUNTS, "Id", "001R"))
+
+        val sync = runQueueSync(QueueSyncUpTarget(onPermanentError = PermanentErrorPolicy.STOP))
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        assertEquals(0, client.requests.size)
+    }
+
+    // endregion
+
+    // region Transient errors and maxAttempts (criteria 5, 6, 16f)
+
+    @Test
+    fun test_givenTransientErrors_whenSyncUp_thenSyncFailsEntryPendingNothingParked() {
+        val replies = listOf(
+            Reply(500, "[]"), Reply(401, "[]"), Reply(408, "[]"), Reply(429, "[]"),
+            Reply(403, """[{"errorCode":"REQUEST_LIMIT_EXCEEDED","message":"limit"}]""")
+        )
+        for ((i, reply) in replies.withIndex()) {
+            val id = "001T$i"
+            insertCleanRecord(ACCOUNTS, id, "Account")
+            manager.updateLocal(ACCOUNTS, id, JSONObject().put("Name", "n"))
+            client.responder = { reply }
+
+            val sync = runQueueSync()
+
+            assertEquals("status ${reply.status}", SyncState.Status.FAILED, sync.status)
+            assertEquals("status ${reply.status}", listOf("PENDING"), statuses())
+            assertEquals("status ${reply.status}", 1, queueEntries().getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+            store.delete(SyncQueue.QUEUE_SOUP, queueEntries().getJSONObject(0).getLong(SmartStore.SOUP_ENTRY_ID))
+        }
+    }
+
+    @Test
+    fun test_givenNoResponse_whenSyncUp_thenSyncFailsEntryPending() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        client.responder = { throw IOException("offline") }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        assertEquals(listOf("PENDING"), statuses())
+        assertEquals(1, queueEntries().getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+    }
+
+    @Test
+    fun test_givenMaxAttemptsTwo_whenTransientErrorTwice_thenEntryAndDependantsParkedSyncStillFailsThenNextRunContinues() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        insertCleanRecord(ACCOUNTS, "001S", "Account")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Phone", "r2"))
+        manager.updateLocal(ACCOUNTS, "001S", JSONObject().put("Name", "s1"))
+        client.responder = { Reply(500, "[]") }
+        val target = QueueSyncUpTarget(maxAttempts = 2)
+
+        val first = runQueueSync(target)
+        assertEquals(SyncState.Status.FAILED, first.status)
+        assertEquals(listOf("PENDING", "PENDING", "PENDING"), statuses())
+        val second = runResync(first)
+        assertEquals(SyncState.Status.FAILED, second.status)
+        assertEquals(listOf("PARKED", "PARKED", "PENDING"), statuses())
+
+        client.responder = null
+        client.requests.clear()
+        val third = runResync(second)
+        assertEquals(SyncState.Status.DONE, third.status)
+        assertEquals(listOf("PATCH Account/001S"), client.requestLines())
+    }
+
+    @Test
+    fun test_givenMaxAttemptsZero_whenManyTransientErrors_thenNeverParked() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        client.responder = { Reply(500, "[]") }
+        var sync = runQueueSync()
+        repeat(4) { sync = runResync(sync) }
+
+        assertEquals(listOf("PENDING"), statuses())
+        assertEquals(5, queueEntries().getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+    }
+
+    // endregion
+
+    // region 404 on update (criteria 11, 12, 13)
+
+    @Test
+    fun test_given404OnDelete_whenSyncUp_thenSuccess() {
+        insertCleanRecord(ACCOUNTS, "001D", "Account")
+        manager.deleteLocal(ACCOUNTS, "001D")
+        client.responder = { Reply(404, NOT_FOUND) }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_given404OnUpdateWithLeaveIfChanged_whenSyncUp_thenParkedWithServerError() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account")
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Phone", "u2"))
+        client.responder = { Reply(404, NOT_FOUND) }
+
+        val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name"), MergeMode.LEAVE_IF_CHANGED))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(1, client.requests.size)
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+        assertTrue(queueEntries().getJSONObject(0).getString(SyncQueue.LAST_ERROR).contains("NOT_FOUND"))
+    }
+
+    @Test
+    fun test_given404OnUpdateWithOverwriteAndFieldlist_whenSyncUp_thenRecordRecreatedAndEntriesRemapped() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account", mapOf("Phone" to "123", "Secret" to "no"))
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "001U"))
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Phone", "456"))
+        client.nextIds.add("001NEW")
+        client.responder = { if (it.path.endsWith("Account/001U") && it.method.name == "PATCH" && client.requests.size == 1) Reply(404, NOT_FOUND) else null }
+
+        val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name", "Phone"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        val lines = client.requestLines()
+        assertEquals("PATCH Account/001U", lines[0])
+        assertEquals("POST Account", lines[1])
+        val body = client.requests[1].getRequestBodyAsJson()
+        assertEquals(setOf("Name", "Phone"), body.keys().asSequence().toSet())
+        assertNull(findRecord(ACCOUNTS, "001U"))
+        assertNotNull(findRecord(ACCOUNTS, "001NEW"))
+        assertTrue(lines.contains("PATCH Account/001NEW"))
+        assertTrue(lines.contains("POST Contact"))
+        val contactBody = client.requests[lines.indexOf("POST Contact")].getRequestBodyAsJson()
+        assertEquals("001NEW", contactBody.getString("AccountId"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_given404OnUpdateWithOverwriteWithoutFieldlist_whenSyncUp_thenParkedWithExplicitError() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account")
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
+        client.responder = { Reply(404, NOT_FOUND) }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(1, client.requests.size)
+        assertEquals(listOf("PARKED"), statuses())
+        assertTrue(queueEntries().getJSONObject(0).getString(SyncQueue.LAST_ERROR).contains("fieldlist"))
+    }
+
+    @Test
+    fun test_given404OnUpdateWithOverwrite_whenRecreateRejected_thenParked() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account")
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
+        client.responder = { if (it.method.name == "PATCH") Reply(404, NOT_FOUND) else Reply(400, REJECTED) }
+
+        val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PARKED"), statuses())
+        assertNotNull(findRecord(ACCOUNTS, "001U"))
+    }
+
+    @Test
+    fun test_given404WithOtherErrorCode_whenUpdate_thenPlainPermanentError() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account")
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
+        client.responder = { Reply(404, """[{"errorCode":"NOT_FOUND_TYPE","message":"The requested resource does not exist"}]""") }
+
+        val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(1, client.requests.size)
+        assertEquals(listOf("PARKED"), statuses())
+    }
+
+    @Test
+    fun test_given404OnUpdateWithLeaveIfChangedUnderStop_whenSyncUp_thenStillParked() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account")
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
+        client.responder = { Reply(404, NOT_FOUND) }
+
+        val sync = runQueueSync(
+            QueueSyncUpTarget(onPermanentError = PermanentErrorPolicy.STOP),
+            SyncOptions.optionsForSyncUp(listOf("Name"), MergeMode.LEAVE_IF_CHANGED)
+        )
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PARKED"), statuses())
+    }
+
+    @Test
+    fun test_given404OnUpdateWithOverwriteWithoutFieldlistUnderStop_whenSyncUp_thenStillParked() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account")
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
+        client.responder = { Reply(404, NOT_FOUND) }
+
+        val sync = runQueueSync(QueueSyncUpTarget(onPermanentError = PermanentErrorPolicy.STOP))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PARKED"), statuses())
+        assertTrue(queueEntries().getJSONObject(0).getString(SyncQueue.LAST_ERROR).contains("fieldlist"))
+    }
+
+    @Test
+    fun test_givenEntityIsDeleted_whenRecreateKeepsExternalIdAndLaterDelete_thenDeleteTargetsNewId() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account", mapOf("ExtId__c" to "ext-9", "Secret" to "no"))
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
+        manager.deleteLocal(ACCOUNTS, "001U")
+        client.nextIds.add("001NEW")
+        var first = true
+        client.responder = {
+            if (first && it.method == RestMethod.PATCH) {
+                first = false
+                Reply(404, """[{"errorCode":"ENTITY_IS_DELETED","message":"deleted"}]""")
+            } else null
+        }
+
+        val sync = runQueueSync(
+            QueueSyncUpTarget("ExtId__c"),
+            SyncOptions.optionsForSyncUp(listOf("Name", "ExtId__c"), MergeMode.OVERWRITE)
+        )
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PATCH Account/001U", "POST Account", "DELETE Account/001NEW"), client.requestLines())
+        val body = client.requests[1].getRequestBodyAsJson()
+        assertEquals(setOf("Name", "ExtId__c"), body.keys().asSequence().toSet())
+        assertEquals("ext-9", body.getString("ExtId__c"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_given404OnUpdateRecreated_whenLaterCreateUsesOldServerIdAsExternalId_thenStillSentAsUpsert() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account", mapOf("Secret" to "no"))
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
+        manager.createLocal(ACCOUNTS, account("local_o").put("ExtId__c", "001U"))
+        client.nextIds.add("001NEW")
+        var first = true
+        client.responder = {
+            if (first && it.method == RestMethod.PATCH) {
+                first = false
+                Reply(404, """[{"errorCode":"ENTITY_IS_DELETED","message":"deleted"}]""")
+            } else null
+        }
+
+        val sync = runQueueSync(
+            QueueSyncUpTarget("ExtId__c"),
+            SyncOptions.optionsForSyncUp(listOf("Name"), MergeMode.OVERWRITE)
+        )
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(RestMethod.PATCH, RestMethod.POST, RestMethod.PATCH), client.requests.map { it.method })
+        assertTrue(client.requests[2].path.contains("ExtId__c"))
+    }
+
+    @Test
+    fun test_givenLookupFailureAndMaxAttemptsOne_whenSyncUp_thenUpsertParkedAndSyncFails() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        manager.createLocal(ACCOUNTS, account("local_u").put("ExtId__c", "ext-1"))
+        client.responder = { if (it.method == RestMethod.GET) throw IOException("offline") else Reply(400, REJECTED) }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c", maxAttempts = 1))
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+        assertEquals(1, queueEntries().getJSONObject(1).getInt(SyncQueue.ATTEMPTS))
+    }
+
+    @Test
+    fun test_givenParkedRoot_whenRunEnds_thenNoPendingDependantRemains() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        insertCleanRecord(ACCOUNTS, "001S", "Account")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        manager.updateLocal(ACCOUNTS, "001S", JSONObject().put("Name", "s1"))
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Phone", "r2"))
+        client.responder = { if (it.path.endsWith("001R") ) Reply(400, REJECTED) else Reply(500, "[]") }
+
+        val sync = runQueueSync()
+
+        // S fails with a transport error: the run ends, but the dependant of the parked root was parked with it
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        assertEquals(listOf("PARKED", "PENDING", "PARKED"), statuses())
+    }
+
+    // endregion
+
+    // region Target JSON (criteria 14, 16g, 16h)
+
+    @Test
+    fun test_givenTarget_whenAsJsonAndBack_thenOptionsKept() {
+        val target = QueueSyncUpTarget("ExtId__c", onPermanentError = PermanentErrorPolicy.STOP, maxAttempts = 3)
+
+        val copy = QueueSyncUpTarget(target.asJSON())
+
+        assertEquals(PermanentErrorPolicy.STOP, copy.onPermanentError)
+        assertEquals(3, copy.maxAttempts)
+    }
+
+    @Test
+    fun test_givenJsonWithoutOptions_whenParsed_thenDefaults() {
+        val json = QueueSyncUpTarget().asJSON()
+        json.remove("onPermanentError")
+        json.remove("maxAttempts")
+
+        val target = QueueSyncUpTarget(json)
+
+        assertEquals(PermanentErrorPolicy.PARK, target.onPermanentError)
+        assertEquals(0, target.maxAttempts)
+    }
+
+    @Test
+    fun test_givenInvalidOptionsInJson_whenParsed_thenDefaults() {
+        for (bad in listOf<Any>("nope", -1, 1.5, "3", true, Long.MAX_VALUE)) {
+            val json = QueueSyncUpTarget().asJSON().put("maxAttempts", bad).put("onPermanentError", "BOGUS")
+
+            val target = QueueSyncUpTarget(json)
+
+            assertEquals(PermanentErrorPolicy.PARK, target.onPermanentError)
+            assertEquals("maxAttempts $bad", 0, target.maxAttempts)
+        }
+    }
+
+    @Test
+    fun test_givenMaxAttemptsAsIntAndLong_whenParsed_thenKept() {
+        assertEquals(4, QueueSyncUpTarget(QueueSyncUpTarget().asJSON().put("maxAttempts", 4)).maxAttempts)
+        assertEquals(4, QueueSyncUpTarget(QueueSyncUpTarget().asJSON().put("maxAttempts", 4L)).maxAttempts)
+        assertEquals(3, QueueSyncUpTarget(QueueSyncUpTarget().asJSON().put("maxAttempts", 3.0)).maxAttempts)
+    }
+
+    @Test
+    fun test_givenNegativeMaxAttempts_whenConstructed_thenRejected() {
+        try {
+            QueueSyncUpTarget(maxAttempts = -1)
+            fail("expected IllegalArgumentException")
+        } catch (e: IllegalArgumentException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun test_givenNamedSync_whenReSyncById_andByName_thenOptionsKept() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        client.responder = { Reply(400, REJECTED) }
+        val target = QueueSyncUpTarget(onPermanentError = PermanentErrorPolicy.STOP, maxAttempts = 5)
+        val options = SyncOptions.optionsForSyncUp(listOf("Name"), MergeMode.LEAVE_IF_CHANGED)
+        val sync = runQueueSync(target, options, "queueSync")
+
+        val byId = runResync(sync)
+        assertEquals(SyncState.Status.FAILED, byId.status)
+        val callbacks = SyncUpdateCallbackQueue(sync.id)
+        manager.reSync("queueSync", callbacks)
+        val byName = waitTerminal(callbacks, sync.id)
+
+        assertEquals(SyncState.Status.FAILED, byName.status)
+        val reloaded = manager.getSyncStatus("queueSync")!!
+        val reloadedTarget = reloaded.target as QueueSyncUpTarget
+        assertEquals(PermanentErrorPolicy.STOP, reloadedTarget.onPermanentError)
+        assertEquals(5, reloadedTarget.maxAttempts)
+        assertEquals(MergeMode.LEAVE_IF_CHANGED, reloaded.mergeMode)
+        assertEquals(listOf("Name"), reloaded.options.fieldlist)
+    }
+
+    // endregion
+
+    // region Dependants details (criteria 16a-16d)
+
+    @Test
+    fun test_givenParkedCreate_whenLocalIdDelete_thenNeverParkedAndEverythingRemoved() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync()
+        assertEquals(listOf("PARKED"), statuses())
+        client.requests.clear()
+        client.responder = null
+        manager.updateLocal(ACCOUNTS, "local_1", JSONObject().put("Phone", "p"))
+        manager.deleteLocal(ACCOUNTS, "local_1")
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(0, client.requests.size)
+        assertEquals(0, queueEntries().length())
+        assertNull(findRecord(ACCOUNTS, "local_1"))
+    }
+
+    @Test
+    fun test_givenSameServerIdInTwoSoups_whenFirstRejected_thenEntryOfOtherSoupParked() {
+        insertCleanRecord(ACCOUNTS, "001Z", "Account")
+        insertCleanRecord(CONTACTS, "001Z", "Account")
+        manager.updateLocal(ACCOUNTS, "001Z", JSONObject().put("Name", "a"))
+        manager.updateLocal(CONTACTS, "001Z", JSONObject().put("Name", "b"))
+        client.responder = { Reply(400, REJECTED) }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(1, client.requests.size)
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+    }
+
+    @Test
+    fun test_givenParkedEntry_whenNewEntryReferencesRecord_thenParkedWhenReached() {
+        manager.createLocal(ACCOUNTS, account("local_p"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync()
+        client.requests.clear()
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_p"))
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(0, client.requests.size)
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+    }
+
+    @Test
+    fun test_givenUnparkedCreateRoot_whenDependantsParked_thenRemappedOnSuccess() {
+        manager.createLocal(ACCOUNTS, account("local_p"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_p"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync()
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+        client.requests.clear()
+        client.responder = null
+        client.nextIds.add("001NEW")
+        unparkAll()
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("POST Account", "POST Contact"), client.requestLines())
+        assertEquals("001NEW", client.requests[1].getRequestBodyAsJson().getString("AccountId"))
+    }
+
+    // endregion
+
+    // region SyncQueue.unpark / parkedEntries
+
+    @Test
+    fun test_givenParkedEntries_whenUnparked_thenPending() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        SyncQueue.park(store, queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it).getLong(SmartStore.SOUP_ENTRY_ID) } })
+        assertEquals(1, SyncQueue.parkedEntries(store).size)
+        assertEquals(0, SyncQueue.pendingEntryIds(store).size)
+
+        unparkAll()
+
+        assertEquals(0, SyncQueue.parkedEntries(store).size)
+        assertEquals(1, SyncQueue.pendingEntryIds(store).size)
+    }
+
+    // endregion
+
+    // region Helpers
+
+    private fun unparkAll() {
+        SyncQueue.unpark(store, SyncQueue.parkedEntries(store).map { it.getLong(SmartStore.SOUP_ENTRY_ID) })
+    }
+
+    private fun statuses(): List<String> = queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it).getString(SyncQueue.STATUS) } }
+
+    private fun runQueueSync(
+        target: QueueSyncUpTarget = QueueSyncUpTarget(),
+        options: SyncOptions = SyncOptions.optionsForSyncUp(emptyList()),
+        name: String? = null,
+    ): SyncState {
+        val sync = manager.createSyncUp(target as SyncUpTarget, options, SyncQueue.QUEUE_SOUP, name)
+        val callbacks = SyncUpdateCallbackQueue(sync.id)
+        manager.runSync(sync, callbacks)
+        return waitTerminal(callbacks, sync.id)
+    }
+
+    private fun runResync(sync: SyncState): SyncState {
+        val callbacks = SyncUpdateCallbackQueue(sync.id)
+        manager.reSync(sync.id, callbacks)
+        return waitTerminal(callbacks, sync.id)
+    }
+
+    private fun waitTerminal(callbacks: SyncUpdateCallbackQueue, id: Long): SyncState {
+        while (true) {
+            val state = callbacks.getNextSyncUpdate(id)
+            if (state.status != SyncState.Status.RUNNING && state.status != SyncState.Status.NEW) return state
+        }
+    }
+
+    private fun findRecord(soupName: String, id: String): JSONObject? {
+        val rows = store.query(QuerySpec.buildExactQuerySpec(soupName, "Id", id, null, null, 10), 0)
+        return rows.optJSONObject(0)
+    }
+
+    private fun queueEntries(): JSONArray = store.query(
+        QuerySpec.buildAllQuerySpec(SyncQueue.QUEUE_SOUP, SyncQueue.SEQUENCE, QuerySpec.Order.ascending, 100),
+        0
+    )
+
+    private fun insertCleanRecord(soup: String, id: String, type: String, extra: Map<String, String> = emptyMap()) {
+        val record = JSONObject()
+            .put("Id", id)
+            .put("Name", "name-$id")
+            .put("attributes", JSONObject().put("type", type))
+            .put(SyncTarget.LOCAL, false)
+            .put(SyncTarget.LOCALLY_CREATED, false)
+            .put(SyncTarget.LOCALLY_UPDATED, false)
+            .put(SyncTarget.LOCALLY_DELETED, false)
+        extra.forEach { (k, v) -> record.put(k, v) }
+        store.create(soup, record)
+    }
+
+    private fun registerRecordSoup(name: String) {
+        store.registerSoup(
+            name,
+            arrayOf(
+                IndexSpec("Id", SmartStore.Type.string),
+                IndexSpec("Name", SmartStore.Type.string),
+                IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string),
+                IndexSpec(SyncTarget.LOCALLY_CREATED, SmartStore.Type.string),
+                IndexSpec(SyncTarget.LOCALLY_UPDATED, SmartStore.Type.string),
+                IndexSpec(SyncTarget.LOCALLY_DELETED, SmartStore.Type.string),
+            )
+        )
+    }
+
+    private fun account(id: String) = JSONObject()
+        .put("Id", id)
+        .put("Name", "name-$id")
+        .put("attributes", JSONObject().put("type", "Account"))
+
+    private fun contact(id: String) = JSONObject()
+        .put("Id", id)
+        .put("LastName", "last-$id")
+        .put("attributes", JSONObject().put("type", "Contact"))
+
+    companion object {
+        private const val DB_NAME = "queueErrorPolicyTestDb"
+        private const val ACCOUNTS = "accounts"
+        private const val CONTACTS = "contacts"
+        private const val REJECTED = """[{"errorCode":"INVALID_FIELD","message":"bad value"}]"""
+        private const val NOT_FOUND = """[{"errorCode":"NOT_FOUND","message":"The requested resource does not exist"}]"""
+    }
+
+    // endregion
+}

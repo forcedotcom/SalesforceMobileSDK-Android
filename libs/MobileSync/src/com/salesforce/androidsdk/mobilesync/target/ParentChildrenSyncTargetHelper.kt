@@ -31,6 +31,7 @@ import android.text.TextUtils.join
 import com.salesforce.androidsdk.mobilesync.manager.SyncManager
 import com.salesforce.androidsdk.mobilesync.util.ChildrenInfo
 import com.salesforce.androidsdk.mobilesync.util.ParentInfo
+import com.salesforce.androidsdk.mobilesync.util.SyncQueue
 import com.salesforce.androidsdk.smartstore.store.QuerySpec
 import com.salesforce.androidsdk.smartstore.store.SmartSqlHelper
 import com.salesforce.androidsdk.smartstore.store.SmartStore
@@ -59,6 +60,9 @@ object ParentChildrenSyncTargetHelper {
         synchronized(smartStore.database) {
             try {
                 smartStore.beginTransaction()
+                // Ids saved per soup: their queued edits are dropped, the server version wins
+                val savedParentIds = mutableListOf<String>()
+                val savedChildrenIds = mutableListOf<String>()
                 for (i in 0 until recordTrees.length()) {
                     val record = recordTrees.getJSONObject(i)
                     val parent = JSONObject(record.toString())
@@ -69,13 +73,13 @@ object ParentChildrenSyncTargetHelper {
                     // Saving parent
                     target.addSyncId(parent, syncId)
                     target.cleanRecord(parent)
-                    target.cleanAndSaveInSmartStore(
+                    target.cleanAndSaveInSmartStoreStrict(
                         smartStore,
                         parentInfo.soupName,
                         parent,
-                        parentInfo.idFieldName,
-                        false
+                        parentInfo.idFieldName
                     )
+                    parent.optString(parentInfo.idFieldName).takeIf { it.isNotEmpty() }?.let { savedParentIds.add(it) }
 
                     // Put server id of parent in children
                     for (j in 0 until children.length()) {
@@ -88,15 +92,17 @@ object ParentChildrenSyncTargetHelper {
                         // Saving child
                         target.addSyncId(child, syncId)
                         target.cleanRecord(child)
-                        target.cleanAndSaveInSmartStore(
+                        target.cleanAndSaveInSmartStoreStrict(
                             smartStore,
                             childrenInfo.soupName,
                             child,
-                            childrenInfo.idFieldName,
-                            false
+                            childrenInfo.idFieldName
                         )
+                        child.optString(childrenInfo.idFieldName).takeIf { it.isNotEmpty() }?.let { savedChildrenIds.add(it) }
                     }
                 }
+                SyncQueue.dropEntries(smartStore, parentInfo.soupName, savedParentIds)
+                SyncQueue.dropEntries(smartStore, childrenInfo.soupName, savedChildrenIds)
                 smartStore.setTransactionSuccessful()
             } finally {
                 smartStore.endTransaction()

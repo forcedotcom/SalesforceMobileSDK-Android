@@ -31,6 +31,7 @@ import android.text.TextUtils.join
 import com.salesforce.androidsdk.mobilesync.manager.SyncManager
 import com.salesforce.androidsdk.mobilesync.util.Constants
 import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
+import com.salesforce.androidsdk.mobilesync.util.SyncQueue
 import com.salesforce.androidsdk.smartstore.store.QuerySpec
 import com.salesforce.androidsdk.smartstore.store.SmartStore
 import com.salesforce.androidsdk.util.JSONObjectHelper
@@ -193,14 +194,38 @@ abstract class SyncTarget @JvmOverloads constructor(
         idFieldName: String?,
         handleTx: Boolean
     ) {
-        if (record.has(SmartStore.SOUP_ENTRY_ID)) {
+        writeToSmartStore(smartStore, soupName, record, idFieldName, handleTx)
+    }
+
+    /**
+     * Cleans and saves a record of a sync down page inside the caller's transaction. Unlike
+     * [cleanAndSaveInSmartStore], a write that SmartStore reports as not done (null result, no exception)
+     * throws, so the transaction rolls back and the sync fails instead of committing with the old record
+     * in place and its queued edits dropped.
+     */
+    @Throws(JSONException::class)
+    internal fun cleanAndSaveInSmartStoreStrict(
+        smartStore: SmartStore,
+        soupName: String,
+        record: JSONObject,
+        idFieldName: String?
+    ) {
+        cleanRecord(record)
+        writeToSmartStore(smartStore, soupName, record, idFieldName, false)
+            ?: throw SmartStore.SmartStoreException("Failed to save record in soup $soupName")
+    }
+
+    @Throws(JSONException::class)
+    private fun writeToSmartStore(
+        smartStore: SmartStore,
+        soupName: String,
+        record: JSONObject,
+        idFieldName: String?,
+        handleTx: Boolean
+    ): JSONObject? {
+        return if (record.has(SmartStore.SOUP_ENTRY_ID)) {
             // Record came from smartstore
-            smartStore.update(
-                soupName,
-                record,
-                record.getLong(SmartStore.SOUP_ENTRY_ID),
-                handleTx
-            )
+            smartStore.update(soupName, record, record.getLong(SmartStore.SOUP_ENTRY_ID), handleTx)
         } else {
             // Record came from server
             smartStore.upsert(soupName, record, idFieldName, handleTx)
@@ -235,23 +260,28 @@ abstract class SyncTarget @JvmOverloads constructor(
         synchronized(smartStore.database) {
             try {
                 smartStore.beginTransaction()
+                val savedIds = mutableListOf<String>()
                 for (i in 0 until records.length()) {
                     val record = JSONObject(records.getJSONObject(i).toString())
                     addSyncId(record, syncId)
-                    cleanAndSaveInSmartStore(
-                        syncManager.smartStore,
-                        soupName,
-                        record,
-                        idFieldName,
-                        false
-                    )
+                    cleanAndSaveInSmartStoreStrict(smartStore, soupName, record, idFieldName)
+                    record.optString(idFieldName).takeIf { it.isNotEmpty() }?.let { savedIds.add(it) }
                 }
+                // The server version wins over the queued edits of the records just saved
+                if (dropsQueueEntriesOnSave) SyncQueue.dropEntries(smartStore, soupName, savedIds)
                 smartStore.setTransactionSuccessful()
             } finally {
                 smartStore.endTransaction()
             }
         }
     }
+
+    /**
+     * True if the records saved by a sync down with this target replace the queued edits of the same
+     * records (see [SyncQueue.dropEntries]). False for the targets that do not save records into app soups.
+     */
+    internal open val dropsQueueEntriesOnSave: Boolean
+        get() = true
 
     @Throws(JSONException::class)
     fun addSyncId(record: JSONObject, syncId: Long) {
