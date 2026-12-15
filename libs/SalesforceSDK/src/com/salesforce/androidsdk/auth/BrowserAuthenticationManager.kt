@@ -27,6 +27,7 @@ package com.salesforce.androidsdk.auth
 
 import android.R.anim.slide_in_left
 import android.R.anim.slide_out_right
+import android.annotation.SuppressLint
 import android.app.Activity.RESULT_CANCELED
 import android.app.AlertDialog
 import android.content.Context
@@ -77,6 +78,8 @@ internal data class BrowserAttemptContext(
     val oAuthConfig: OAuthConfig,
     val codeVerifier: String,
     val isAdminLogin: Boolean,
+    /** The login-server URL that produced the authorization URL, used as the token endpoint. */
+    val loginServerUrl: String,
 )
 
 /**
@@ -147,14 +150,12 @@ internal class BrowserAuthenticationManager(private val context: Context) {
 
     // region Attempt context (snapshot at launch; persisted across Activity recreation)
 
-    @VisibleForTesting
+    // Attempt context — accessed from production code (LoginActivity.onNewIntent) so
+    // @VisibleForTesting is intentionally omitted; `internal` provides test accessibility.
     internal var attemptOAuthConfig: OAuthConfig? = null
-
-    @VisibleForTesting
-    internal var attemptCodeVerifier: String? = null
-
-    @VisibleForTesting
-    internal var attemptIsAdminLogin: Boolean = false
+    @VisibleForTesting internal var attemptCodeVerifier: String? = null
+    @VisibleForTesting internal var attemptIsAdminLogin: Boolean = false
+    @VisibleForTesting internal var attemptLoginServerUrl: String = ""
 
     // endregion
 
@@ -187,10 +188,16 @@ internal class BrowserAuthenticationManager(private val context: Context) {
      *                         omits the `prompt=login` parameter.
      * @param onCompleted      Callback with parsed redirect result + attempt context.
      * @param onCancelled      Callback when the tab is dismissed without a redirect.
+     * @param onLaunchFailed   Callback when [launcher] throws (e.g. no browser installed).
+     *                         Distinct from [onCancelled]: failure is not a user action and should
+     *                         restore the login UI without notifying [onAuthFlowCancelled].
+     * @param loginServerUrl   The login-server URL that produced [url]; bound into the token
+     *                         exchange so a concurrent server-picker change cannot redirect
+     *                         the code to the wrong endpoint.
      * @param sdkManager       Defaults to [SalesforceSDKManager.getInstance]; override in tests.
      * @param callbackSchemeRegistered Override for testing; defaults to [isCallbackSchemeRegistered].
      */
-    @OptIn(ExperimentalInitialNavigationCanLeaveBrowser::class)
+    @SuppressLint("ExperimentalApi")
     fun launch(
         url: String,
         launcher: ActivityResultLauncher<Intent>,
@@ -200,6 +207,8 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         sharedBrowserSession: Boolean,
         onCompleted: (code: String?, error: String?, errorDesc: String?, attempt: BrowserAttemptContext) -> Unit,
         onCancelled: () -> Unit,
+        onLaunchFailed: (() -> Unit)? = null,
+        loginServerUrl: String = "",
         topBarColor: Color? = null,
         sdkManager: SalesforceSDKManager = SalesforceSDKManager.getInstance(),
         callbackSchemeRegistered: (String) -> Boolean = ::isCallbackSchemeRegistered,
@@ -208,6 +217,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         attemptOAuthConfig = oAuthConfig
         attemptCodeVerifier = codeVerifier
         attemptIsAdminLogin = isAdminLogin
+        attemptLoginServerUrl = loginServerUrl
 
         // Store callbacks.
         this.onCompleted = onCompleted
@@ -280,9 +290,9 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         }.onFailure { throwable ->
             e(TAG, "Unable to launch Advanced Authentication, Chrome browser not installed.", throwable)
             makeText(context, "To log in, install Chrome.", LENGTH_LONG).show()
-            // Fire the cancellation callback so LoginActivity resets its UI (e.g. clearWebView)
-            // as the original loadLoginPageInCustomTab did by calling clearWebView() on failure.
-            onCancelled?.invoke()
+            // A launch failure is not a user-driven cancellation: use the dedicated recovery
+            // callback so callers can clearWebView() without also invoking onAuthFlowCancelled.
+            onLaunchFailed?.invoke()
         }
     }
 
@@ -318,7 +328,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
 
         val params = UriFragmentParser.parse(data)
         val error = params["error"]
-        val attempt = BrowserAttemptContext(config, attemptCodeVerifier ?: "", attemptIsAdminLogin)
+        val attempt = BrowserAttemptContext(config, attemptCodeVerifier ?: "", attemptIsAdminLogin, attemptLoginServerUrl)
         onCompleted?.invoke(params["code"], error, params["error_description"], attempt)
         return true
     }
@@ -350,6 +360,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         outState.putBoolean(KEY_COMPLETED_VIA_ADMIN_TAB, isCompletedViaAdminTab)
         outState.putString(KEY_CODE_VERIFIER, attemptCodeVerifier)
         outState.putParcelable(KEY_OAUTH_CONFIG, attemptOAuthConfig)
+        outState.putString(KEY_LOGIN_SERVER_URL, attemptLoginServerUrl)
     }
 
     /**
@@ -367,6 +378,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         attemptCodeVerifier = savedState.getString(KEY_CODE_VERIFIER)
         @Suppress("DEPRECATION") // getParcelable(key, Class) requires API 33; min is 31.
         attemptOAuthConfig = savedState.getParcelable(KEY_OAUTH_CONFIG)
+        attemptLoginServerUrl = savedState.getString(KEY_LOGIN_SERVER_URL, "")
     }
 
     // endregion
@@ -416,7 +428,6 @@ internal class BrowserAuthenticationManager(private val context: Context) {
             .not()
     }
 
-    @OptIn(ExperimentalInitialNavigationCanLeaveBrowser::class)
     @VisibleForTesting
     internal fun CustomTabsIntent.Builder.configureEphemeralBrowsing(
         enabled: Boolean,
@@ -432,6 +443,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         setEphemeralBrowsingEnabled(true)
     }
 
+    @SuppressLint("QueryPermissionsNeeded") // The manifest already declares <queries> for the browser package.
     private fun doesBrowserExist(customTabBrowser: String?) =
         when (customTabBrowser) {
             null -> false
@@ -456,5 +468,6 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         private const val KEY_COMPLETED_VIA_ADMIN_TAB = "bam_completed_via_admin_tab"
         private const val KEY_CODE_VERIFIER = "bam_code_verifier"
         private const val KEY_OAUTH_CONFIG = "bam_oauth_config"
+        private const val KEY_LOGIN_SERVER_URL = "bam_login_server_url"
     }
 }

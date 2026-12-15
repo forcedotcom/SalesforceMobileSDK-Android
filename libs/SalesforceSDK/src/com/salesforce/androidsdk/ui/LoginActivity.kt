@@ -258,8 +258,9 @@ open class LoginActivity : FragmentActivity() {
      * Manages the Custom Tab (Advanced Authentication / browser login) lifecycle.
      * Callbacks are armed eagerly so the manager works even when [onCreate] is
      * never called (e.g. direct instantiation in tests).
+     * [VisibleForTesting] is intentionally omitted: this field is accessed from production
+     * code throughout the class; `internal` provides test accessibility.
      */
-    @VisibleForTesting
     internal var browserAuthManager = BrowserAuthenticationManager(this).also {
         it.onCompleted = buildBrowserOnCompleted()
         it.onCancelled = buildBrowserOnCancelled()
@@ -1065,8 +1066,8 @@ open class LoginActivity : FragmentActivity() {
     /**
      * Launches a browser Custom Tab by delegating to [browserAuthManager], then
      * registers the auth-type and browser-login feature markers.
+     * Not annotated @VisibleForTesting: called from production code and also verifiable from tests.
      */
-    @VisibleForTesting
     internal fun launchBrowserCustomTab(
         url: String,
         launcher: androidx.activity.result.ActivityResultLauncher<Intent>,
@@ -1091,6 +1092,10 @@ open class LoginActivity : FragmentActivity() {
             sharedBrowserSession = sharedBrowserSession,
             onCompleted = buildBrowserOnCompleted(),
             onCancelled = buildBrowserOnCancelled(),
+            // Distinct from onCancelled: a failed launch restores the picker without
+            // calling onAuthFlowCancelled, matching the original loadLoginPageInCustomTab behavior.
+            onLaunchFailed = { clearWebView() },
+            loginServerUrl = viewModel.selectedServer.value ?: "",
             topBarColor = viewModel.topBarColor,
         )
     }
@@ -1113,10 +1118,13 @@ open class LoginActivity : FragmentActivity() {
                     viewModel.oAuthConfig = attempt.oAuthConfig
                     viewModel.showServerPicker.value = false
                     viewModel.loading.value = true
+                    // Pass the launch-time server explicitly so a concurrent server-picker
+                    // change cannot redirect the authorization code to the wrong token endpoint.
                     viewModel.onWebServerFlowComplete(
                         code,
                         ::onAuthFlowError,
                         ::onAuthFlowSuccess,
+                        loginServer = attempt.loginServerUrl.ifEmpty { null },
                         onAuthFlowFinished = ::onAuthFlowFinished,
                     )
                 }

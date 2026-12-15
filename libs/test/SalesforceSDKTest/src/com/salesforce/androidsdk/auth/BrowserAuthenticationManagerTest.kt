@@ -112,20 +112,24 @@ class BrowserAuthenticationManagerTest {
         codeVerifier: String = defaultVerifier,
         isAdminLogin: Boolean = false,
         sharedBrowserSession: Boolean = false,
+        loginServerUrl: String = "https://test.salesforce.com",
         sdkManager: SalesforceSDKManager = mockk(relaxed = true),
+        launcher: ActivityResultLauncher<Intent> = stubLauncher(),
+        onLaunchFailed: (() -> Unit)? = null,
     ) {
-        val stubLauncher = stubLauncher()
         every { sdkManager.customTabBrowser } returns null
         every { sdkManager.useEphemeralSessionForAdvancedAuth } returns false
         manager.launch(
             url = "https://test.salesforce.com/services/oauth2/authorize?client_id=X",
-            launcher = stubLauncher,
+            launcher = launcher,
             oAuthConfig = oAuthConfig,
             codeVerifier = codeVerifier,
             isAdminLogin = isAdminLogin,
             sharedBrowserSession = sharedBrowserSession,
             onCompleted = ::onCompleted,
             onCancelled = ::onCancelled,
+            onLaunchFailed = onLaunchFailed,
+            loginServerUrl = loginServerUrl,
             callbackSchemeRegistered = { true },
             sdkManager = sdkManager,
         )
@@ -199,6 +203,25 @@ class BrowserAuthenticationManagerTest {
         manager.handleActivityResult(RESULT_CANCELED)
         manager.resolvePendingCancellation(isFinishing = false, isDestroyed = false)
         assertEquals(0, cancelledCalls)
+    }
+
+    /**
+     * Regression guard for P2: a launcher that throws must invoke [onLaunchFailed], NOT
+     * [onCancelled]. The original loadLoginPageInCustomTab called clearWebView() on failure
+     * without calling onAuthFlowCancelled; routing through onCancelled would change that.
+     */
+    @Test
+    fun launch_whenLauncherThrows_invokesOnLaunchFailedNotOnCancelled() {
+        var launchFailedCalls = 0
+        val throwingLauncher: ActivityResultLauncher<Intent> = mockk(relaxed = true)
+        every { throwingLauncher.launch(any()) } throws android.content.ActivityNotFoundException("No browser")
+        // Run on main thread: the failure path calls Toast.makeText which requires a Looper.
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            armManager(launcher = throwingLauncher, onLaunchFailed = { launchFailedCalls++ })
+        }
+
+        assertEquals(1, launchFailedCalls)
+        assertEquals(0, cancelledCalls) // onCancelled must NOT fire for a launch failure
     }
 
     // endregion
@@ -279,6 +302,21 @@ class BrowserAuthenticationManagerTest {
         manager.handleRedirectIntent(redirectIntent("code=X"))
         assertEquals(config2, lastAttempt?.oAuthConfig)
         assertEquals("v2", lastAttempt?.codeVerifier)
+    }
+
+    /**
+     * Regression guard for P1: if server selection changes while the tab is open (e.g. the user
+     * opens the picker and selects a different server), the token exchange must still use the
+     * server that produced the authorization code — not the new selection.
+     */
+    @Test
+    fun launch_loginServerUrl_boundToAttemptNotCurrentSelection() {
+        val launchServer = "https://acme.my.salesforce.com"
+        armManager(loginServerUrl = launchServer)
+        // Simulate server picker changing selection while the tab is open.
+        // The redirect arrives carrying a code for the original server.
+        manager.handleRedirectIntent(redirectIntent("code=AUTHCODE"))
+        assertEquals(launchServer, lastAttempt?.loginServerUrl)
     }
 
     // endregion

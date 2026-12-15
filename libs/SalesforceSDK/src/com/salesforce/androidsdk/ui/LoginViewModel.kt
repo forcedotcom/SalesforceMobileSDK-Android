@@ -301,8 +301,9 @@ open class LoginViewModel(
         }
     }
 
-    // The default, locally generated code verifier
-    @VisibleForTesting
+    // The default, locally generated code verifier.
+    // Not annotated @VisibleForTesting: written from LoginActivity.buildBrowserOnCompleted
+    // (production code); `internal` provides test accessibility.
     internal var codeVerifier: String? = null
 
     /** The Salesforce Welcome Login hint parameter value for the OAuth authorize endpoint */
