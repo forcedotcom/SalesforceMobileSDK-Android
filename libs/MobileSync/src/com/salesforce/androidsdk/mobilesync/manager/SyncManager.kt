@@ -692,8 +692,8 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      * large volumes. It does not require the sync manager to be accepting syncs.
      *
      * A record soup must use either queue-based or flag-based sync up, never both: this API sets the
-     * dirty flags that flag-based sync up reads, and nothing reads the queue yet, so mixing both on
-     * the same soup is unsupported.
+     * dirty flags that flag-based sync up reads, and a queue sync (`QueueSyncUpTarget`) replays the queue,
+     * so mixing both on the same soup is unsupported.
      *
      * @param soupName Name of the record soup
      * @param record The record to create. It is not modified.
@@ -715,8 +715,8 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      * from the JSON object instead, so it would not be part of the changes).
      *
      * A record soup must use either queue-based or flag-based sync up, never both: this API sets the
-     * dirty flags that flag-based sync up reads, and nothing reads the queue yet, so mixing both on
-     * the same soup is unsupported.
+     * dirty flags that flag-based sync up reads, and a queue sync (`QueueSyncUpTarget`) replays the queue,
+     * so mixing both on the same soup is unsupported.
      *
      * @param soupName Name of the record soup
      * @param id Id of the record (local or server id)
@@ -738,8 +738,8 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      * `__local__` and `__locally_deleted__` are set to true; the other flags are unchanged.
      *
      * A record soup must use either queue-based or flag-based sync up, never both: this API sets the
-     * dirty flags that flag-based sync up reads, and nothing reads the queue yet, so mixing both on
-     * the same soup is unsupported.
+     * dirty flags that flag-based sync up reads, and a queue sync (`QueueSyncUpTarget`) replays the queue,
+     * so mixing both on the same soup is unsupported.
      *
      * @param soupName Name of the record soup
      * @param id Id of the record (local or server id)

@@ -52,8 +52,8 @@ import java.net.URLEncoder
  * - UPDATE: `PATCH /sobjects/<type>/<id>` with the `changes` of the entry
  * - DELETE: `DELETE /sobjects/<type>/<id>`
  *
- * The `fieldlist`, `createFieldlist` and `updateFieldlist` options are ignored, and so is the merge
- * mode (until conflict detection is supported for queue syncs). The replay itself is done by
+ * The `createFieldlist` and `updateFieldlist` options are ignored. `fieldlist` and the merge mode are
+ * read only by the 404-on-update recovery (there is no conflict detection for queue syncs yet). The replay itself is done by
  * [com.salesforce.androidsdk.mobilesync.manager.QueueSyncUpTask].
  *
  * Error policy: transport errors (no response, 5xx, 401, 408, 429, `REQUEST_LIMIT_EXCEEDED`) fail the
