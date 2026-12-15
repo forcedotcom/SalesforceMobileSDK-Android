@@ -45,10 +45,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.IOException
 import java.net.InetAddress
+import java.security.Security
+import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 
 /**
- * Tests for the opt-in bundled Conscrypt TLS provider used by [HttpAccess] clients.
+ * Tests for the (default-on, opt-out) bundled Conscrypt TLS provider used by [HttpAccess] clients.
  */
 @RunWith(AndroidJUnit4::class)
 class HttpAccessConscryptTest {
@@ -57,17 +59,57 @@ class HttpAccessConscryptTest {
 
     @After
     fun tearDown() {
-        HttpAccess.setBundledConscryptEnabled(false)
-    }
-
-    @Test
-    fun test_givenDefaults_whenChecked_thenBundledConscryptIsDisabled() {
-        assertFalse(HttpAccess.isBundledConscryptEnabled())
-    }
-
-    @Test
-    fun test_givenBundledConscryptEnabled_whenBuilderCreated_thenStillOffersTls13WithTls12Fallback() {
+        HttpAccess.setBundledConscryptProcessWide(false)
         HttpAccess.setBundledConscryptEnabled(true)
+    }
+
+    @Test
+    fun test_givenDefaults_whenChecked_thenBundledConscryptIsEnabledAndNotProcessWide() {
+        assertTrue(HttpAccess.isBundledConscryptEnabled())
+        assertFalse(HttpAccess.isBundledConscryptProcessWide())
+    }
+
+    @Test
+    fun test_givenDefaults_whenBuilderCreated_thenUsesBundledConscryptSocketFactory() {
+        assertTrue(usesBundledConscrypt())
+    }
+
+    @Test
+    fun test_givenOptedOut_whenBuilderCreated_thenUsesDeviceTlsProvider() {
+        HttpAccess.setBundledConscryptEnabled(false)
+        assertFalse(usesBundledConscrypt())
+    }
+
+    @Test
+    fun test_givenDefaults_whenBuilderCreated_thenSecurityProvidersUnchanged() {
+        val before = Security.getProviders().map { it.name }
+        httpAccess.createNewClientBuilder()
+        assertEquals(before, Security.getProviders().map { it.name })
+    }
+
+    @Test
+    fun test_givenProcessWide_whenEnabled_thenConscryptIsTopProviderForOtherLibraries() {
+        HttpAccess.setBundledConscryptProcessWide(true)
+        assertEquals("Conscrypt", Security.getProviders().first().name)
+        assertEquals("Conscrypt", SSLContext.getInstance("TLS").provider.name)
+    }
+
+    @Test
+    fun test_givenProcessWide_whenTurnedOff_thenProviderIsRemoved() {
+        HttpAccess.setBundledConscryptProcessWide(true)
+        HttpAccess.setBundledConscryptProcessWide(false)
+        assertEquals(null, Security.getProvider("Conscrypt"))
+    }
+
+    @Test
+    fun test_givenProcessWide_whenOptedOut_thenProviderIsNotInstalled() {
+        HttpAccess.setBundledConscryptEnabled(false)
+        HttpAccess.setBundledConscryptProcessWide(true)
+        assertEquals(null, Security.getProvider("Conscrypt"))
+    }
+
+    @Test
+    fun test_givenDefaults_whenBuilderCreated_thenStillOffersTls13WithTls12Fallback() {
         val spec = httpAccess.createNewClientBuilder().build().connectionSpecs.single()
         assertEquals(ConnectionSpec.MODERN_TLS.tlsVersions, spec.tlsVersions)
     }
@@ -83,8 +125,7 @@ class HttpAccessConscryptTest {
     }
 
     @Test
-    fun test_givenBundledConscryptEnabled_whenServerCertificateNotTrusted_thenHandshakeFails() {
-        HttpAccess.setBundledConscryptEnabled(true)
+    fun test_givenDefaults_whenServerCertificateNotTrusted_thenHandshakeFails() {
         val host = InetAddress.getByName("localhost").canonicalHostName
         val certificate = HeldCertificate.Builder().addSubjectAlternativeName(host).build()
         val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
@@ -105,8 +146,7 @@ class HttpAccessConscryptTest {
     }
 
     @Test
-    fun test_givenBundledConscryptEnabled_whenRequestToCloudflareTrace_thenOffersHybridMlKem() {
-        HttpAccess.setBundledConscryptEnabled(true)
+    fun test_givenDefaults_whenRequestToCloudflareTrace_thenOffersHybridMlKem() {
         val trace = fetchTrace()
         assumeNotNull("Network unavailable", trace)
         assertTrue(trace, trace!!.contains("tls=TLSv1.3"))
@@ -114,11 +154,16 @@ class HttpAccessConscryptTest {
     }
 
     @Test
-    fun test_givenBundledConscryptDisabled_whenRequestToCloudflareTrace_thenRequestSucceeds() {
+    fun test_givenOptedOut_whenRequestToCloudflareTrace_thenRequestSucceeds() {
+        HttpAccess.setBundledConscryptEnabled(false)
         val trace = fetchTrace()
         assumeNotNull("Network unavailable", trace)
         assertTrue(trace, trace!!.contains("tls=TLSv1.3"))
     }
+
+    @Suppress("DEPRECATION")
+    private fun usesBundledConscrypt() =
+        httpAccess.createNewClientBuilder().build().sslSocketFactory.javaClass.name.startsWith("org.conscrypt.")
 
     private fun fetchTrace(): String? = try {
         httpAccess.createNewClientBuilder().build()

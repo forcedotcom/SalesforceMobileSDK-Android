@@ -43,6 +43,7 @@ import org.conscrypt.Conscrypt;
 import java.io.IOException;
 import java.security.KeyStore;
 import java.security.Provider;
+import java.security.Security;
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
@@ -82,31 +83,35 @@ public class HttpAccess {
     // Singleton instance.
     public static HttpAccess DEFAULT;
 
-    // Whether clients use the bundled Conscrypt TLS provider (see setBundledConscryptEnabled).
-    private static volatile boolean bundledConscryptEnabled = false;
+    // Whether MSDK's clients use the bundled Conscrypt TLS provider (see setBundledConscryptEnabled).
+    private static volatile boolean bundledConscryptEnabled = true;
 
-    // Bundled Conscrypt provider; created lazily and only used to build SSL contexts for
-    // MSDK's OkHttp clients, never installed process-wide.
+    // Whether the bundled provider is also installed process-wide (see setBundledConscryptProcessWide).
+    private static volatile boolean bundledConscryptProcessWide = false;
+
+    // Bundled Conscrypt provider; created lazily.
     private static Provider conscryptProvider;
 
     /**
-     * Opts MSDK's own OkHttp clients in or out of the TLS stack bundled with the SDK
-     * (Conscrypt), which offers the hybrid post-quantum key exchange X25519MLKEM768 on
-     * TLS 1.3 connections. Off by default: clients then use the device's TLS provider
-     * and no ML-KEM is offered on current Android versions.
+     * Enables or disables the TLS stack bundled with the SDK (Conscrypt) for MSDK's own
+     * OkHttp clients. It is enabled by default: it adds the hybrid post-quantum key
+     * exchange X25519MLKEM768 to TLS 1.3 connections, which the device's TLS provider
+     * does not offer on current Android versions. Pass false to opt out and use the
+     * device's TLS provider.
      * <p>
      * Applies to clients created by {@link #createNewClientBuilder()} after the call, so
      * call it before the SDK is initialized (for example in {@code Application.onCreate}).
-     * The bundled provider is only used by MSDK's clients; it is not installed as a
-     * process-wide security provider. Certificate validation still uses the platform's
-     * default trust manager (system and user CAs, network security configuration). If
-     * the bundled provider cannot be initialized, clients silently use the device's
-     * TLS provider.
+     * Certificate validation still uses the platform's default trust manager (system and
+     * user CAs, network security configuration). If the bundled provider cannot be
+     * initialized, clients silently use the device's TLS provider.
+     * <p>
+     * Disabling also disables {@link #setBundledConscryptProcessWide(boolean)}.
      *
-     * @param enabled True to use the bundled Conscrypt provider.
+     * @param enabled False to opt out of the bundled Conscrypt provider.
      */
     public static void setBundledConscryptEnabled(boolean enabled) {
         bundledConscryptEnabled = enabled;
+        updateProcessWideProvider();
     }
 
     /**
@@ -114,6 +119,54 @@ public class HttpAccess {
      */
     public static boolean isBundledConscryptEnabled() {
         return bundledConscryptEnabled;
+    }
+
+    /**
+     * Also installs the bundled Conscrypt provider as the app's top security provider
+     * ({@code Security.insertProviderAt(provider, 1)}), so that other libraries in the
+     * process that talk to Salesforce directly, without going through
+     * {@code RestClient}/{@code HttpAccess}, also get the hybrid post-quantum key
+     * exchange. Off by default.
+     * <p>
+     * This changes TLS for every library in the process that creates its connections
+     * through the default JSSE providers after the call, so use it only if the app needs
+     * it. Call it early (for example in {@code Application.onCreate}): connections and
+     * factories that were created earlier keep the provider they were built with. Has no
+     * effect while {@link #setBundledConscryptEnabled(boolean)} is false. If another
+     * provider named "Conscrypt" is already installed, it is left in place.
+     *
+     * @param processWide True to install the bundled provider process-wide.
+     */
+    public static void setBundledConscryptProcessWide(boolean processWide) {
+        bundledConscryptProcessWide = processWide;
+        updateProcessWideProvider();
+    }
+
+    /**
+     * @return True if the bundled Conscrypt provider is requested process-wide.
+     */
+    public static boolean isBundledConscryptProcessWide() {
+        return bundledConscryptProcessWide;
+    }
+
+    /**
+     * Installs or removes the bundled provider in the process-wide provider list to match
+     * the current settings. Only ever removes the provider instance MSDK installed.
+     */
+    private static synchronized void updateProcessWideProvider() {
+        try {
+            if (bundledConscryptEnabled && bundledConscryptProcessWide) {
+                final Provider provider = getConscryptProvider();
+                if (Security.getProvider(provider.getName()) == null) {
+                    Security.insertProviderAt(provider, 1);
+                }
+            } else if (conscryptProvider != null
+                    && Security.getProvider(conscryptProvider.getName()) == conscryptProvider) {
+                Security.removeProvider(conscryptProvider.getName());
+            }
+        } catch (Exception | LinkageError e) {
+            SalesforceSDKLogger.w(TAG, "Could not update the process-wide Conscrypt provider", e);
+        }
     }
 
     /**
