@@ -23,7 +23,7 @@ This pulls submodule dependencies from github.
 Introduction
 ==
 
-### What's New in 14.0.1-rc.1
+### What's New in 14.0.1
 See [release notes](https://github.com/forcedotcom/SalesforceMobileSDK-Android/releases).
 
 ### Native Applications
@@ -72,6 +72,8 @@ cd SalesforceMobileSDK-Android
 # Run tests
 ./gradlew connectedAndroidTest
 ```
+
+For the CI-compatible, library-specific instrumentation-test shard runners, see [`.github/test-shards/README.md`](.github/test-shards/README.md). These runners require local test credentials and, for Firebase Test Lab, disposable credentials suitable for upload to the test project.
 
 Setting up your Development Environment
 ==
