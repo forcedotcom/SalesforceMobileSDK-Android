@@ -101,7 +101,7 @@ Each `RestClient` is created with the user's access token and an `AuthTokenProvi
   endpoints), asks the `AuthTokenProvider` for a new access token and retries the request once. Without a
   provider the 401 response is returned.
 - If the refresh token is no longer valid, `RestClient.RefreshTokenRevokedException` (an `IOException`)
-  is thrown and the SDK logs the user out.
+  is thrown to the caller.
 - `refreshAccessToken()` triggers the same serialized refresh path directly.
 - See [`docs/auth/token-lifecycle.md`](../auth/token-lifecycle.md) for refresh concurrency, DPoP and
   nonce handling.
