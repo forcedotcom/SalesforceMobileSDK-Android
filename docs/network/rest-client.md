@@ -122,4 +122,4 @@ entry for unauthenticated clients), so account switches reuse connection pools a
 | Use your own `OkHttpClient` for a user | `restClient.setOkHttpClient(client)`. Build it from `restClient.getOkHttpClientBuilder()` or `HttpAccess.createNewClientBuilder()` so the user agent and TLS settings are kept. Note the client is cached for the user and not rebuilt, so a client set here replaces the interceptors the SDK would add. |
 | Extra interceptors for one call | `sendSync(request, interceptors...)` |
 | Different `HttpAccess` | Pass it to the `RestClient` constructor, or assign `HttpAccess.DEFAULT`. |
-| TLS behavior | See `HttpAccess` (TLS versions, the bundled Conscrypt provider). |
+| TLS behavior | See [`tls.md`](tls.md) (TLS versions, the bundled Conscrypt provider). |

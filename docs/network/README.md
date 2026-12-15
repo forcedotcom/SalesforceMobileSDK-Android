@@ -7,6 +7,7 @@ This directory describes how the Android Mobile SDK makes HTTP requests. All cla
 
 | Document | Purpose |
 |---|---|
+| [`tls.md`](tls.md) | TLS versions, the bundled Conscrypt provider (hybrid ML-KEM), and the app-level settings to opt out or install it process-wide. |
 | [`rest-client.md`](rest-client.md) | Overview of `RestClient`, `RestRequest` and `RestResponse`: obtaining a client, building and sending requests, authentication and token refresh, customization points. |
 
 ## Layers
@@ -25,4 +26,4 @@ OkHttp  ->  platform TLS provider (or the bundled Conscrypt, if enabled)
   unauthenticated) user. Apps and libraries should use it rather than create their own OkHttp
   clients.
 - `HttpAccess` creates the `OkHttpClient.Builder` every SDK client starts from (timeouts, user agent,
-  connection spec). `OAuth2` also uses it for the login and token endpoints.
+  connection spec). `OAuth2` also uses it for the login and token endpoints. See [`tls.md`](tls.md).
