@@ -32,13 +32,25 @@ import android.net.NetworkInfo;
 
 import androidx.annotation.Nullable;
 import androidx.annotation.RestrictTo;
+import androidx.annotation.VisibleForTesting;
 
 import com.salesforce.androidsdk.accounts.UserAccount;
 import com.salesforce.androidsdk.app.SalesforceSDKManager;
+import com.salesforce.androidsdk.util.SalesforceSDKLogger;
+
+import org.conscrypt.Conscrypt;
 
 import java.io.IOException;
+import java.security.KeyStore;
+import java.security.Provider;
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 
 import okhttp3.ConnectionSpec;
 import okhttp3.Interceptor;
@@ -65,8 +77,44 @@ public class HttpAccess {
     // Connection manager.
     private final ConnectivityManager conMgr;
 
+    private static final String TAG = "HttpAccess";
+
     // Singleton instance.
     public static HttpAccess DEFAULT;
+
+    // Whether clients use the bundled Conscrypt TLS provider (see setBundledConscryptEnabled).
+    private static volatile boolean bundledConscryptEnabled = false;
+
+    // Bundled Conscrypt provider; created lazily and only used to build SSL contexts for
+    // MSDK's OkHttp clients, never installed process-wide.
+    private static Provider conscryptProvider;
+
+    /**
+     * Opts MSDK's own OkHttp clients in or out of the TLS stack bundled with the SDK
+     * (Conscrypt), which offers the hybrid post-quantum key exchange X25519MLKEM768 on
+     * TLS 1.3 connections. Off by default: clients then use the device's TLS provider
+     * and no ML-KEM is offered on current Android versions.
+     * <p>
+     * Applies to clients created by {@link #createNewClientBuilder()} after the call, so
+     * call it before the SDK is initialized (for example in {@code Application.onCreate}).
+     * The bundled provider is only used by MSDK's clients; it is not installed as a
+     * process-wide security provider. Certificate validation still uses the platform's
+     * default trust manager (system and user CAs, network security configuration). If
+     * the bundled provider cannot be initialized, clients silently use the device's
+     * TLS provider.
+     *
+     * @param enabled True to use the bundled Conscrypt provider.
+     */
+    public static void setBundledConscryptEnabled(boolean enabled) {
+        bundledConscryptEnabled = enabled;
+    }
+
+    /**
+     * @return True if MSDK's OkHttp clients use the bundled Conscrypt provider.
+     */
+    public static boolean isBundledConscryptEnabled() {
+        return bundledConscryptEnabled;
+    }
 
     /**
      * Initializes HttpAccess. Should be called from the application.
@@ -133,11 +181,60 @@ public class HttpAccess {
      * @return the okHttpClient.Builder
      */
     public OkHttpClient.Builder createNewClientBuilder() {
-        return new OkHttpClient.Builder()
+        final OkHttpClient.Builder builder = new OkHttpClient.Builder()
                 .connectionSpecs(Collections.singletonList(ConnectionSpec.MODERN_TLS))
                 .connectTimeout(CONNECT_TIMEOUT, TimeUnit.SECONDS)
                 .readTimeout(READ_TIMEOUT, TimeUnit.SECONDS)
                 .addNetworkInterceptor(new UserAgentInterceptor());
+        if (bundledConscryptEnabled) {
+            applyBundledConscrypt(builder);
+        }
+        return builder;
+    }
+
+    /**
+     * Configures the builder to use the bundled Conscrypt provider, keeping the platform's
+     * default trust manager. Leaves the builder unchanged if initialization fails.
+     */
+    private static void applyBundledConscrypt(OkHttpClient.Builder builder) {
+        try {
+            final X509TrustManager trustManager = defaultTrustManager();
+            builder.sslSocketFactory(createConscryptSocketFactory(trustManager), trustManager);
+        } catch (Exception | LinkageError e) {
+            SalesforceSDKLogger.w(TAG, "Bundled Conscrypt unavailable, using the device TLS provider", e);
+        }
+    }
+
+    /**
+     * @return A socket factory from an SSL context of the bundled Conscrypt provider that
+     * validates certificates with the given trust manager.
+     */
+    @VisibleForTesting
+    static SSLSocketFactory createConscryptSocketFactory(X509TrustManager trustManager) throws Exception {
+        final SSLContext sslContext = SSLContext.getInstance("TLS", getConscryptProvider());
+        sslContext.init(null, new TrustManager[]{trustManager}, null);
+        return sslContext.getSocketFactory();
+    }
+
+    private static synchronized Provider getConscryptProvider() {
+        if (conscryptProvider == null) {
+            conscryptProvider = Conscrypt.newProvider();
+        }
+        return conscryptProvider;
+    }
+
+    /**
+     * @return The platform's default trust manager (system and user CAs, network security configuration).
+     */
+    private static X509TrustManager defaultTrustManager() throws Exception {
+        final TrustManagerFactory factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        factory.init((KeyStore) null);
+        for (final TrustManager trustManager : factory.getTrustManagers()) {
+            if (trustManager instanceof X509TrustManager) {
+                return (X509TrustManager) trustManager;
+            }
+        }
+        throw new IllegalStateException("No X509TrustManager available");
     }
 
     /**
