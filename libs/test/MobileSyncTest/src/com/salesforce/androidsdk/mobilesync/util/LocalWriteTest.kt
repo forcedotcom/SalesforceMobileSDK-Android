@@ -376,12 +376,25 @@ class LocalWriteTest {
     }
 
     @Test
-    fun test_givenRecordWithoutType_whenUpdateLocal_thenEntryHasNoObjectType() {
+    fun test_givenRecordWithoutType_whenUpdateLocal_thenFailsWithNothingChanged() {
         store.upsert(SOUP, JSONObject().put("Id", "001A").put("Name", "orig"))
+        val before = record("001A").toString()
 
-        manager.updateLocal(SOUP, "001A", JSONObject().put("Name", "new"))
+        assertWriteFails { manager.updateLocal(SOUP, "001A", JSONObject().put("Name", "new")) }
 
-        assertFalse(singleEntry().has(SyncQueue.SOBJECT_TYPE))
+        assertEquals(before, record("001A").toString())
+        assertEquals(0, count(SyncQueue.QUEUE_SOUP))
+    }
+
+    @Test
+    fun test_givenRecordWithoutType_whenDeleteLocal_thenFailsWithNothingChanged() {
+        store.upsert(SOUP, JSONObject().put("Id", "001A").put("Name", "orig"))
+        val before = record("001A").toString()
+
+        assertWriteFails { manager.deleteLocal(SOUP, "001A") }
+
+        assertEquals(before, record("001A").toString())
+        assertEquals(0, count(SyncQueue.QUEUE_SOUP))
     }
 
     // endregion

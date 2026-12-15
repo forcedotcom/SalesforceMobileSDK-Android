@@ -191,6 +191,56 @@ class SyncQueueTest {
         assertEquals(ids, (0 until 12).map { entries.getJSONObject(it).getString(SyncQueue.RECORD_ID) })
     }
 
+    /** Rows without a nonempty attributes.type (missing, empty, not a string) cannot be replayed: the write API refuses them */
+    private fun rowsWithoutType() = listOf(
+        "missing attributes" to JSONObject().put("Id", "001X").put("Name", "x"),
+        "missing type" to JSONObject().put("Id", "001X").put("Name", "x").put("attributes", JSONObject()),
+        "empty type" to JSONObject().put("Id", "001X").put("Name", "x").put("attributes", JSONObject().put("type", "")),
+    )
+
+    @Test
+    fun test_givenRowWithoutType_whenUpdateOrDeleteLocal_thenErrorAndNothingWritten() {
+        val manager = SyncManager.getInstance(null, null, store)
+        registerRecordSoup("soupA")
+        for ((label, row) in rowsWithoutType()) {
+            store.clearSoup("soupA")
+            store.create("soupA", JSONObject(row.toString()))
+            val rowBefore = store.query(QuerySpec.buildAllQuerySpec("soupA", null, null, 10), 0).toString()
+            for (write in listOf<() -> Unit>(
+                { manager.updateLocal("soupA", "001X", JSONObject().put("Name", "y")) },
+                { manager.deleteLocal("soupA", "001X") },
+            )) {
+                val error = try {
+                    write()
+                    null
+                } catch (e: SyncManager.MobileSyncException) {
+                    e.message
+                }
+                assertEquals(label, "Record 001X in soupA has no ${"attributes.type"}", error)
+                assertEquals(label, 0, queueEntries().length())
+                assertEquals(label, rowBefore, store.query(QuerySpec.buildAllQuerySpec("soupA", null, null, 10), 0).toString())
+            }
+        }
+    }
+
+    @Test
+    fun test_givenRecordWithoutType_whenCreateLocal_thenErrorAndNothingWritten() {
+        val manager = SyncManager.getInstance(null, null, store)
+        registerRecordSoup("soupA")
+        for ((label, row) in rowsWithoutType()) {
+            val record = JSONObject(row.toString()).put("Id", "local_1")
+            val error = try {
+                manager.createLocal("soupA", record)
+                null
+            } catch (e: SyncManager.MobileSyncException) {
+                e.message
+            }
+            assertEquals(label, "Record must have attributes.type", error)
+            assertEquals(label, 0, queueEntries().length())
+            assertEquals(label, 0, store.countQuery(QuerySpec.buildAllQuerySpec("soupA", null, null, 10)))
+        }
+    }
+
     private fun expectedIndexSpecs() = listOf(
         IndexSpec(SyncQueue.SEQUENCE, SmartStore.Type.integer),
         IndexSpec(SyncQueue.SOUP_NAME, SmartStore.Type.string),
