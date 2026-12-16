@@ -26,6 +26,9 @@
  */
 package com.salesforce.androidsdk.auth;
 
+import static com.salesforce.androidsdk.auth.AppAttestationOperations.begin;
+import static com.salesforce.androidsdk.auth.AppAttestationOperations.ownerForCredentials;
+
 import android.net.Uri;
 import android.text.TextUtils;
 
@@ -895,115 +898,138 @@ public class OAuth2 {
                                                                   boolean isRefreshRequest)
             throws OAuthFailedException, IOException {
 
-        final StringBuilder sb = new StringBuilder(loginServer.toString());
-        sb.append(OAUTH_TOKEN_PATH);
-        sb.append(QUESTION).append(DEVICE_ID).append(EQUAL).append(salesforceSdkManager.getDeviceId());
-
-        final AppAttestationClient appAttestationClient = salesforceSdkManager.getAppAttestationClient();
-        final String challenge = appAttestationClient != null ? appAttestationClient.fetchMobileAppAttestationChallengeBlocking() : null;
-        final String attestationValue = challenge != null ? appAttestationClient.createAppAttestationBlocking(challenge) : null;
-        if (attestationValue != null) {
-            // Note: The attestation value is appended to the token endpoint
-            // query string without Uri.encode by design. The value produced
-            // by OAuthAuthorizationAttestation.toBase64String() is accepted
-            // as-is by the Salesforce token endpoint's server-side contract.
-            // This has been verified end-to-end; do not wrap in Uri.encode.
-            sb.append(AND).append(ATTESTATION).append(EQUAL).append(attestationValue);
-            salesforceSdkManager.registerUsedAppFeature(Features.FEATURE_APP_ATTESTATION);
+        final FormBody operationBody = formBodyBuilder.build();
+        String operationGrant = null;
+        String operationClientId = null;
+        for (int index = 0; index < operationBody.size(); index++) {
+            if (GRANT_TYPE.equals(operationBody.name(index))) operationGrant = operationBody.value(index);
+            if (CLIENT_ID.equals(operationBody.name(index))) operationClientId = operationBody.value(index);
         }
+        final String attestationOwner = ownerForCredentials(
+                credentialsIdentifier, userAccount);
+        final AppAttestationOperation attestationOperation = begin(
+                salesforceSdkManager, operationGrant, attestationOwner);
+        try {
+            final StringBuilder sb = new StringBuilder(loginServer.toString());
+            sb.append(OAUTH_TOKEN_PATH);
+            sb.append(QUESTION).append(DEVICE_ID).append(EQUAL).append(salesforceSdkManager.getDeviceId());
 
-        final String refreshPath = sb.toString();
-        final String tokenHost = HttpUrl.get(refreshPath).host();
-        final RequestBody body = formBodyBuilder.build();
-        final Request.Builder requestBuilder = new Request.Builder().url(refreshPath).post(body);
-        if (userAccount != null) {
-            requestBuilder.tag(UserAccount.class, userAccount);
-        }
-        final boolean attachDPoP = DPoPKeyManager.INSTANCE.shouldAttachDPoP(credentialsIdentifier, tokenType);
-
-        // For a DPoP-bound refresh, the key was minted at login (/authorize or native
-        // login). If it is now gone (device restore, keystore eviction) we must NOT mint a new one
-        // here — a fresh key signs a proof the server never bound, which it rejects. Fail fast with
-        // an invalid_grant-class error BEFORE the signing try (whose broad catch would otherwise
-        // swallow the throw and send an unsigned/mis-signed refresh), so the existing terminal
-        // routing logs out and re-authenticates cleanly.
-        final KeyPair boundKeyPair = attachDPoP
-                ? resolveDPoPKeyForTokenRequest(credentialsIdentifier, isRefreshRequest)
-                : null;
-
-        if (attachDPoP) {
-            try {
-                final String htu = DPoPURLHelper.INSTANCE.canonicalize(refreshPath);
-                final String nonce = DPoPNonceCache.INSTANCE.get(credentialsIdentifier, tokenHost);
-                final String proof = DPoPProofBuilder.INSTANCE.buildProof("POST", htu, boundKeyPair, nonce, null);
-                requestBuilder.header(DPOP, proof);
-                // Non-PII diagnostic — the public jkt the refresh is signed with. Compare
-                // against the dpop_jkt logged at /authorize binding to spot a key mismatch in the
-                // field. Public thumbprint only — never key material, tokens, or PII.
-                if (boundKeyPair.getPublic() instanceof ECPublicKey) {
-                    SalesforceSDKLogger.i(TAG, "DPoP binding at "
-                            + (isRefreshRequest ? "refresh" : "code exchange")
-                            + ": scope=" + credentialsIdentifier + " jkt="
-                            + DPoPProofBuilder.INSTANCE.jwkThumbprint((ECPublicKey) boundKeyPair.getPublic()));
-                }
-            } catch (Exception e) {
-                // FAIL CLOSED. A DPoP-bound refresh must never be sent without a valid
-                // proof — doing so would transmit the refresh token on a request the server binds to
-                // DPoP, defeating proof-of-possession. This catch fires when signing fails even though
-                // a (possibly stale, cached) key handle was resolved, e.g. the backing AndroidKeyStore
-                // entry was evicted without going through deleteKeyPair. Evict the stale handle so the
-                // next attempt reloads from the keystore and converges on the missing-key re-auth path.
-                DPoPKeyManager.INSTANCE.evictFromCache(
-                        DPoPKeyManager.INSTANCE.aliasForCredentialsIdentifier(credentialsIdentifier));
-                SalesforceSDKLogger.w(TAG, "DPoP proof signing failed on refresh; failing closed", e);
-                if (DPoPKeyManager.isPermanentlyUnavailableKeyError(e)) {
-                    throw missingBoundDPoPKeyException();
-                }
-                throw new IOException("Failed to build DPoP proof for refresh", e);
+            final String attestationValue = attestationOperation.collectAttestation(salesforceSdkManager, loginServer, operationClientId);
+            if (attestationValue != null) {
+                /*
+                 * Note: The App Attestation parameter value is appended to the
+                 * OAuth token endpoint query string without Uri.encode by
+                 * design. The value produced by
+                 * OAuthAuthorizationAttestation.toBase64String() is accepted
+                 * as-is by the Salesforce OAuth token endpoint's server-side
+                 * contract. This has been verified end-to-end; do not wrap in
+                 * Uri.encode.
+                 */
+                sb.append(AND).append(ATTESTATION).append(EQUAL).append(attestationValue);
+                salesforceSdkManager.registerUsedAppFeature(Features.FEATURE_APP_ATTESTATION);
             }
-        }
 
-        final Request request = requestBuilder.build();
-        Response response = httpAccessor.getOkHttpClient().newCall(request).execute();
-
-        // Harvest nonce from every response (proactive caching for next call).
-        if (attachDPoP) {
-            final String responseNonce = response.header("DPoP-Nonce");
-            if (!TextUtils.isEmpty(responseNonce)) {
-                DPoPNonceCache.INSTANCE.store(credentialsIdentifier, tokenHost, responseNonce);
+            final String refreshPath = sb.toString();
+            final String tokenHost = HttpUrl.get(refreshPath).host();
+            final RequestBody body = formBodyBuilder.build();
+            final Request.Builder requestBuilder = new Request.Builder().url(refreshPath).post(body);
+            if (userAccount != null) {
+                requestBuilder.tag(UserAccount.class, userAccount);
             }
-        }
-        // Nonce challenge: server requires a nonce. Retry once with the harvested nonce.
-        if (attachDPoP && isNonceChallenge(response)) {
-            response.close();
-            final Request retryRequest;
-            try {
-                final String htu = DPoPURLHelper.INSTANCE.canonicalize(refreshPath);
-                // Reuse the bound key already resolved above (same alias). No mint-on-miss here.
-                final String nonce = DPoPNonceCache.INSTANCE.get(credentialsIdentifier, tokenHost);
-                final String proof = DPoPProofBuilder.INSTANCE.buildProof("POST", htu, boundKeyPair, nonce, null);
-                retryRequest = request.newBuilder().header(DPOP, proof).build();
-            } catch (Exception e) {
-                // FAIL CLOSED on the nonce retry too. The challenged response is already
-                // closed; sending the retry without a valid proof would again transmit the refresh
-                // token unsigned. Evict the stale key handle and surface the failure.
-                DPoPKeyManager.INSTANCE.evictFromCache(
-                        DPoPKeyManager.INSTANCE.aliasForCredentialsIdentifier(credentialsIdentifier));
-                SalesforceSDKLogger.w(TAG, "DPoP proof signing failed on nonce retry; failing closed", e);
-                if (DPoPKeyManager.isPermanentlyUnavailableKeyError(e)) {
-                    throw missingBoundDPoPKeyException();
+            final boolean attachDPoP = DPoPKeyManager.INSTANCE.shouldAttachDPoP(credentialsIdentifier, tokenType);
+
+            // For a DPoP-bound refresh, the key was minted at login (/authorize or native
+            // login). If it is now gone (device restore, keystore eviction) we must NOT mint a new one
+            // here — a fresh key signs a proof the server never bound, which it rejects. Fail fast with
+            // an invalid_grant-class error BEFORE the signing try (whose broad catch would otherwise
+            // swallow the throw and send an unsigned/mis-signed refresh), so the existing terminal
+            // routing logs out and re-authenticates cleanly.
+            final KeyPair boundKeyPair = attachDPoP
+                    ? resolveDPoPKeyForTokenRequest(credentialsIdentifier, isRefreshRequest)
+                    : null;
+
+            if (attachDPoP) {
+                try {
+                    final String htu = DPoPURLHelper.INSTANCE.canonicalize(refreshPath);
+                    final String nonce = DPoPNonceCache.INSTANCE.get(credentialsIdentifier, tokenHost);
+                    final String proof = DPoPProofBuilder.INSTANCE.buildProof("POST", htu, boundKeyPair, nonce, null);
+                    requestBuilder.header(DPOP, proof);
+                    // Non-PII diagnostic — the public jkt the refresh is signed with. Compare
+                    // against the dpop_jkt logged at /authorize binding to spot a key mismatch in the
+                    // field. Public thumbprint only — never key material, tokens, or PII.
+                    if (boundKeyPair.getPublic() instanceof ECPublicKey) {
+                        SalesforceSDKLogger.i(TAG, "DPoP binding at "
+                                + (isRefreshRequest ? "refresh" : "code exchange")
+                                + ": scope=" + credentialsIdentifier + " jkt="
+                                + DPoPProofBuilder.INSTANCE.jwkThumbprint((ECPublicKey) boundKeyPair.getPublic()));
+                    }
+                } catch (Exception e) {
+                    // FAIL CLOSED. A DPoP-bound refresh must never be sent without a valid
+                    // proof — doing so would transmit the refresh token on a request the server binds to
+                    // DPoP, defeating proof-of-possession. This catch fires when signing fails even though
+                    // a (possibly stale, cached) key handle was resolved, e.g. the backing AndroidKeyStore
+                    // entry was evicted without going through deleteKeyPair. Evict the stale handle so the
+                    // next attempt reloads from the keystore and converges on the missing-key re-auth path.
+                    DPoPKeyManager.INSTANCE.evictFromCache(
+                            DPoPKeyManager.INSTANCE.aliasForCredentialsIdentifier(credentialsIdentifier));
+                    SalesforceSDKLogger.w(TAG, "DPoP proof signing failed on refresh; failing closed", e);
+                    if (DPoPKeyManager.isPermanentlyUnavailableKeyError(e)) {
+                        throw missingBoundDPoPKeyException();
+                    }
+                    throw new IOException("Failed to build DPoP proof for refresh", e);
                 }
-                throw new IOException("Failed to build DPoP proof for refresh nonce retry", e);
             }
-            response = httpAccessor.getOkHttpClient().newCall(retryRequest).execute();
-        }
 
-        if (response.isSuccessful()) {
-            final TokenEndpointResponse tokenResponse = new TokenEndpointResponse(response);
-            tokenResponse.credentialsIdentifier = credentialsIdentifier;
-            return tokenResponse;
-        } else {
-            throw new OAuthFailedException(new TokenErrorResponse(response), response.code());
+            final Request request = requestBuilder.build();
+            Response response = attestationOperation.execute(httpAccessor, request);
+
+            /*
+             * Harvest the DPoP nonce from every OAuth token response for reuse
+             * by the next OAuth token request.
+             */
+            if (attachDPoP) {
+                final String responseNonce = response.header("DPoP-Nonce");
+                if (!TextUtils.isEmpty(responseNonce)) {
+                    DPoPNonceCache.INSTANCE.store(credentialsIdentifier, tokenHost, responseNonce);
+                }
+            }
+            // Nonce challenge: server requires a nonce. Retry once with the harvested nonce.
+            if (attachDPoP && isNonceChallenge(response)) {
+                response.close();
+                final Request retryRequest;
+                try {
+                    final String htu = DPoPURLHelper.INSTANCE.canonicalize(refreshPath);
+                    // Reuse the bound key already resolved above (same alias). No mint-on-miss here.
+                    final String nonce = DPoPNonceCache.INSTANCE.get(credentialsIdentifier, tokenHost);
+                    final String proof = DPoPProofBuilder.INSTANCE.buildProof("POST", htu, boundKeyPair, nonce, null);
+                    retryRequest = request.newBuilder().header(DPOP, proof).build();
+                } catch (Exception e) {
+                    // FAIL CLOSED on the nonce retry too. The challenged response is already
+                    // closed; sending the retry without a valid proof would again transmit the refresh
+                    // token unsigned. Evict the stale key handle and surface the failure.
+                    DPoPKeyManager.INSTANCE.evictFromCache(
+                            DPoPKeyManager.INSTANCE.aliasForCredentialsIdentifier(credentialsIdentifier));
+                    SalesforceSDKLogger.w(TAG, "DPoP proof signing failed on nonce retry; failing closed", e);
+                    if (DPoPKeyManager.isPermanentlyUnavailableKeyError(e)) {
+                        throw missingBoundDPoPKeyException();
+                    }
+                    throw new IOException("Failed to build DPoP proof for refresh nonce retry", e);
+                }
+                response = attestationOperation.execute(httpAccessor, retryRequest);
+            }
+
+            if (response.isSuccessful()) {
+                final TokenEndpointResponse tokenResponse = new TokenEndpointResponse(response);
+                tokenResponse.credentialsIdentifier = credentialsIdentifier;
+                attestationOperation.tokenResult("success");
+                return tokenResponse;
+            } else {
+                final TokenErrorResponse error = new TokenErrorResponse(response);
+                attestationOperation.tokenResult(error.errorCode.name());
+                throw new OAuthFailedException(error, response.code());
+            }
+        } finally {
+            attestationOperation.finish();
         }
     }
 

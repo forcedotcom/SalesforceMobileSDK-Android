@@ -50,14 +50,15 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
+import io.mockk.mockkStatic
 import io.mockk.slot
 import io.mockk.spyk
 import io.mockk.unmockkObject
-import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
 import io.mockk.verify
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Dispatchers.Unconfined
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
@@ -1032,7 +1033,7 @@ class LoginViewModelTest {
                 scopes = listOf("api"),
             )
         }
-        every { sdkManagerMock.appAttestationClient } returns null
+        every { sdkManagerMock.appAttestationEnabled } returns false
         val debugConsumerKey = "debug_override_key_789"
         val debugRedirectUri = "debug://redirect"
         val debugScopes = listOf("api", "debug_scope")
@@ -1086,7 +1087,7 @@ class LoginViewModelTest {
                 scopes = listOf("api"),
             )
         }
-        every { sdkManagerMock.appAttestationClient } returns null
+        every { sdkManagerMock.appAttestationEnabled } returns false
         every { sdkManagerMock.useDPoP } returns false
         val debugConsumerKey = "debug_override_key_789"
         val debugRedirectUri = "debug://redirect"
@@ -1485,11 +1486,59 @@ class LoginViewModelTest {
 
     // region useWebServerFlow Tests
 
+    /**
+     * Verifies OAuth browser authorization flow selection from the captured
+     * appAttestationEnabled value when the SDK value changes during URL
+     * construction.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    @Suppress("DEPRECATION") // Pins the independent legacy flow preference.
+    fun test_givenGateChangesDuringUrlGeneration_whenSelectingFlow_thenAttemptSnapshotIsUsed() = runBlocking {
+        for (initialGate in listOf(true, false)) {
+            var gate = initialGate
+            val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
+            every { sdkManager.appAttestationEnabled } answers { gate }
+            every { sdkManager.useWebServerAuthentication } returns false
+            every { sdkManager.isBrowserLoginEnabled } returns false
+            every { sdkManager.useDPoP } returns false
+            every { sdkManager.useHybridAuthentication } answers {
+                /*
+                 * The first OAuth authorization URL is built after the browser
+                 * attempt captures appAttestationEnabled.
+                 */
+                gate = !initialGate
+                false
+            }
+            coEvery { sdkManager.resolveOAuthConfigForLoginServer(any()) } returns OAuthConfig(
+                consumerKey = "synthetic-client",
+                redirectUri = "synthetic://callback",
+                scopes = listOf("api"),
+            )
+            val freshViewModel = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+            freshViewModel.generateAuthorizationUrl(
+                "https://token.example", sdkManager, Unconfined,
+            )
+            assertEquals(!initialGate, gate)
+            assertEquals(
+                if (initialGate) "code" else "token",
+                freshViewModel.loginUrl.value?.toUri()?.getQueryParameter("response_type"),
+            )
+        }
+    }
+
+    /**
+     * Verifies selection of OAuth Web Server Flow when App Attestation is the
+     * only authentication setting requiring that flow.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
     @Test
     @Suppress("DEPRECATION") // Exercises the deprecated useWebServerAuthentication flag.
-    fun useWebServerFlow_ReturnsTrue_WhenAppAttestationClientIsNotNull() {
+    fun useWebServerFlow_ReturnsTrue_WhenAppAttestationEnabled() {
         val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
-        every { sdkManager.appAttestationClient } returns mockk()
+        every { sdkManager.appAttestationEnabled } returns true
         every { sdkManager.useWebServerAuthentication } returns false
         every { sdkManager.isBrowserLoginEnabled } returns false
 
@@ -1501,7 +1550,7 @@ class LoginViewModelTest {
     @Suppress("DEPRECATION") // Exercises the deprecated useWebServerAuthentication flag.
     fun useWebServerFlow_ReturnsFalse_WhenNoAttestationAndWebServerAuthDisabled() {
         val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
-        every { sdkManager.appAttestationClient } returns null
+        every { sdkManager.appAttestationEnabled } returns false
         every { sdkManager.useWebServerAuthentication } returns false
         every { sdkManager.isBrowserLoginEnabled } returns false
 
@@ -1515,7 +1564,7 @@ class LoginViewModelTest {
         val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
         every { sdkManager.useWebServerAuthentication } returns true
         every { sdkManager.isBrowserLoginEnabled } returns false
-        every { sdkManager.appAttestationClient } returns null
+        every { sdkManager.appAttestationEnabled } returns false
 
         val freshViewModel = LoginViewModel(bootConfig)
         assertTrue(freshViewModel.useWebServerFlow(sdkManager))
@@ -1527,7 +1576,7 @@ class LoginViewModelTest {
         val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
         every { sdkManager.useWebServerAuthentication } returns false
         every { sdkManager.isBrowserLoginEnabled } returns true
-        every { sdkManager.appAttestationClient } returns null
+        every { sdkManager.appAttestationEnabled } returns false
 
         val freshViewModel = LoginViewModel(bootConfig)
         assertTrue(freshViewModel.useWebServerFlow(sdkManager))
@@ -1539,7 +1588,7 @@ class LoginViewModelTest {
         val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
         every { sdkManager.useWebServerAuthentication } returns false
         every { sdkManager.isBrowserLoginEnabled } returns false
-        every { sdkManager.appAttestationClient } returns null
+        every { sdkManager.appAttestationEnabled } returns false
 
         val freshViewModel = object : LoginViewModel(bootConfig) {
             override val singleServerCustomTabActivity = true

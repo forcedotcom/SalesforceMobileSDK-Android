@@ -39,6 +39,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -51,7 +52,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -65,11 +65,11 @@ import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MaterialTheme.colorScheme
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -129,14 +129,16 @@ import com.salesforce.androidsdk.ui.SalesforceActivity
 import com.salesforce.androidsdk.ui.theme.sfDarkColors
 import com.salesforce.androidsdk.ui.theme.sfLightColors
 import com.salesforce.androidsdk.util.test.ExcludeFromJacocoGeneratedReport
+import com.salesforce.samples.authflowtester.AppAttestationControls.OPEN
+import com.salesforce.samples.authflowtester.AppAttestationControls.applyLaunch
+import com.salesforce.samples.authflowtester.components.ConcurrentRequestBatchContext
+import com.salesforce.samples.authflowtester.components.ConcurrentRequestTestHooks
+import com.salesforce.samples.authflowtester.components.ConcurrentRestRequestsCard
 import com.salesforce.samples.authflowtester.components.InfoSection
-import com.salesforce.samples.authflowtester.components.SECTION_TITLE_SIZE
 import com.salesforce.samples.authflowtester.components.JwtTokenView
 import com.salesforce.samples.authflowtester.components.OAuthConfigurationView
+import com.salesforce.samples.authflowtester.components.SECTION_TITLE_SIZE
 import com.salesforce.samples.authflowtester.components.UserCredentialsView
-import com.salesforce.samples.authflowtester.components.ConcurrentRestRequestsCard
-import com.salesforce.samples.authflowtester.components.ConcurrentRequestTestHooks
-import com.salesforce.samples.authflowtester.components.ConcurrentRequestBatchContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -199,6 +201,7 @@ class AuthFlowTesterActivity : SalesforceActivity() {
         }
 
         if (sdkManager.isUiTesting) applyNativeLoginLaunchExtras()
+        applyLaunch(intent)
 
         setContent {
             MaterialTheme(colorScheme = getColorScheme()) {
@@ -369,6 +372,11 @@ class AuthFlowTesterActivity : SalesforceActivity() {
                 verticalArrangement = Arrangement.Top,
             ) {
                 Spacer(Modifier.height(innerPadding.calculateTopPadding()))
+                Button(onClick = {
+                    startActivity(Intent(this@AuthFlowTesterActivity, AppAttestationControlsActivity::class.java))
+                }, modifier = Modifier.semantics { contentDescription = OPEN }) {
+                    Text(stringResource(R.string.sf__aa_title))
+                }
                 RevokeButtonCard()
                 RequestButtonCard()
                 ConcurrentRestRequestsCard(

@@ -2,6 +2,7 @@ package com.salesforce.androidsdk.auth
 
 import android.app.Instrumentation
 import android.os.Looper
+import android.util.Base64
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE
 import androidx.biometric.BiometricManager.BIOMETRIC_SUCCESS
@@ -15,22 +16,15 @@ import com.salesforce.androidsdk.accounts.UserAccountManager
 import com.salesforce.androidsdk.accounts.UserAccountTest
 import com.salesforce.androidsdk.app.SalesforceSDKManager
 import com.salesforce.androidsdk.auth.OAuth2.OAUTH_AUTH_PATH
-import com.salesforce.androidsdk.auth.interfaces.OtpVerificationMethod
-import com.salesforce.androidsdk.auth.interfaces.NativeLoginResult
-import com.salesforce.androidsdk.rest.RestRequest
-import android.util.Base64
-import okhttp3.Protocol
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.OkHttpClient
-import okhttp3.ResponseBody.Companion.toResponseBody
-import org.json.JSONObject
 import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager
 import com.salesforce.androidsdk.auth.dpop.DPoPNonceCache
 import com.salesforce.androidsdk.auth.dpop.DPoPProofBuilder
+import com.salesforce.androidsdk.auth.interfaces.NativeLoginResult
+import com.salesforce.androidsdk.auth.interfaces.OtpVerificationMethod
 import com.salesforce.androidsdk.rest.ClientManager
 import com.salesforce.androidsdk.rest.RestClient
 import com.salesforce.androidsdk.rest.RestClient.OAuthRefreshInterceptor
+import com.salesforce.androidsdk.rest.RestRequest
 import com.salesforce.androidsdk.rest.RestResponse
 import com.salesforce.androidsdk.security.BiometricAuthenticationManager
 import com.salesforce.androidsdk.security.BiometricAuthenticationManager.Companion.SHOW_BIOMETRIC
@@ -42,15 +36,21 @@ import io.mockk.mockkStatic
 import io.mockk.spyk
 import io.mockk.unmockkAll
 import io.mockk.verify
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers.Main
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert
 import org.junit.Assert.assertEquals
@@ -439,7 +439,7 @@ class NativeLoginManagerTest {
         }
         val realSdkManager = SalesforceSDKManager.getInstance()
         val spySdkManager = spyk(realSdkManager)
-        every { spySdkManager.appAttestationClient } returns mockAppAttestationClient
+        every { spySdkManager.appAttestationClientIfEnabled } returns mockAppAttestationClient
         mockkObject(SalesforceSDKManager)
         every { SalesforceSDKManager.getInstance() } returns spySdkManager
 
@@ -1663,11 +1663,15 @@ class NativeLoginManagerTest {
     }
 
     /**
-     * Installs a spy over the real [SalesforceSDKManager] singleton so that
-     * only [SalesforceSDKManager.appAttestationClient] is overridden.  All
-     * other real behaviour (e.g. the real [android.content.Context] and
-     * [com.salesforce.androidsdk.analytics.logger.SalesforceLogger]) is
-     * preserved, preventing logger-related crashes during login.
+     * Installs a spy SDK singleton with
+     * [SalesforceSDKManager.appAttestationClientIfEnabled] stubbed to return a
+     * controlled App Attestation client.
+     *
+     * The controlled App Attestation client returns a synthetic Salesforce
+     * Challenge and [attestation]. Preserves the original SDK singleton's other
+     * behavior.
+     *
+     * This is for test purposes only and not intended for production use.
      */
     private fun installAppAttestationClient(attestation: String?) {
         val mockAppAttestationClient = mockk<AppAttestationClient>(relaxed = true).apply {
@@ -1678,7 +1682,7 @@ class NativeLoginManagerTest {
         }
         val realSdkManager = SalesforceSDKManager.getInstance()
         val spySdkManager = spyk(realSdkManager)
-        every { spySdkManager.appAttestationClient } returns mockAppAttestationClient
+        every { spySdkManager.appAttestationClientIfEnabled } returns mockAppAttestationClient
         mockkObject(SalesforceSDKManager)
         every { SalesforceSDKManager.getInstance() } returns spySdkManager
     }

@@ -638,3 +638,5 @@ The token migration sheet allows you to exchange a user's refresh token for a ne
 6. On success, the sheet dismisses and the main screen refreshes with the new tokens
 
 After migration, verify the new configuration by expanding the User Credentials card to check the updated client ID, scopes, and token format.
+
+App Attestation runtime controls, appAttestationEnabled capture timing, Google Cloud Project ID configuration and redacted App Attestation/OAuth reports are described in [APP_ATTESTATION_CONTROLS.md](APP_ATTESTATION_CONTROLS.md).
