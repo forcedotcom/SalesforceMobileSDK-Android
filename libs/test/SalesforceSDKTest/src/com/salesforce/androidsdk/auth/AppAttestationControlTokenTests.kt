@@ -28,6 +28,7 @@ package com.salesforce.androidsdk.auth
 
 import android.content.Context
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.google.android.gms.tasks.TaskCompletionSource
 import com.google.android.gms.tasks.Tasks.forException
 import com.google.android.gms.tasks.Tasks.forResult
 import com.google.android.play.core.integrity.IntegrityServiceException
@@ -44,7 +45,9 @@ import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.CHALLENGE_RE
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.DISABLED
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.GENERATION_STARTED
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.INTEGRITY_TOKEN_REQUESTED
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestBindOperation
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestCurrentOperation
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestRestoreOperation
 import com.salesforce.androidsdk.auth.OAuth2.OAuthFailedException
 import com.salesforce.androidsdk.auth.OAuth2.TokenEndpointResponse
 import com.salesforce.androidsdk.auth.OAuth2.makeTokenEndpointRequest
@@ -179,7 +182,9 @@ class AppAttestationControlTokenTests {
         previous = replaceAppAttestationTestController(controller)
         val token = mockk<StandardIntegrityToken> { every { token() } returns "synthetic-integrity-token" }
         provider = mockk { every { request(any()) } returns forResult(token) }
-        integrity = mockk { every { prepareIntegrityToken(any()) } returns forResult(provider) }
+        // Keep constructor warm-up from racing per-case provider state.
+        val warmup = TaskCompletionSource<StandardIntegrityTokenProvider>()
+        integrity = mockk { every { prepareIntegrityToken(any()) } returns warmup.task }
         val challenge = mockk<RestResponse> {
             every { isSuccess } returns true
             every { asString() } returns "synthetic-challenge"
@@ -189,6 +194,7 @@ class AppAttestationControlTokenTests {
             mockk<Context>(), "synthetic-device", 123456L, integrity,
             { "unused-ui-client" }, rest,
         ).also { it.integrityTokenProvider = provider }
+        every { integrity.prepareIntegrityToken(any()) } returns forResult(provider)
         manager = mockk(relaxed = true) {
             every { appAttestationEnabled } returns true
             every { appAttestationClient } returns client
@@ -446,6 +452,76 @@ class AppAttestationControlTokenTests {
         assertNull(requests.last().url.queryParameter("attestation"))
         verify(exactly = 0) { rest.sendSync(any()) }
         verify(exactly = 0) { provider.request(any()) }
+    }
+
+    /**
+     * Verifies Challenge transport failure aborts OAuth and restores the outer
+     * App Attestation observation binding with one finalization.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenChallengeFailure_whenTokenAborts_thenOuterBindingIsRestored() {
+        val failure = IOException("synthetic-challenge-failure")
+        every { rest.sendSync(any()) } throws failure
+        val outer = RecordingAppAttestationOperation(null, "outer", null, true, null)
+        val previous = appAttestationTestBindOperation(outer)
+        try {
+            assertSame(failure, assertThrows(IOException::class.java) { tokenRequest() })
+            assertSame(outer, appAttestationTestCurrentOperation())
+            assertEquals(1, controller.operations.single().finishes)
+            assertNull(controller.operations.single().result)
+            assertTrue(requests.isEmpty())
+            verify(exactly = 0) { provider.request(any()) }
+        } finally {
+            appAttestationTestRestoreOperation(outer, previous)
+        }
+    }
+
+    /**
+     * Verifies failed provider preparation aborts OAuth and restores the outer
+     * App Attestation observation binding with one finalization.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenPreparationFailure_whenTokenAborts_thenOuterBindingIsRestored() {
+        val failure = IOException("synthetic-preparation-failure")
+        client.integrityTokenProvider = null
+        every { integrity.prepareIntegrityToken(any()) } returns forException(failure)
+        val outer = RecordingAppAttestationOperation(null, "outer", null, true, null)
+        val previous = appAttestationTestBindOperation(outer)
+        try {
+            assertSame(failure, assertThrows(IOException::class.java) { tokenRequest() })
+            assertSame(outer, appAttestationTestCurrentOperation())
+            assertEquals(1, controller.operations.single().finishes)
+            assertNull(controller.operations.single().result)
+            assertTrue(requests.isEmpty())
+            verify(exactly = 1) { rest.sendSync(any()) }
+            verify(exactly = 0) { provider.request(any()) }
+        } finally {
+            appAttestationTestRestoreOperation(outer, previous)
+        }
+    }
+
+    /**
+     * Verifies a non-retryable Integrity Token Task failure permits ordinary
+     * OAuth without Attestation and restores App Attestation observation.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenTokenTaskFailure_whenOAuthContinues_thenAttestationIsOmitted() {
+        every { provider.request(any()) } returns forException(IOException("synthetic-token-failure"))
+        val outer = RecordingAppAttestationOperation(null, "outer", null, true, null)
+        val previous = appAttestationTestBindOperation(outer)
+        try {
+            tokenRequest()
+            assertNull(requests.single().url.queryParameter("attestation"))
+            assertEquals("success", controller.operations.single().result)
+            assertEquals(1, controller.operations.single().finishes)
+            assertSame(outer, appAttestationTestCurrentOperation())
+            verify(exactly = 1) { provider.request(any()) }
+        } finally {
+            appAttestationTestRestoreOperation(outer, previous)
+        }
     }
 
     /**
