@@ -16,8 +16,9 @@ Package: `com.salesforce.androidsdk.rest` (`libs/SalesforceSDK`).
   a client for the current user, or `null` if there is no valid user. Activities derived from the SDK
   base activities also receive a client when the app is ready.
 - **Unauthenticated:** `SalesforceSDKManager.getInstance().getUnauthenticatedRestClient()` returns a
-  client with `UnauthenticatedClientInfo` that sends no user credentials. The SDK uses it for calls made
-  before login.
+  client with `UnauthenticatedClientInfo` that sends no user credentials and has no instance, login or
+  community URL. Every request path must be a full `https://...` URL; relative paths cannot be resolved.
+  The SDK uses it for calls made before login.
 
 Do not create `OkHttpClient` instances of your own for Salesforce calls: a `RestClient` adds the
 authorization header, refreshes expired tokens and sets the SDK user agent.
@@ -46,8 +47,12 @@ val request = RestRequest(
 )
 ```
 
-- `path` is resolved against the user's instance URL. Use the `RestEndpoint` overloads to target the
-  login URL (`LOGIN`) instead of the instance (`INSTANCE`, the default).
+- A `path` starting with `http://` or `https://` is used as is. A relative `path` is resolved in this order:
+  1. The user's **community URL**, if the user has one configured. This takes precedence over the
+     endpoint, so a request created with `LOGIN` also goes to the community URL for such users.
+  2. Otherwise the endpoint: the instance URL (`INSTANCE`, the default) or the login URL (`LOGIN`). Use
+     the `RestEndpoint` overloads to choose it.
+- Unauthenticated clients have none of these URLs, so they require a full URL (see above).
 - The constructors accept a JSON body, an OkHttp `RequestBody`, and additional HTTP headers.
 
 ### Batch and composite
@@ -71,9 +76,22 @@ client.sendAsync(request, object : RestClient.AsyncRequestCallback {
     }
     override fun onError(exception: Exception) { }
 })
+```
 
-// Synchronous (never on the main thread):
+Synchronous calls must never run on the main thread. `RestResponse` is not `AutoCloseable`, so read the body with an accessor that consumes it, or call
+`consume()` / `consumeQuietly()` when you don't need the body. To stream a large body instead, use
+`response.asInputStream().use { ... }` and close the stream yourself.
+
+```kotlin
+// Synchronous, off the main thread
 val response = client.sendSync(request)
+try {
+    if (response.isSuccess) {
+        val records = response.asJSONObject().getJSONArray("records") // reads and closes the body
+    }
+} finally {
+    response.consumeQuietly() // no-op if the body was already read; otherwise reads and closes it
+}
 ```
 
 - `sendAsync` returns the OkHttp `Call`, which can be cancelled.
@@ -86,10 +104,15 @@ val response = client.sendSync(request)
 ## RestResponse
 
 - `getStatusCode()` and `isSuccess()` (2xx).
-- Body accessors: `asString()`, `asJSONObject()`, `asJSONArray()`, `asBytes()`, `asInputStream()`.
+- Body accessors: `asString()`, `asJSONObject()`, `asJSONArray()` and `asBytes()` read the whole body and
+  close the underlying response.
+- `asInputStream()` does **not** consume the response: it returns the stream and leaves it open. The caller
+  must close the stream (for example with `use { }`), otherwise the connection is leaked. After this call
+  the response counts as consumed: `consume()` no longer closes anything, `asString()` returns an empty
+  string and `asJSONObject()` / `asJSONArray()` throw. Calling it on an already consumed response throws
+  an `IOException`.
 - `consume()` / `consumeQuietly()` read the body fully and close the underlying response. Call one of
-  them (or one of the body accessors, which consume) before handing control to the UI thread, and always
-  for responses whose body you do not read.
+  them for every response whose body you do not read, including error responses.
 - `getRawResponse()` exposes the OkHttp `Response`.
 
 ## Authentication and token refresh
@@ -119,7 +142,19 @@ entry for unauthenticated clients), so account switches reuse connection pools a
 
 | Need | How |
 |---|---|
-| Use your own `OkHttpClient` for a user | `restClient.setOkHttpClient(client)`. Build it from `restClient.getOkHttpClientBuilder()` or `HttpAccess.createNewClientBuilder()` so the user agent and TLS settings are kept. Note the client is cached for the user and not rebuilt, so a client set here replaces the interceptors the SDK would add. |
+| Use your own `OkHttpClient` for a user | `restClient.setOkHttpClient(client)`. Start from the user's current client, `restClient.getOkHttpClient().newBuilder()`, which already has the `OAuthRefreshInterceptor` and the user-agent interceptor. See the warning below. |
 | Extra interceptors for one call | `sendSync(request, interceptors...)` |
 | Different `HttpAccess` | Pass it to the `RestClient` constructor, or assign `HttpAccess.DEFAULT`. |
 | TLS behavior | See [`tls.md`](tls.md) (TLS versions, the bundled Conscrypt provider). |
+
+### Warning: custom OkHttp clients
+
+`HttpAccess.createNewClientBuilder()` gives a plain builder (timeouts, user agent, TLS settings) **without**
+the `OAuthRefreshInterceptor` that `RestClient` adds for authenticated users. A client built from it and
+installed with `setOkHttpClient` sends no authorization header and never refreshes tokens, so every call
+fails with 401. If you start from `createNewClientBuilder()` you must add
+`restClient.getOAuthRefreshInterceptor()` yourself (as an application interceptor, like the SDK does).
+
+The client set with `setOkHttpClient` is cached for the user and not rebuilt, so it replaces the SDK's client
+until `clearCaches` runs (at logout). Prefer `restClient.getOkHttpClient().newBuilder()`, and do not mutate
+the builder returned by `getOkHttpClientBuilder()`: it is the cached builder shared by all clients of that user.
