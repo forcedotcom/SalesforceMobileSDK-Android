@@ -61,6 +61,9 @@ import org.junit.runner.RunWith
 import java.lang.Boolean.TYPE
 import java.lang.Class.forName
 import java.net.URI
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors.newFixedThreadPool
+import java.util.concurrent.TimeUnit.SECONDS
 import com.salesforce.androidsdk.accounts.UserAccountBuilder.Companion.getInstance as accountBuilder
 import java.lang.Void.TYPE as VOID
 
@@ -98,6 +101,63 @@ class AppAttestationTestOperationsTest {
         assertEquals("normal", begin("code_exchange", "account-a").choice)
         assertEquals("omit_parameter", begin("refresh", "account-a").choice)
         assertEquals("normal", begin("refresh", "account-a").choice)
+    }
+
+    /**
+     * Verifies overlapping account operations consume only their account and
+     * phase faults and retain separate reports through completion.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenParallelAccounts_whenBothPhasesRun_thenFaultsAndReportsRemainIsolated() {
+        val choices = mapOf(
+            "account-a" to listOf("omit_parameter", "skip_challenge_acquisition"),
+            "account-b" to listOf("different_challenge_hash", "local_provider_failure"),
+        )
+        val phases = listOf("refresh", "code_exchange")
+        choices.forEach { (owner, faults) ->
+            phases.forEachIndexed { index, phase -> arm(phase, owner, faults[index]) }
+        }
+        val workers = newFixedThreadPool(2)
+        val bound = CyclicBarrier(2)
+        try {
+            val results = choices.map { (owner, faults) ->
+                workers.submit {
+                    phases.forEachIndexed { index, phase ->
+                        val operation = begin(phase, owner)
+                        bound.await(5, SECONDS)
+                        assertEquals(faults[index], operation.choice)
+                        assertEquals(faults[index] != "skip_challenge_acquisition", operation.beforeChallenge())
+                        val challenge = operation.challengeInput("synthetic-challenge")
+                        when (faults[index]) {
+                            "local_provider_failure" -> assertNull(challenge)
+                            "different_challenge_hash" -> assertEquals(
+                                "synthetic-challenge:authflowtester-different-challenge", challenge)
+                            else -> assertEquals("synthetic-challenge", challenge)
+                        }
+                        assertEquals(if (faults[index] == "omit_parameter") null else "synthetic-attestation",
+                            operation.attestationParameter("synthetic-attestation"))
+                        operation.finish()
+                        bound.await(5, SECONDS)
+                    }
+                }
+            }
+            results.forEach { it.get(10, SECONDS) }
+            val reports = JSONObject(snapshot()).getJSONArray("operations")
+            assertEquals(4, reports.length())
+            choices.forEach { (owner, faults) ->
+                phases.forEachIndexed { index, phase ->
+                    val report = (0 until reports.length()).map { reports.getJSONObject(it) }
+                        .single { it.getString("owner") == ownerAlias(owner) && it.getString("phase") == phase }
+                    assertEquals(faults[index], report.getString("choice"))
+                    assertEquals(1, report.getInt("tokenBuilderCompletions"))
+                    assertEquals("normal", begin(phase, owner).choice)
+                }
+            }
+        } finally {
+            workers.shutdownNow()
+            assertTrue(workers.awaitTermination(5, SECONDS))
+        }
     }
 
     /**

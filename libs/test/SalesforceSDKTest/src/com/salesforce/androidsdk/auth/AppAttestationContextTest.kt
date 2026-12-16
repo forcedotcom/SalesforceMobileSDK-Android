@@ -51,6 +51,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors.newFixedThreadPool
+import java.util.concurrent.TimeUnit.SECONDS
 
 /**
  * Exercises production enablement snapshots and inactive/active hook contracts.
@@ -179,6 +182,67 @@ class AppAttestationContextTest {
         assertSame(controller.reservations[1], controller.operations[0].reservation)
         assertSame(controller.reservations[0], controller.operations[1].reservation)
         assertNull(takeAppAttestationTransactionForCodeExchange("authorization_code"))
+    }
+
+    /**
+     * Verifies simultaneous browser captures retain distinct reservations,
+     * captured appAttestationEnabled values and thread-bound test operations.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenParallelBrowserCaptures_whenBound_thenTransactionsRemainIsolated() {
+        val controller = RecordingAppAttestationController()
+        replaceAppAttestationTestController(controller)
+        val workers = newFixedThreadPool(2)
+        val bound = CyclicBarrier(2)
+        try {
+            val results = listOf(true, false).mapIndexed { index, enabled ->
+                workers.submit {
+                    val owner = "owner-$index"
+                    val manager = mockk<SalesforceSDKManager> {
+                        every { appAttestationEnabled } returns enabled
+                    }
+                    val transaction = captureAppAttestationTransaction(manager)
+                    every { manager.appAttestationEnabled } returns !enabled
+                    withAppAttestationTransaction(transaction) {
+                        val operation = requireNotNull(appAttestationTestBeginOperation(
+                            "authorization_code", owner, null, transaction.enabled,
+                            transaction.testReservation,
+                        ))
+                        val previous = appAttestationTestBindOperation(operation)
+                        try {
+                            bound.await(5, SECONDS)
+                            assertSame(operation, appAttestationTestCurrentOperation())
+                            assertSame(transaction,
+                                takeAppAttestationTransactionForCodeExchange("authorization_code"))
+                            assertNull(takeAppAttestationTransactionForCodeExchange("authorization_code"))
+                            assertEquals(enabled, transaction.enabled)
+                            operation.onFinished()
+                            bound.await(5, SECONDS)
+                        } finally {
+                            appAttestationTestRestoreOperation(operation, previous)
+                        }
+                    }
+                    assertNull(appAttestationTestCurrentOperation())
+                    assertNull(takeAppAttestationTransactionForCodeExchange("authorization_code"))
+                }
+            }
+            results.forEach { it.get(10, SECONDS) }
+            assertEquals(2, controller.operations.size)
+            assertEquals(2, controller.reservations.size)
+            val first = controller.operations.single { it.credentialsIdentifier == "owner-0" }
+            val second = controller.operations.single { it.credentialsIdentifier == "owner-1" }
+            assertTrue(first.enabled)
+            assertFalse(second.enabled)
+            assertNotSame(first.reservation, second.reservation)
+            assertTrue(controller.reservations.containsAll(listOf(first.reservation, second.reservation)))
+            assertEquals(1, first.finishes)
+            assertEquals(1, second.finishes)
+            assertNull(appAttestationTestCurrentOperation())
+        } finally {
+            workers.shutdownNow()
+            assertTrue(workers.awaitTermination(5, SECONDS))
+        }
     }
 
     /**
