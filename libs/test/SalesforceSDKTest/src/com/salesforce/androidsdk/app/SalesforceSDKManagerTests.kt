@@ -800,6 +800,7 @@ class SalesforceSDKManagerTests {
         val pending = TaskCompletionSource<StandardIntegrityTokenProvider>()
         val provider = stubAttestationProvider(pending.task)
         withInitializedAppAttestationManager { manager ->
+
             /*
              * Google Play Integrity Token Provider preparation starts during
              * SDK initialization, before App Attestation client access, without

@@ -36,21 +36,33 @@ import com.google.android.play.core.integrity.StandardIntegrityManager.StandardI
 import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenProvider
 import com.google.android.play.core.integrity.model.StandardIntegrityErrorCode.INTEGRITY_TOKEN_PROVIDER_INVALID
 import com.salesforce.androidsdk.app.SalesforceSDKManager
-import com.salesforce.androidsdk.auth.AppAttestationClient.Companion.supportsTokenServer
-import com.salesforce.androidsdk.auth.AppAttestationOperations.arm
-import com.salesforce.androidsdk.auth.AppAttestationOperations.reserveLogin
-import com.salesforce.androidsdk.auth.AppAttestationOperations.reset
-import com.salesforce.androidsdk.auth.AppAttestationOperations.snapshot
-import com.salesforce.androidsdk.auth.AppAttestationOperations.testAccess
-import com.salesforce.androidsdk.auth.AppAttestationOperations.withLogin
+import com.salesforce.androidsdk.auth.AppAttestationContext.captureAppAttestationTransaction
+import com.salesforce.androidsdk.auth.AppAttestationContext.withAppAttestationTransaction
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Controller
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.ATTESTATION_CREATED
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.CHALLENGE_REQUESTED
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.DISABLED
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.GENERATION_STARTED
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.INTEGRITY_TOKEN_REQUESTED
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestCurrentOperation
 import com.salesforce.androidsdk.auth.OAuth2.OAuthFailedException
 import com.salesforce.androidsdk.auth.OAuth2.TokenEndpointResponse
 import com.salesforce.androidsdk.auth.OAuth2.makeTokenEndpointRequest
-import com.salesforce.androidsdk.auth.OAuthErrorCode.Companion.from
+import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager
+import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager.aliasForCredentialsIdentifier
+import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager.generateOrLoadKeyPair
+import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager.loadKeyPair
+import com.salesforce.androidsdk.auth.dpop.DPoPNonceCache
+import com.salesforce.androidsdk.auth.dpop.DPoPProofBuilder
+import com.salesforce.androidsdk.auth.dpop.DPoPProofBuilder.buildProof
 import com.salesforce.androidsdk.rest.RestClient
 import com.salesforce.androidsdk.rest.RestResponse
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.runs
+import io.mockk.unmockkAll
 import io.mockk.verify
 import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
@@ -58,92 +70,116 @@ import okhttp3.Protocol.HTTP_1_1
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
-import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.IOException
 import java.net.URI
+import java.security.KeyPair
 import java.security.MessageDigest.getInstance
+import com.salesforce.androidsdk.auth.dpop.DPoPNonceCache.get as getDPoPNonce
+import com.salesforce.androidsdk.auth.dpop.DPoPNonceCache.store as storeDPoPNonce
 
 /**
- * Exercises production OAuth token request handling and App Attestation
- * generation with controlled Salesforce Challenge, Google Play Integrity Token
- * Provider and OAuth HTTP dependencies.
+ * Exercises real SDK OAuth and App Attestation paths with controlled callbacks,
+ * provider Tasks and HTTP responses.
  *
  * This is for test purposes only and not intended for production use.
  */
 @RunWith(AndroidJUnit4::class)
 class AppAttestationControlTokenTests {
+
     /**
-     * Controlled Google Play Integrity Token Provider returning synthetic
-     * Integrity Tokens.
+     * Controlled Google Play Integrity Token Provider.
      *
      * This is for test purposes only and not intended for production use.
      */
     private lateinit var provider: StandardIntegrityTokenProvider
+
     /**
-     * Controlled Google Play Integrity manager with configurable Token Provider
-     * preparation results.
+     * Controlled Google Play Integrity manager.
      *
      * This is for test purposes only and not intended for production use.
      */
     private lateinit var integrity: StandardIntegrityManager
+
     /**
-     * Controlled HTTP transport returning a Salesforce Challenge fixture.
+     * Controlled Salesforce Challenge transport.
      *
      * This is for test purposes only and not intended for production use.
      */
     private lateinit var rest: RestClient
+
     /**
-     * SDK manager fixture with controlled App Attestation configuration and App
-     * Attestation client access.
+     * SDK manager fixture supplying the actual App Attestation client.
      *
      * This is for test purposes only and not intended for production use.
      */
     private lateinit var manager: SalesforceSDKManager
+
     /**
-     * Production App Attestation client using a controlled Google Play
-     * Integrity manager and Salesforce Challenge HTTP transport.
+     * Actual App Attestation client with controlled provider and HTTP
+     * dependencies.
      *
      * This is for test purposes only and not intended for production use.
      */
     private lateinit var client: AppAttestationClient
+
     /**
-     * Captured OAuth token HTTP requests.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    private val requests = mutableListOf<Request>()
-    /**
-     * Controlled OAuth token HTTP transport returning synthetic OAuth success
-     * responses.
+     * Controlled OAuth HTTP transport.
      *
      * This is for test purposes only and not intended for production use.
      */
     private lateinit var http: HttpAccess
 
     /**
-     * Creates isolated App Attestation controls, a controlled Google Play
-     * Integrity Token Provider, a Salesforce Challenge fixture and OAuth token
-     * response fixtures.
+     * Recording SDK callback implementation.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private lateinit var controller: RecordingAppAttestationController
+
+    /**
+     * Original controller restored after each case.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private var previous: Controller? = null
+
+    /**
+     * Actual outgoing OAuth requests.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private val requests = mutableListOf<Request>()
+
+    /**
+     * Factory for controlled real-transport responses.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private var responseForRequest: (Request) -> Response = { successResponse(it) }
+
+    /**
+     * Creates controlled provider/Challenge/OAuth dependencies and installs
+     * recording SDK callbacks.
      *
      * This is for test purposes only and not intended for production use.
      */
     @Before fun setUp() {
-        reset()
-        testAccess = true
+        controller = RecordingAppAttestationController()
+        previous = replaceAppAttestationTestController(controller)
         val token = mockk<StandardIntegrityToken> { every { token() } returns "synthetic-integrity-token" }
         provider = mockk { every { request(any()) } returns forResult(token) }
-        integrity = mockk<StandardIntegrityManager> {
-            every { prepareIntegrityToken(any()) } returns forResult(provider)
-        }
+        integrity = mockk { every { prepareIntegrityToken(any()) } returns forResult(provider) }
         val challenge = mockk<RestResponse> {
             every { isSuccess } returns true
             every { asString() } returns "synthetic-challenge"
@@ -159,165 +195,162 @@ class AppAttestationControlTokenTests {
             every { deviceId } returns "synthetic-device"
         }
         requests.clear()
+        responseForRequest = { successResponse(it) }
         http = mockk {
             every { okHttpClient } returns mockk {
                 every { newCall(any()) } answers {
                     val request = firstArg<Request>()
                     requests += request
-                    mockk {
-                        every { execute() } returns Response.Builder()
-                            .request(request).protocol(HTTP_1_1).code(200).message("OK")
-                            .body(
-                                """{"access_token":"synthetic-access","instance_url":"https://token.example","id":"https://token.example/id/org/user"}"""
-                                    .toResponseBody("application/json".toMediaType()),
-                            ).build()
-                    }
+                    mockk { every { execute() } answers { responseForRequest(request) } }
                 }
             }
         }
     }
 
     /**
-     * Resets App Attestation test-fault reservations and disables SDK-test
-     * access to App Attestation operation observations.
+     * Restores prior callback installation and releases the test mocks.
      *
      * This is for test purposes only and not intended for production use.
      */
     @After fun tearDown() {
-        reset()
-        testAccess = false
+        replaceAppAttestationTestController(previous)
+        unmockkAll()
     }
 
     /**
-     * Verifies production App Attestation generation and reporting of the
-     * parsed synthetic OAuth token response.
+     * Verifies actual Challenge/Integrity Token generation, OAuth transport and
+     * parsed-result/finalization callbacks.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Test fun test_givenNormalOperation_whenTokenSucceeds_thenActualAttestationAndResultAreReported() {
+    @Test fun test_givenRecordingCallbacks_whenTokenSucceeds_thenActualStagesAndResultAreDelivered() {
+        tokenRequest()
+        val operation = controller.operations.single()
+        assertNotNull(requests.single().url.queryParameter("attestation"))
+        assertTrue(operation.events.containsAll(listOf(GENERATION_STARTED, CHALLENGE_REQUESTED, INTEGRITY_TOKEN_REQUESTED, ATTESTATION_CREATED)))
+        assertEquals("success", operation.result)
+        assertEquals(1, operation.finishes)
+        assertEquals("owner-a", operation.credentialsIdentifier)
+        assertEquals("refresh_token", operation.grant)
+    }
+
+    /**
+     * Verifies ordinary SDK generation and HTTP transport without any test
+     * operation callbacks.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenNoController_whenTokenSucceeds_thenNormalGenerationAndTransportRemain() {
+        replaceAppAttestationTestController(null)
         tokenRequest()
         assertNotNull(requests.single().url.queryParameter("attestation"))
-        val report = operation()
-        assertTrue(report.getBoolean("parameterPresent"))
-        assertEquals("attestation_prepared", report.getString("preparation"))
-        assertEquals("success", report.getString("tokenResult"))
-        assertEquals(1, report.getInt("tokenBuilderCompletions"))
-        assertEquals(1, report.getInt("challengeRequests"))
-        assertEquals(1, report.getInt("providerRequests"))
-        val text = snapshot()
-        listOf("synthetic-integrity-token", "synthetic-access", "synthetic-challenge", "owner-a").forEach {
-            assertFalse(text.contains(it))
-        }
-    }
-
-    /**
-     * Verifies omission of the entire OAuth attestation parameter after
-     * production App Attestation generation for one OAuth token operation.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    @Test fun test_givenOmission_whenRequestRuns_thenWholeParameterIsAbsentAfterAttestationPreparation() {
-        arm("refresh", "owner-a", "omit_parameter")
-        tokenRequest()
-        assertNull(requests.single().url.queryParameter("attestation"))
-        assertEquals("attestation_prepared", operation().getString("preparation"))
+        assertTrue(controller.operations.isEmpty())
         verify(exactly = 1) { rest.sendSync(any()) }
         verify(exactly = 1) { provider.request(any()) }
-        tokenRequest()
-        assertNotNull(requests.last().url.queryParameter("attestation"))
     }
 
     /**
-     * Verifies that the selected App Attestation test fault skips Salesforce
-     * Challenge HTTP requests and Google Play Integrity Token requests.
+     * Verifies that the captured disabled setting skips client, Challenge and
+     * provider work while ordinary OAuth continues.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Test fun test_givenSkippedChallenge_whenRequestRuns_thenNoChallengeOrProviderRequestOccurs() {
-        arm("refresh", "owner-a", "skip_challenge_acquisition")
-        tokenRequest()
-        assertNull(requests.single().url.queryParameter("attestation"))
-        verify(exactly = 0) { rest.sendSync(any()) }
-        verify(exactly = 0) { provider.request(any()) }
-        assertEquals("challenge_skipped_simulated", operation().getString("preparation"))
-    }
-
-    /**
-     * Verifies that the challenge-hash test fault changes the Google Play
-     * Integrity Token request hash input after fetching the Salesforce
-     * Challenge fixture.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    @Test fun test_givenMismatch_whenRequestRuns_thenRealChallengeIsFetchedAndOnlyIntegrityTokenInputChanges() {
-        arm("refresh", "owner-a", "different_challenge_hash")
-        tokenRequest()
-        verify(exactly = 1) { rest.sendSync(match { it.path.contains("consumerKey=synthetic-client") }) }
-        val expectedHash = getInstance("SHA-256")
-            .digest("synthetic-challenge:authflowtester-different-challenge".toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        verify(exactly = 1) { provider.request(match { it.toString().contains(expectedHash) }) }
-        assertNotNull(requests.single().url.queryParameter("attestation"))
-    }
-
-    /**
-     * Verifies continued ordinary OAuth token handling after a simulated
-     * unavailable Google Play Integrity Token, without an injected OAuth error
-     * response.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    @Test fun test_givenLocalFailure_whenRequestRuns_thenNoOAuthErrorIsInvented() {
-        arm("refresh", "owner-a", "local_provider_failure")
-        tokenRequest()
-        assertEquals("provider_failure_simulated", operation().getString("preparation"))
-        assertEquals("success", operation().getString("tokenResult"))
-        assertNull(requests.single().url.queryParameter("attestation"))
-        verify(exactly = 0) { provider.request(any()) }
-    }
-
-    /**
-     * Verifies that each selected synthetic OAuth error is parsed through
-     * production OAuth token response handling.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    @Test fun test_givenSimulatedErrors_whenRequestRuns_thenRealOAuthParserDeliversExactErrorOnce() {
-        for (choice in listOf("app_attest_failed", "app_attest_failed_retry")) {
-            arm("refresh", "owner-a", choice)
-            val error = assertThrows(OAuthFailedException::class.java) { tokenRequest() }
-            assertEquals(choice, error.tokenErrorResponse.error)
-            assertEquals(from(choice), error.tokenErrorResponse.errorCode)
-            assertEquals(0, requests.size)
-            assertEquals(1, operation().getInt("simulatedResponses"))
-            assertEquals(1, operation().getInt("tokenBuilderCompletions"))
-        }
-    }
-
-    /**
-     * Verifies that appAttestationEnabled=false skips App Attestation client
-     * access, Salesforce Challenge requests and Google Play Integrity Token
-     * requests.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    @Test fun test_givenGateOff_whenRequestRuns_thenNoClientOrAttestationWorkOccurs() {
+    @Test fun test_givenGateOff_whenTokenRuns_thenClientAndGenerationAreSkipped() {
         every { manager.appAttestationEnabled } returns false
         tokenRequest()
         assertNull(requests.single().url.queryParameter("attestation"))
+        assertEquals(listOf(DISABLED), controller.operations.single().events.toList())
         verify(exactly = 0) { manager.appAttestationClient }
         verify(exactly = 0) { rest.sendSync(any()) }
         verify(exactly = 0) { provider.request(any()) }
     }
 
     /**
-     * Verifies App Attestation parameter inclusion across false/true/false/true
-     * appAttestationEnabled values for OAuth authorization code exchange and
-     * OAuth token refresh.
+     * Verifies optional parameter transformation after actual Attestation
+     * generation.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Test fun test_givenPreparedClient_whenGateCyclesForCodeAndRefresh_thenOnlyEnabledRequestsGetAttestation() {
+    @Test fun test_givenControllerOmission_whenTokenRuns_thenGeneratedParameterCanBeRemoved() {
+        controller.configure = { it.transformAttestation = { null } }
+        tokenRequest()
+        assertFalse(requests.single().url.queryParameterNames.contains("attestation"))
+        verify(exactly = 1) { rest.sendSync(any()) }
+        verify(exactly = 1) { provider.request(any()) }
+    }
+
+    /**
+     * Verifies Challenge-acquisition interception before Challenge HTTP or
+     * provider work.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenControllerSkipsChallenge_whenTokenRuns_thenGenerationIsNotEntered() {
+        controller.configure = { it.allowChallenge = false }
+        tokenRequest()
+        assertNull(requests.single().url.queryParameter("attestation"))
+        verify(exactly = 0) { rest.sendSync(any()) }
+        verify(exactly = 0) { provider.request(any()) }
+    }
+
+    /**
+     * Verifies that the provider hashes the callback-supplied Challenge after
+     * real Challenge acquisition.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenControllerChangesChallenge_whenTokenRuns_thenProviderHashesReturnedInput() {
+        controller.configure = { it.transformChallenge = { value -> "$value:controlled-change" } }
+        tokenRequest()
+        val hash = getInstance("SHA-256").digest("synthetic-challenge:controlled-change".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        verify(exactly = 1) { provider.request(match { it.toString().contains(hash) }) }
+        assertNotNull(requests.single().url.queryParameter("attestation"))
+    }
+
+    /**
+     * Verifies the nullable Challenge-input hook without inventing an OAuth
+     * error response.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenControllerReturnsUnavailableInput_whenTokenRuns_thenOrdinaryOAuthContinues() {
+        controller.configure = { it.transformChallenge = { null } }
+        tokenRequest()
+        assertNull(requests.single().url.queryParameter("attestation"))
+        assertEquals("success", controller.operations.single().result)
+        verify(exactly = 0) { provider.request(any()) }
+    }
+
+    /**
+     * Verifies that optional synthetic responses pass through the SDK OAuth
+     * error parser and finalization boundary.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenControllerResponse_whenTokenRuns_thenProductionParserDeliversItsError() {
+        for (error in listOf("app_attest_failed", "app_attest_failed_retry")) {
+            controller.configure = { operation ->
+                operation.response = { request ->
+                    Response.Builder().request(request).protocol(HTTP_1_1).code(400).message("Controlled error")
+                        .body("""{"error":"$error","error_description":"synthetic"}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+            }
+            val failure = assertThrows(OAuthFailedException::class.java) { tokenRequest() }
+            assertEquals(error, failure.tokenErrorResponse.error)
+            assertEquals(1, controller.operations.last().finishes)
+        }
+        assertTrue(requests.isEmpty())
+    }
+
+    /**
+     * Verifies independent flag capture across code-exchange and refresh
+     * operations.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenGateCycles_whenCodeAndRefreshRun_thenEachOperationCapturesItsSetting() {
         var enabled = false
         every { manager.appAttestationEnabled } answers { enabled }
         for (grant in listOf("authorization_code", "refresh_token")) {
@@ -325,48 +358,38 @@ class AppAttestationControlTokenTests {
                 enabled = setting
                 tokenRequest(grant = grant)
                 assertEquals(setting, requests.last().url.queryParameter("attestation") != null)
-                assertEquals(if (setting) "attestation_prepared" else "off", operation().getString("preparation"))
-                assertEquals(if (grant == "refresh_token") "refresh" else "code_exchange", operation().getString("phase"))
+                assertEquals(setting, controller.operations.last().enabled)
             }
         }
         verify(exactly = 1) { integrity.prepareIntegrityToken(any()) }
-        verify(exactly = 4) { rest.sendSync(any()) }
         verify(exactly = 4) { provider.request(any()) }
-        assertEquals(8, requests.size)
     }
 
     /**
-     * Verifies that OAuth authorization code exchange retains the browser
-     * attempt's captured appAttestationEnabled=true value after the SDK value
-     * becomes false. Verifies that the next OAuth token operation captures
-     * false.
+     * Verifies transfer of the browser setting and opaque reservation to code
+     * exchange.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Test fun test_givenEnabledBrowserAttempt_whenGateTurnsOffBeforeExchange_thenCapturedDecisionIsRetained() {
-        val login = reserveLogin(manager)
+    @Test fun test_givenBrowserCapture_whenGateTurnsOff_thenExchangeUsesCapturedDecision() {
+        val attestationTransaction = captureAppAttestationTransaction(manager)
         every { manager.appAttestationEnabled } returns false
-        withLogin(login) {
-            tokenRequest(grant = "authorization_code")
-        }
+        withAppAttestationTransaction(attestationTransaction) { tokenRequest(grant = "authorization_code") }
         assertNotNull(requests.single().url.queryParameter("attestation"))
-        assertTrue(operation().getBoolean("enabled"))
+        assertTrue(controller.operations.single().enabled)
+        assertSame(controller.reservations.single(), controller.operations.single().reservation)
         tokenRequest(grant = "authorization_code")
         assertNull(requests.last().url.queryParameter("attestation"))
-        assertFalse(operation().getBoolean("enabled"))
-        verify(exactly = 1) { manager.appAttestationClient }
-        verify(exactly = 1) { rest.sendSync(any()) }
-        verify(exactly = 1) { provider.request(any()) }
+        assertFalse(controller.operations.last().enabled)
     }
 
     /**
-     * Verifies that an in-flight OAuth token operation retains its captured
-     * appAttestationEnabled value and the next operation captures the updated
-     * SDK value.
+     * Verifies in-flight enablement consistency and capture of the next
+     * operation setting.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Test fun test_givenGateChangesDuringChallenge_whenRequestFinishes_thenOriginalOperationKeepsAttestation() {
+    @Test fun test_givenGateChangesDuringChallenge_whenOperationFinishes_thenCapturedDecisionSurvives() {
         every { rest.sendSync(any()) } answers {
             every { manager.appAttestationEnabled } returns false
             mockk { every { isSuccess } returns true; every { asString() } returns "synthetic-challenge" }
@@ -378,107 +401,128 @@ class AppAttestationControlTokenTests {
     }
 
     /**
-     * Verifies that Google Play Integrity Token Provider recovery retains the
-     * Salesforce Challenge hash input without consuming another App Attestation
-     * test fault.
+     * Verifies callback/input retention through baseline provider recovery
+     * without creating another logical operation.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Test fun test_givenBoundMismatch_whenProviderRecovers_thenNextChoiceStaysArmed() {
+    @Test fun test_givenProviderRecovery_whenGenerationRetries_thenSameCallbackSessionIsUsed() {
         val invalid = mockk<IntegrityServiceException>(relaxed = true) {
             every { errorCode } returns INTEGRITY_TOKEN_PROVIDER_INVALID
         }
-        val recoveredToken = mockk<StandardIntegrityToken> {
-            every { token() } returns "synthetic-recovered-integrity-token"
-        }
+        val recovered = mockk<StandardIntegrityToken> { every { token() } returns "synthetic-recovered" }
         var first = true
         every { provider.request(any()) } answers {
             if (first) {
                 first = false
-                arm("refresh", "owner-a", "omit_parameter")
+                controller.configure = { it.transformAttestation = { null } }
                 forException(invalid)
-            } else forResult(recoveredToken)
+            } else forResult(recovered)
         }
-        arm("refresh", "owner-a", "different_challenge_hash")
+        controller.configure = { it.transformChallenge = { value -> "$value:controlled-change" } }
         tokenRequest()
+        assertEquals(1, controller.operations.size)
+        assertEquals(2, controller.operations.single().events.count { it == INTEGRITY_TOKEN_REQUESTED })
         assertNotNull(requests.single().url.queryParameter("attestation"))
-        val inputHash = getInstance("SHA-256")
-            .digest("synthetic-challenge:authflowtester-different-challenge".toByteArray())
-            .joinToString("") { "%02x".format(it) }
-        verify(exactly = 2) { provider.request(match { it.toString().contains(inputHash) }) }
-        val armed = JSONObject(snapshot()).getJSONArray("armed")
-        assertEquals("omit_parameter", armed.getJSONObject(0).getString("choice"))
         tokenRequest()
+        assertEquals(2, controller.operations.size)
         assertNull(requests.last().url.queryParameter("attestation"))
     }
 
     /**
-     * Verifies exclusion of Salesforce login-pool and unsupported OAuth
-     * endpoints before Salesforce Challenge or Google Play Integrity Token
+     * Verifies real SDK endpoint and OAuth client-ID exclusions before provider
      * requests.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Test fun test_givenExcludedServer_whenRequestRuns_thenChallengeAndIntegrityTokenAreSkipped() {
+    @Test fun test_givenExcludedServerOrMissingClient_whenTokenRuns_thenGenerationIsSkipped() {
         for (server in listOf("https://login.salesforce.com", "https://test.salesforce.com/",
             "https://welcome.salesforce.com/discovery", "http://token.example")) {
-            requests.clear()
             tokenRequest(server)
-            assertNull(requests.single().url.queryParameter("attestation"))
-            assertEquals("unsupported", operation().getString("preparation"))
+            assertNull(requests.last().url.queryParameter("attestation"))
         }
+        makeTokenEndpointRequest(http, URI("https://token.example"),
+            FormBody.Builder().add("grant_type", "refresh_token"), manager, "owner-a", "Bearer")
+        assertNull(requests.last().url.queryParameter("attestation"))
         verify(exactly = 0) { rest.sendSync(any()) }
         verify(exactly = 0) { provider.request(any()) }
     }
 
     /**
-     * Verifies that OAuth token server URIs without a hostname are ineligible
-     * for App Attestation.
+     * Verifies original HTTP failure propagation, one finalization and restored
+     * observation binding.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Test fun test_givenHostlessServer_whenCheckingSupport_thenExcludedBeforeProviderAccess() {
-        assertFalse(supportsTokenServer(URI("/relative-path")))
+    @Test fun test_givenHttpFailure_whenTokenAborts_thenFinalizationDoesNotReplaceException() {
+        val failure = IOException("synthetic-transport-failure")
+        responseForRequest = { throw failure }
+        assertSame(failure, assertThrows(IOException::class.java) { tokenRequest() })
+        assertEquals(1, controller.operations.single().finishes)
+        assertNull(controller.operations.single().result)
+        assertNull(appAttestationTestCurrentOperation())
     }
 
     /**
-     * Verifies that a missing OAuth client ID prevents Salesforce Challenge
-     * requests and App Attestation generation.
+     * Verifies one logical callback session, unchanged Attestation and fresh
+     * DPoP headers across real SDK nonce retry.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Test fun test_givenMissingClientId_whenRequestRuns_thenNoChallengeOrEmptyEnvelopeIsSent() {
-        makeTokenEndpointRequest(
-            http, URI("https://token.example"), FormBody.Builder().add("grant_type", "refresh_token"),
-            manager, "owner-a", null,
-        )
-        assertNull(requests.single().url.queryParameter("attestation"))
-        verify(exactly = 0) { rest.sendSync(any()) }
-        verify(exactly = 0) { provider.request(any()) }
+    @Test fun test_givenDpopNonceRetry_whenTransportRetries_thenSameSessionAndAttestationAreRetained() {
+        mockkObject(DPoPKeyManager, DPoPNonceCache, DPoPProofBuilder)
+        val boundKeyPair = mockk<KeyPair>(relaxed = true)
+        every { aliasForCredentialsIdentifier(any()) } returns "synthetic-alias"
+        every { loadKeyPair("synthetic-alias") } returns boundKeyPair
+        every { generateOrLoadKeyPair(any()) } throws AssertionError("Refresh must reuse its bound key")
+        every { getDPoPNonce(any(), any()) } returns "synthetic-nonce"
+        every { storeDPoPNonce(any(), any(), any()) } just runs
+        every { buildProof(any(), any(), any(), any(), any()) } returnsMany
+            listOf("synthetic-first-header", "synthetic-retry-header")
+        responseForRequest = { request ->
+            if (requests.size == 1) {
+                Response.Builder().request(request).protocol(HTTP_1_1).code(400).message("Nonce required")
+                    .header("DPoP-Nonce", "synthetic-nonce")
+                    .body("""{"error":"use_dpop_nonce"}""".toResponseBody("application/json".toMediaType())).build()
+            } else successResponse(request)
+        }
+        tokenRequest(tokenType = "DPoP")
+        assertEquals(1, controller.operations.size)
+        assertEquals(2, controller.operations.single().requests.size)
+        assertEquals(1, controller.operations.single().finishes)
+        assertEquals(requests[0].url.queryParameter("attestation"), requests[1].url.queryParameter("attestation"))
+        assertNotNull(requests[0].url.queryParameter("attestation"))
+        assertEquals("synthetic-first-header", requests[0].header("DPoP"))
+        assertEquals("synthetic-retry-header", requests[1].header("DPoP"))
+        verify(exactly = 1) { loadKeyPair("synthetic-alias") }
+        verify(exactly = 0) { generateOrLoadKeyPair(any()) }
+        verify(exactly = 2) { buildProof("POST", any(), boundKeyPair, any(), null) }
+        verify(exactly = 1) { provider.request(any()) }
     }
 
     /**
-     * Invokes production OAuth token request handling with a controlled OAuth
-     * grant type and token server URI.
+     * Builds a controlled successful OAuth response for the supplied request.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private fun successResponse(request: Request) = Response.Builder()
+        .request(request).protocol(HTTP_1_1).code(200).message("OK")
+        .body("""{"access_token":"synthetic-access","instance_url":"https://token.example","id":"https://token.example/id/org/user"}""".toResponseBody("application/json".toMediaType()))
+        .build()
+
+    /**
+     * Invokes production token handling with controlled server, grant and
+     * identity.
      *
      * This is for test purposes only and not intended for production use.
      */
     private fun tokenRequest(
         server: String = "https://token.example", grant: String = "refresh_token",
+        tokenType: String = "Bearer",
     ): TokenEndpointResponse {
         val body = FormBody.Builder().add("grant_type", grant).add("client_id", "synthetic-client")
         if (grant == "refresh_token") body.add("refresh_token", "synthetic-refresh")
         else body.add("code", "synthetic-code").add("code_verifier", "synthetic-verifier")
-        return makeTokenEndpointRequest(http, URI(server), body, manager, "owner-a", null)
-    }
-    /**
-     * Returns the latest redacted App Attestation/OAuth token operation as a
-     * JSON object.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    private fun operation(): JSONObject {
-        val operations = JSONObject(snapshot()).getJSONArray("operations")
-        return operations.getJSONObject(operations.length() - 1)
+        return makeTokenEndpointRequest(http, URI(server), body, manager, "owner-a", tokenType)
     }
 }

@@ -70,6 +70,7 @@ class AppAttestationControlUiTests {
      */
     @get:Rule(order = 1)
     val compose = createAndroidComposeRule<AppAttestationControlsActivity>()
+
     /**
      * Clears App Attestation test faults and AuthFlowTester reports.
      *

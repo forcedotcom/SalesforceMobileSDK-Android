@@ -1,0 +1,506 @@
+/*
+ * Copyright (c) 2026-present, salesforce.com, inc.
+ * All rights reserved.
+ * Redistribution and use of this software in source and binary forms, with or
+ * without modification, are permitted provided that the following conditions
+ * are met:
+ * - Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ * - Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ * - Neither the name of salesforce.com, inc. nor the names of its contributors
+ * may be used to endorse or promote products derived from this software without
+ * specific prior written permission of salesforce.com, inc.
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+package com.salesforce.samples.authflowtester
+
+import android.content.Context
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry.getInstrumentation
+import com.salesforce.androidsdk.accounts.UserAccount
+import com.salesforce.androidsdk.app.SalesforceSDKManager.Companion.getInstance
+import com.salesforce.androidsdk.auth.HttpAccess
+import com.salesforce.androidsdk.auth.OAuth2.OAuthFailedException
+import com.salesforce.androidsdk.auth.OAuth2.makeTokenEndpointRequest
+import com.salesforce.androidsdk.auth.OAuthErrorCode.APP_ATTESTATION_FAILED
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.arm
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.beginOperation
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.controller
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.ownerAlias
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.ownerForCredentials
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.reserveLogin
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.reset
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.snapshot
+import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.lang.Boolean.TYPE
+import java.lang.Class.forName
+import java.net.URI
+import com.salesforce.androidsdk.accounts.UserAccountBuilder.Companion.getInstance as accountBuilder
+import java.lang.Void.TYPE as VOID
+
+/**
+ * Exercises app-owned App Attestation policy, reset, redaction and the
+ * installed SDK callback adapter.
+ *
+ * This is for test purposes only and not intended for production use.
+ */
+@RunWith(AndroidJUnit4::class)
+class AppAttestationTestOperationsTest {
+
+    /**
+     * Clears app-owned fault reservations and observations before each case.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Before fun setUp() { reset() }
+
+    /**
+     * Clears app-owned fault reservations and observations after each case.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @After fun tearDown() { reset() }
+
+    /**
+     * Verifies phase/account isolation and one-time reservation consumption.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenIndependentOwnersAndPhases_whenBeginning_thenOnlyMatchingChoiceConsumed() {
+        arm("refresh", "account-a", "omit_parameter")
+        assertEquals("normal", begin("refresh", "account-b").choice)
+        assertEquals("normal", begin("code_exchange", "account-a").choice)
+        assertEquals("omit_parameter", begin("refresh", "account-a").choice)
+        assertEquals("normal", begin("refresh", "account-a").choice)
+    }
+
+    /**
+     * Verifies browser reservation isolation and one-time consumption without
+     * SDK thread-local dependencies.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenBrowserReservation_whenAnotherAttemptRuns_thenFaultRemainsBound() {
+        arm("code_exchange", "next_login", "different_challenge_hash")
+        val login = reserveLogin(true)
+        arm("code_exchange", "next_login", "omit_parameter")
+        val laterLogin = reserveLogin(false)
+        assertNotSame(login, laterLogin)
+        assertEquals("normal", begin("code_exchange", "other").choice)
+        val laterBound = beginOperation("authorization_code", "later-owner", null,
+            laterLogin.enabled, laterLogin)
+        assertEquals("omit_parameter", laterBound.choice)
+        assertFalse(laterBound.report().getBoolean("enabled"))
+        val bound = beginOperation("authorization_code", "owner", null, login.enabled, login)
+        assertEquals("different_challenge_hash", bound.choice)
+        assertTrue(bound.report().getBoolean("enabled"))
+        assertEquals("normal", beginOperation("authorization_code", "owner", null, true, login).choice)
+        assertEquals("normal", beginOperation("authorization_code", "later-owner", null, false, laterLogin).choice)
+    }
+
+    /**
+     * Verifies reset invalidation and rejection of late record updates from
+     * report history.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenArmedAndInFlight_whenReset_thenNoFaultOrLateReportSurvives() {
+        arm("refresh", "owner", "omit_parameter")
+        val operation = begin("refresh", "owner")
+        reset()
+        operation.onEvent("INTEGRITY_TASK_CALLBACK_RECEIVED")
+        operation.finish()
+        assertEquals("normal", operation.choice)
+        assertEquals(0, JSONObject(snapshot()).getJSONArray("operations").length())
+        assertEquals("normal", begin("refresh", "owner").choice)
+    }
+
+    /**
+     * Verifies reset disarms the browser test fault while retaining its
+     * recorded setting.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenReservedLoginFault_whenReset_thenCapturedSettingIsPreserved() {
+        arm("code_exchange", "next_login", "omit_parameter")
+        val login = reserveLogin(true)
+        reset()
+        assertTrue(login.enabled)
+        assertEquals("normal", beginOperation("authorization_code", "owner", null, true, login).choice)
+    }
+
+    /**
+     * Verifies app-owned skip, Challenge-input and parameter policies as policy
+     * transformations.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenNegativeChoices_whenStagesRun_thenDistinctPoliciesAreApplied() {
+        arm("refresh", "owner", "skip_challenge_acquisition")
+        assertFalse(begin("refresh", "owner").beforeChallenge())
+        arm("refresh", "owner", "local_provider_failure")
+        assertNull(begin("refresh", "owner").challengeInput("synthetic-challenge"))
+        arm("refresh", "owner", "different_challenge_hash")
+        assertEquals("synthetic-challenge:authflowtester-different-challenge",
+            begin("refresh", "owner").challengeInput("synthetic-challenge"))
+        arm("refresh", "owner", "omit_parameter")
+        assertNull(begin("refresh", "owner").attestationParameter("synthetic-attestation"))
+        assertEquals("synthetic-attestation", begin("refresh", "owner").attestationParameter("synthetic-attestation"))
+    }
+
+    /**
+     * Verifies distinct synthetic response bodies without executing network
+     * transport.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenSyntheticOAuthErrors_whenRequested_thenResponsesAreLabelledAndExact() {
+        val request = Request.Builder().url("https://token.example/oauth/token").build()
+        for (choice in listOf("app_attest_failed", "app_attest_failed_retry")) {
+            arm("refresh", "owner", choice)
+            val response = requireNotNull(begin("refresh", "owner").tokenResponse(request))
+            response.use {
+                assertEquals(400, it.code)
+                assertTrue(it.message.contains("simulated"))
+                assertEquals(choice, JSONObject(requireNotNull(it.body).string()).getString("error"))
+            }
+        }
+        assertNull(begin("refresh", "owner").tokenResponse(request))
+    }
+
+    /**
+     * Verifies report separation and exclusion of raw owner, Challenge and
+     * Attestation payloads.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenOperationPayloads_whenReporting_thenOnlyRedactedObservationsRemain() {
+        val operation = beginOperation("refresh_token", "synthetic-raw-owner", null, true, null)
+        operation.onEvent("GENERATION_STARTED")
+        operation.onEvent("CHALLENGE_REQUESTED")
+        operation.challengeInput("synthetic-raw-challenge")
+        operation.onEvent("INTEGRITY_TOKEN_REQUESTED")
+        operation.onEvent("ATTESTATION_CREATED")
+        operation.attestationParameter("synthetic-raw-attestation")
+        operation.tokenResponse(Request.Builder().url("https://token.example/oauth/token?attestation=synthetic-raw-attestation").build())
+        operation.tokenResult("success")
+        operation.finish()
+        val text = snapshot()
+        for (secret in listOf("synthetic-raw-owner", "synthetic-raw-challenge", "synthetic-raw-attestation")) {
+            assertFalse(text.contains(secret))
+        }
+        val report = JSONObject(text).getJSONArray("operations").getJSONObject(0)
+        assertTrue(report.getBoolean("parameterPresent"))
+        assertEquals("attestation_prepared", report.getString("preparation"))
+        assertEquals("success", report.getString("tokenResult"))
+        assertEquals(1, report.getInt("physicalTokenRequests"))
+        assertEquals(0, report.getInt("simulatedResponses"))
+    }
+
+    /**
+     * Verifies explicit, account and legacy ownership using a real account
+     * fixture.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenAccountContext_whenResolvingOwner_thenExplicitAndLegacyIdentityAreSupported() {
+        val account = accountBuilder().orgId("synthetic-org").userId("synthetic-user")
+            .credentialsIdentifier("synthetic-account-credential").build()
+        assertEquals("synthetic-explicit", ownerForCredentials("synthetic-explicit", account))
+        assertEquals("synthetic-account-credential", ownerForCredentials(null, account))
+        val legacy = accountBuilder().orgId("synthetic-org").userId("synthetic-user")
+            .credentialsIdentifier(null).build()
+        assertEquals("account:synthetic-org/synthetic-user", ownerForCredentials(null, legacy))
+        assertNull(ownerForCredentials(null, null))
+    }
+
+    /**
+     * Verifies every retained callback's parameter order and JVM return type.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenRetainedInterfaces_whenInspecting_thenCallbackSignaturesMatchAdapter() {
+        val contracts = mapOf(
+            controllerType to listOf(
+                Triple("reserveLogin", listOf(TYPE), Any::class.java),
+                Triple("beginOperation", listOf(String::class.java, String::class.java,
+                    UserAccount::class.java, TYPE, Any::class.java), operationType),
+            ),
+            operationType to listOf(
+                Triple("beforeChallenge", emptyList(), TYPE),
+                Triple("challengeInput", listOf(String::class.java), String::class.java),
+                Triple("attestationParameter", listOf(String::class.java), String::class.java),
+                Triple("tokenResponse", listOf(Request::class.java), Response::class.java),
+                Triple("onEvent", listOf(eventType), VOID),
+                Triple("onTokenResult", listOf(String::class.java), VOID),
+                Triple("onFinished", emptyList(), VOID),
+            ),
+        )
+        for ((type, methods) in contracts) {
+            assertEquals(methods.map { it.first }.toSet(), type.declaredMethods.map { it.name }.toSet())
+            for ((name, parameters, result) in methods) {
+                assertEquals(result, type.getMethod(name, *parameters.toTypedArray()).returnType)
+            }
+        }
+    }
+
+    /**
+     * Verifies adapter policy callbacks, nullable values, account ownership
+     * and browser reservations for code exchange and refresh.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenRealAdapter_whenDispatchingAllCallbacks_thenPoliciesAndContextSurvive() {
+        withInstalledAdapter { adapter ->
+            val request = Request.Builder().url("https://token.example/oauth/token").build()
+            val account = accountBuilder().orgId("synthetic-org").userId("synthetic-user")
+                .credentialsIdentifier("synthetic-account").build()
+            val choices = listOf("normal", "skip_challenge_acquisition", "local_provider_failure",
+                "different_challenge_hash", "omit_parameter", "app_attest_failed", "app_attest_failed_retry")
+            for (grant in listOf("authorization_code", "refresh_token")) {
+                val phase = if (grant == "refresh_token") "refresh" else "code_exchange"
+                for (choice in choices) {
+                    arm(phase, if (phase == "code_exchange") "next_login" else "synthetic-account", choice)
+                    val reservation = controllerType.getMethod("reserveLogin", TYPE).invoke(adapter, true)
+                    assertTrue(reservation is AppAttestationTestLogin)
+                    assertTrue((reservation as AppAttestationTestLogin).enabled)
+                    val operation = sdkBegin(grant, null, account, true, reservation)
+                    assertEquals(choice != "skip_challenge_acquisition", callback(operation, "beforeChallenge"))
+                    val challenge = callback(operation, "challengeInput", "synthetic-challenge")
+                    assertEquals(when (choice) {
+                        "local_provider_failure" -> null
+                        "different_challenge_hash" -> "synthetic-challenge:authflowtester-different-challenge"
+                        else -> "synthetic-challenge"
+                    }, challenge)
+                    assertNull(callback(operation, "attestationParameter", null))
+                    assertEquals(if (choice == "omit_parameter") null else "synthetic-attestation",
+                        callback(operation, "attestationParameter", "synthetic-attestation"))
+                    val response = callback(operation, "tokenResponse", request) as Response?
+                    if (choice.startsWith("app_attest_failed")) {
+                        requireNotNull(response).use {
+                            assertEquals(request, it.request)
+                            assertEquals(400, it.code)
+                            assertEquals(choice, JSONObject(requireNotNull(it.body).string()).getString("error"))
+                        }
+                    } else assertNull(response)
+                    callback(operation, "onTokenResult", "synthetic-result")
+                    callback(operation, "onFinished")
+                    val report = latestReport()
+                    assertEquals(phase, report.getString("phase"))
+                    assertEquals(ownerAlias("synthetic-account"), report.getString("owner"))
+                    assertTrue(report.getBoolean("enabled"))
+                    assertEquals(choice, report.getString("choice"))
+                    assertEquals("synthetic-result", report.getString("tokenResult"))
+                    assertEquals(1, report.getInt("tokenBuilderCompletions"))
+                    sdkBegin(grant, null, account, true, reservation)
+                    assertEquals("normal", latestReport().getString("choice"))
+                }
+            }
+            val disabledReservation = controllerType.getMethod("reserveLogin", TYPE).invoke(adapter, false)
+            assertFalse((disabledReservation as AppAttestationTestLogin).enabled)
+            val noAccount = sdkBegin(null, null, null, true, null)
+            assertEquals("unattributed", latestReport().getString("owner"))
+            assertTrue(latestReport().getBoolean("enabled"))
+            assertEquals("synthetic-challenge", callback(noAccount, "challengeInput", "synthetic-challenge"))
+            assertNull(callback(noAccount, "attestationParameter", null))
+        }
+    }
+
+    /**
+     * Verifies exhaustive adapter handling of the retained SDK Event enum and
+     * distinguishes preparation requests, Token requests and Task callbacks.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenSdkEvents_whenForwarded_thenEveryStageHasItsExactObservation() {
+        val expected = mapOf(
+            "DISABLED" to ("preparation" to "off"),
+            "UNSUPPORTED_SERVER" to ("preparation" to "unsupported"),
+            "CLIENT_UNAVAILABLE" to ("preparation" to "unconfigured"),
+            "GENERATION_STARTED" to ("preparation" to "preparing"),
+            "CHALLENGE_UNAVAILABLE" to ("preparation" to "unavailable"),
+            "ATTESTATION_UNAVAILABLE" to ("preparation" to "preparation_failed"),
+            "ATTESTATION_CREATED" to ("preparation" to "attestation_prepared"),
+            "CHALLENGE_REQUESTED" to ("challengeRequests" to 1),
+            "PROVIDER_PREPARATION_REQUESTED" to ("providerPreparations" to 1),
+            "INTEGRITY_TOKEN_REQUESTED" to ("providerRequests" to 1),
+            "INTEGRITY_TASK_CALLBACK_RECEIVED" to ("providerCallbacks" to 1),
+        )
+        val stages = requireNotNull(eventType.enumConstants)
+        assertEquals(expected.keys, stages.map { (it as Enum<*>).name }.toSet())
+        withInstalledAdapter {
+            for (event in stages) {
+                val name = (event as Enum<*>).name
+                val operation = sdkBegin("refresh_token", "synthetic-owner", null, name != "DISABLED", null)
+                callback(operation, "onEvent", event)
+                val (key, value) = expected.getValue(name)
+                assertEquals(value, latestReport().get(key))
+            }
+        }
+    }
+
+    /**
+     * Verifies actual SDK OAuth error parsing and app-adapter finalization for
+     * disabled App Attestation, with transport access prohibited.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenDisabledAttestationAndRealAdapter_whenSdkRequestsToken_thenSyntheticErrorIsParsed() {
+        val manager = getInstance()
+        val enabled = manager.appAttestationEnabled
+        val http = object : HttpAccess(null, null) {
+
+            /**
+             * Rejects real HTTP transport access.
+             *
+             * This is for test purposes only and not intended for production
+             * use.
+             */
+            override fun getOkHttpClient(): OkHttpClient = error("Synthetic OAuth response must bypass transport")
+        }
+        try {
+            manager.appAttestationEnabled = false
+            withInstalledAdapter {
+                for (grant in listOf("authorization_code", "refresh_token")) {
+                    val phase = if (grant == "refresh_token") "refresh" else "code_exchange"
+                    arm(phase, "synthetic-owner", "app_attest_failed")
+                    val failure = assertThrows(OAuthFailedException::class.java) {
+                        makeTokenEndpointRequest(http, URI("https://token.example"),
+                            FormBody.Builder().add("grant_type", grant).add("client_id", "synthetic-client"),
+                            manager, "synthetic-owner", "Bearer")
+                    }
+                    assertEquals("app_attest_failed", failure.tokenErrorResponse.error)
+                    assertEquals(APP_ATTESTATION_FAILED, failure.tokenErrorResponse.errorCode)
+                    assertEquals(400, failure.httpStatusCode)
+                    val report = latestReport()
+                    assertEquals(phase, report.getString("phase"))
+                    assertFalse(report.getBoolean("enabled"))
+                    assertEquals("off", report.getString("preparation"))
+                    assertEquals(0, report.getInt("challengeRequests"))
+                    assertEquals(0, report.getInt("providerRequests"))
+                    assertEquals(0, report.getInt("providerPreparations"))
+                    assertFalse(report.getBoolean("parameterPresent"))
+                    assertEquals(0, report.getInt("physicalTokenRequests"))
+                    assertEquals(1, report.getInt("simulatedResponses"))
+                    assertEquals(APP_ATTESTATION_FAILED.name, report.getString("tokenResult"))
+                    assertEquals(1, report.getInt("tokenBuilderCompletions"))
+                }
+            }
+        } finally {
+            manager.appAttestationEnabled = enabled
+        }
+    }
+
+    /**
+     * Retained SDK callback installation boundary.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private val bridge = forName("com.salesforce.androidsdk.auth.AppAttestationTestHooks")
+
+    /**
+     * Retained SDK controller contract implemented by the real app adapter.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private val controllerType = bridge.declaredClasses.single { it.simpleName == "Controller" }
+
+    /**
+     * Retained SDK operation callback contract.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private val operationType = bridge.declaredClasses.single { it.simpleName == "Operation" }
+
+    /**
+     * Authoritative retained SDK App Attestation stage vocabulary.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private val eventType = bridge.declaredClasses.single { it.simpleName == "Event" }
+
+    /**
+     * Installs the real app adapter for [block] and restores prior callbacks
+     * on return or failure.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private fun withInstalledAdapter(block: (Any) -> Unit) {
+        val slot = bridge.getDeclaredField("callbacks").apply { isAccessible = true }
+        val original = slot.get(null)
+        try {
+            val adapter = controller(controllerType, operationType)
+            bridge.getMethod("appAttestationTestInstall", Context::class.java, controllerType)
+                .invoke(null, getInstrumentation().targetContext, adapter)
+            block(adapter)
+        } finally {
+            slot.set(null, original)
+        }
+    }
+
+    /**
+     * Begins an operation through the SDK's retained callback entry point.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private fun sdkBegin(grant: String?, owner: String?, account: UserAccount?,
+        enabled: Boolean, reservation: Any?) = requireNotNull(
+        bridge.getMethod("appAttestationTestBeginOperation", String::class.java, String::class.java,
+            UserAccount::class.java, TYPE, Any::class.java)
+            .invoke(null, grant, owner, account, enabled, reservation),
+    )
+
+    /**
+     * Invokes a uniquely named retained SDK operation callback.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private fun callback(operation: Any, name: String, vararg arguments: Any?) =
+        operationType.methods.single { it.name == name }.invoke(operation, *arguments)
+
+    /**
+     * Returns the most recently recorded app-owned operation report.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private fun latestReport(): JSONObject {
+        val operations = JSONObject(snapshot()).getJSONArray("operations")
+        return operations.getJSONObject(operations.length() - 1)
+    }
+
+    /**
+     * Creates an enabled App Attestation policy fixture for a phase and owner.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private fun begin(phase: String, owner: String) = beginOperation(
+        if (phase == "refresh") "refresh_token" else "authorization_code",
+        owner, null, true, null,
+    )
+}

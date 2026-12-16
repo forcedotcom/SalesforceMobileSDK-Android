@@ -1504,6 +1504,7 @@ class LoginViewModelTest {
             every { sdkManager.isBrowserLoginEnabled } returns false
             every { sdkManager.useDPoP } returns false
             every { sdkManager.useHybridAuthentication } answers {
+
                 /*
                  * The first OAuth authorization URL is built after the browser
                  * attempt captures appAttestationEnabled.

@@ -27,7 +27,8 @@
 package com.salesforce.androidsdk.rest
 
 import android.net.Uri
-import com.salesforce.androidsdk.auth.AppAttestationOperations.active
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.CHALLENGE_REQUESTED
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestCurrentOperation
 import com.salesforce.androidsdk.rest.RestRequest.RestMethod.GET
 
 /**
@@ -68,7 +69,8 @@ internal class AppAttestationChallengeApiClient(
             GET,
             "https://$apiHostName/mobile/attest/challenge?attestationId=${Uri.encode(attestationId)}&consumerKey=${Uri.encode(remoteConsumerKey)}"
         )
-        active()?.challengeRequested()
+        // Test support: observe the Salesforce Challenge HTTP request.
+        appAttestationTestCurrentOperation()?.onEvent(CHALLENGE_REQUESTED)
         val restResponse = restClient.sendSync(restRequest)
         val responseBodyString = restResponse.asString()
         return if (restResponse.isSuccess && responseBodyString != null) {

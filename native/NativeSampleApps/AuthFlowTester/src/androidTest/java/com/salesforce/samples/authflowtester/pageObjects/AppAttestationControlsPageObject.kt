@@ -38,6 +38,7 @@ import androidx.test.uiautomator.UiSelector
  * This is for test purposes only and not intended for production use.
  */
 class AppAttestationControlsPageObject {
+
     /**
      * The active instrumentation device.
      *
@@ -51,6 +52,7 @@ class AppAttestationControlsPageObject {
      * This is for test purposes only and not intended for production use.
      */
     fun open() = click("aa_open_controls")
+
     /**
      * Selects the App Attestation test fault for a browser OAuth authorization
      * attempt.
@@ -58,6 +60,7 @@ class AppAttestationControlsPageObject {
      * This is for test purposes only and not intended for production use.
      */
     fun selectCodeExchange(choice: String) = click("aa_code_$choice")
+
     /**
      * Selects the App Attestation test fault for the current account's OAuth
      * token refresh.
@@ -65,6 +68,7 @@ class AppAttestationControlsPageObject {
      * This is for test purposes only and not intended for production use.
      */
     fun selectRefresh(choice: String) = click("aa_refresh_$choice")
+
     /**
      * Reserves the selected App Attestation test fault for the next browser
      * OAuth authorization attempt.
@@ -72,6 +76,7 @@ class AppAttestationControlsPageObject {
      * This is for test purposes only and not intended for production use.
      */
     fun armCodeExchange() = click("aa_arm_code_exchange")
+
     /**
      * Reserves the selected App Attestation test fault for the selected
      * account's next OAuth token refresh.
@@ -79,6 +84,7 @@ class AppAttestationControlsPageObject {
      * This is for test purposes only and not intended for production use.
      */
     fun armRefresh() = click("aa_arm_refresh")
+
     /**
      * Disarms App Attestation test faults and clears App Attestation/OAuth
      * reports through the AuthFlowTester UI.
@@ -86,6 +92,7 @@ class AppAttestationControlsPageObject {
      * This is for test purposes only and not intended for production use.
      */
     fun reset() = click("aa_reset")
+
     /**
      * Returns from App Attestation controls to the originating AuthFlowTester
      * screen.
@@ -93,6 +100,7 @@ class AppAttestationControlsPageObject {
      * This is for test purposes only and not intended for production use.
      */
     fun returnToAuthentication() = click("aa_done")
+
     /**
      * Updates and reads the redacted App Attestation/OAuth operation report.
      *
@@ -104,6 +112,7 @@ class AppAttestationControlsPageObject {
         UiScrollable(UiSelector().scrollable(true)).scrollIntoView(selector)
         return device.findObject(selector).text
     }
+
     /**
      * Finds and clicks a stable accessibility selector, scrolling if needed.
      *

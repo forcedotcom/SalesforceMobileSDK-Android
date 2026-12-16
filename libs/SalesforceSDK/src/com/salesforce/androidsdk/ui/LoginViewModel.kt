@@ -54,9 +54,9 @@ import com.salesforce.androidsdk.accounts.UserAccount
 import com.salesforce.androidsdk.app.SalesforceSDKManager
 import com.salesforce.androidsdk.app.SalesforceSDKManager.Theme.DARK
 import com.salesforce.androidsdk.app.SalesforceSDKManager.Theme.LIGHT
-import com.salesforce.androidsdk.auth.AppAttestationLogin
-import com.salesforce.androidsdk.auth.AppAttestationOperations.reserveLogin
-import com.salesforce.androidsdk.auth.AppAttestationOperations.withLogin
+import com.salesforce.androidsdk.auth.AppAttestationContext.captureAppAttestationTransaction
+import com.salesforce.androidsdk.auth.AppAttestationContext.withAppAttestationTransaction
+import com.salesforce.androidsdk.auth.AppAttestationTransaction
 import com.salesforce.androidsdk.auth.HttpAccess
 import com.salesforce.androidsdk.auth.OAuth2
 import com.salesforce.androidsdk.auth.OAuth2.TokenEndpointResponse
@@ -247,24 +247,26 @@ open class LoginViewModel(
         SalesforceSDKManager.getInstance().appContext.getString(oauth_display_type)
 
     /**
-     * Determines whether OAuth authorization requires Web Server Flow rather
-     * than User-Agent Flow using [sdkManager]'s current appAttestationEnabled
-     * value.
+     * Determines use of OAuth 2.0 Web Server Flow or User-Agent Flow.
      *
-     * A front-door bridge URL takes precedence: a PKCE code verifier selects
-     * Web Server Flow; its absence selects User-Agent Flow. Otherwise, Web
-     * Server Flow is selected when web-server authentication, browser login, a
-     * single-server custom tab or App Attestation is enabled.
+     * When a Salesforce Identity API UI Bridge Front-Door URL is in use for log
+     * in and it has a PKCE/Code verifier Web Server Flow will be Enabled.  For
+     * a Front-Door Bridge URL without a PKCE/Code Verifier User-Agent Flow will
+     * be enabled.
      *
-     * @param sdkManager The Salesforce SDK manager supplying authentication
-     * settings. Defaults to the shared instance.
-     * @return True for Web Server Flow, false for User-Agent Flow.
+     * When no Front-Door Bridge URL is in use, Web Server Flow is
+     * enabled when web server authentication or browser login are enabled,
+     * a single-server custom tab is selected, or [sdkManager]'s
+     * appAttestationEnabled is true.
+     * @param sdkManager The Salesforce SDK manager.  This parameter is intended
+     * for testing purposes only. Defaults to the shared instance
+     * @return True if Web Server Flow is enabled, false if User-Agent Flow is
+     * enabled.
      */
     internal fun useWebServerFlow(
         sdkManager: SalesforceSDKManager = SalesforceSDKManager.getInstance(),
     ) = useWebServerFlow(sdkManager, sdkManager.appAttestationEnabled)
 
-    // Reads the deprecated flow preference until removal.
     /**
      * Determines whether OAuth authorization requires Web Server Flow using
      * [capturedAppAttestationEnabled] and [sdkManager]'s authentication
@@ -275,7 +277,7 @@ open class LoginViewModel(
      * Server Flow is selected when web-server authentication, browser login, a
      * single-server custom tab or [capturedAppAttestationEnabled] is true.
      */
-    @Suppress("DEPRECATION")
+    @Suppress("DEPRECATION") // Reads the deprecated useWebServerAuthentication flag until it is removed in 15.0.
     private fun useWebServerFlow(
         sdkManager: SalesforceSDKManager,
         capturedAppAttestationEnabled: Boolean,
@@ -331,10 +333,10 @@ open class LoginViewModel(
         get() = frontDoorBridgeUrl.value != null
 
     /**
-     * The appAttestationEnabled value and App Attestation test fault captured
-     * for the current browser OAuth authorization attempt.
+     * The App Attestation transaction captured for the current OAuth
+     * authorization attempt.
      */
-    private var appAttestationLogin: AppAttestationLogin? = null
+    private var appAttestationTransaction: AppAttestationTransaction? = null
 
     // The optional server used for code exchange.
     internal var frontdoorBridgeServer: String? = null
@@ -614,7 +616,7 @@ open class LoginViewModel(
         oAuthConfig = migrationOAuthConfig
 
         val codeVerifier = getRandom128ByteKey().also { codeVerifier = it }
-        appAttestationLogin = reserveLogin(sdkManager)
+        appAttestationTransaction = captureAppAttestationTransaction(sdkManager)
         val codeChallenge = getSHA256Hash(codeVerifier)
 
         val additionalParameters = mutableMapOf<String, String>()
@@ -662,8 +664,8 @@ open class LoginViewModel(
             oAuthConfig = sdkManager.resolveOAuthConfigForLoginServer(server)
 
             val codeVerifier = getRandom128ByteKey().also { codeVerifier = it }
-            val attestationLogin = reserveLogin(sdkManager)
-            appAttestationLogin = attestationLogin
+            val attestationTransaction = captureAppAttestationTransaction(sdkManager)
+            appAttestationTransaction = attestationTransaction
             val codeChallenge = getSHA256Hash(codeVerifier)
 
             addDpopJktIfNeeded(server, sdkManager, additionalParameters)
@@ -683,7 +685,7 @@ open class LoginViewModel(
 
             val browserTabUrlValue = webServerAuthorizationUrl.toString()
 
-            val webViewUrlValue = if (useWebServerFlow(sdkManager, attestationLogin.enabled)) {
+            val webViewUrlValue = if (useWebServerFlow(sdkManager, attestationTransaction.enabled)) {
                 browserTabUrlValue
             } else {
                 val userAgentAuthorizationUrl = OAuth2.getAuthorizationUrl(
@@ -741,9 +743,9 @@ open class LoginViewModel(
             val credentialsIdentifier = pendingCredentialsIdentifier?.also { pendingCredentialsIdentifier = null }
                 ?: java.util.UUID.randomUUID().toString()
 
-            val login = appAttestationLogin.takeUnless { isUsingFrontDoorBridge }
-            appAttestationLogin = null
-            val tokenResponse = withLogin(login) {
+            val attestationTransaction = appAttestationTransaction.takeUnless { isUsingFrontDoorBridge }
+            appAttestationTransaction = null
+            val tokenResponse = withAppAttestationTransaction(attestationTransaction) {
                 exchangeCode(
                     HttpAccess.DEFAULT,
                     URI.create(server),

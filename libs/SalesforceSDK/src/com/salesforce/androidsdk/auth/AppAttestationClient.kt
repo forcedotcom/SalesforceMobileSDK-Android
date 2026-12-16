@@ -36,7 +36,10 @@ import com.google.android.play.core.integrity.StandardIntegrityManager.PrepareIn
 import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenProvider
 import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenRequest
 import com.google.android.play.core.integrity.model.StandardIntegrityErrorCode.INTEGRITY_TOKEN_PROVIDER_INVALID
-import com.salesforce.androidsdk.auth.AppAttestationOperations.active
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.INTEGRITY_TASK_CALLBACK_RECEIVED
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.INTEGRITY_TOKEN_REQUESTED
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.PROVIDER_PREPARATION_REQUESTED
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestCurrentOperation
 import com.salesforce.androidsdk.config.LoginServerManager.WELCOME_LOGIN_URL
 import com.salesforce.androidsdk.config.LoginServerManager.isPoolServer
 import com.salesforce.androidsdk.rest.AppAttestationChallengeApiClient
@@ -124,17 +127,18 @@ class AppAttestationClient(
      */
     @VisibleForTesting
     internal fun prepareIntegrityTokenProvider(): Task<StandardIntegrityTokenProvider> {
-        val operation = active()
-        operation?.providerPrepared()
+        // Test support: observe Integrity Token Provider preparation.
+        val testOperation = appAttestationTestCurrentOperation()
+        testOperation?.onEvent(PROVIDER_PREPARATION_REQUESTED)
         return integrityManager.prepareIntegrityToken(
             PrepareIntegrityTokenRequest.builder()
                 .setCloudProjectNumber(googleCloudProjectId)
                 .build(),
         ).addOnSuccessListener { provider ->
-            operation?.providerCompleted()
+            testOperation?.onEvent(INTEGRITY_TASK_CALLBACK_RECEIVED)
             onPrepareIntegrityTokenProviderSuccess(provider)
         }.addOnFailureListener { error ->
-            operation?.providerCompleted()
+            testOperation?.onEvent(INTEGRITY_TASK_CALLBACK_RECEIVED)
             onPrepareIntegrityTokenProviderFailure(error)
         }
     }
@@ -199,17 +203,20 @@ class AppAttestationClient(
             .digest(appAttestationChallenge.toByteArray(UTF_8))
         val salesforceAppAttestationChallengeHashHexString = salesforceAppAttestationChallengeHashByteArray.joinToString("") { "%02x".format(it) }
 
+        // Test support: observe Google Play Integrity Token requests.
+        val testOperation = appAttestationTestCurrentOperation()
+        testOperation?.onEvent(INTEGRITY_TOKEN_REQUESTED)
+
         // Request the Google Play Integrity Token.
-        val operation = active()
-        operation?.providerRequested()
         val integrityTokenResponse = integrityTokenProviderResolved.request(
             StandardIntegrityTokenRequest.builder()
                 .setRequestHash(salesforceAppAttestationChallengeHashHexString)
                 .build()
         )
 
-        if (operation != null) {
-            integrityTokenResponse.addOnCompleteListener { operation.providerCompleted() }
+        // Test support: observe completion with the captured callbacks.
+        if (testOperation != null) {
+            integrityTokenResponse.addOnCompleteListener { testOperation.onEvent(INTEGRITY_TASK_CALLBACK_RECEIVED) }
         }
 
         /*
@@ -285,19 +292,31 @@ class AppAttestationClient(
      * Synchronously fetches a Salesforce Challenge using [server]'s hostname
      * and the OAuth [clientId]. Returns null when the server is ineligible for
      * App Attestation or the OAuth client ID is absent or blank.
+     *
+     * This method is not intended for public use outside of Salesforce Mobile
+     * SDK.
      */
     internal fun fetchChallengeForTokenBlocking(server: URI, clientId: String?): String? {
-        if (!supportsTokenServer(server) || clientId.isNullOrBlank()) return null
+        if (!supportsAppAttestationTokenServer(server) || clientId.isNullOrBlank()) return null
         return AppAttestationChallengeApiClient(server.host, restClient).fetchChallenge(deviceId, clientId)
     }
 
-    /** OAuth token endpoint eligibility rules for App Attestation. */
+    /**
+     * OAuth token endpoint eligibility rules for App Attestation.
+     *
+     * This object is not intended for public use outside of Salesforce Mobile
+     * SDK.
+     */
     internal companion object {
+
         /**
          * Whether [server] is an HTTPS endpoint with a hostname outside the
          * Salesforce login-pool and Welcome servers.
+         *
+         * This method is not intended for public use outside of Salesforce
+         * Mobile SDK.
          */
-        fun supportsTokenServer(server: URI): Boolean {
+        fun supportsAppAttestationTokenServer(server: URI): Boolean {
             val host = server.host ?: return false
             val origin = "https://${host.lowercase()}"
             return server.scheme.equals("https", ignoreCase = true) &&
@@ -307,17 +326,16 @@ class AppAttestationClient(
     }
 
     /**
-     * Fetches a Salesforce Challenge from the Salesforce App Attestation
-     * External Client App (ECA) Plug-In.
+     * Fetches a new "Challenge" from the Salesforce App Attestation External
+     * Client App (ECA) Plug-In.
      *
      * This method is not intended for public use outside of Salesforce Mobile
      * SDK.
      *
      * @return The Salesforce Challenge, or null if the Salesforce App
      * Attestation API hostname or OAuth client ID is unavailable.
-     * @throws java.io.IOException if the Salesforce Challenge request fails
-     * @throws org.json.JSONException if the Salesforce Challenge response
-     * cannot be parsed
+     * @throws java.io.IOException if the network request fails
+     * @throws org.json.JSONException if the response cannot be parsed
      */
     fun fetchMobileAppAttestationChallengeBlocking(): String? = runBlocking {
         fetchMobileAppAttestationChallenge()

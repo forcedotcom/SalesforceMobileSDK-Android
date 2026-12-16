@@ -26,8 +26,9 @@
  */
 package com.salesforce.androidsdk.auth;
 
-import static com.salesforce.androidsdk.auth.AppAttestationOperations.begin;
-import static com.salesforce.androidsdk.auth.AppAttestationOperations.ownerForCredentials;
+import static com.salesforce.androidsdk.auth.AppAttestationContext.collectAppAttestationForTokenRequest;
+import static com.salesforce.androidsdk.auth.AppAttestationContext.takeAppAttestationTransactionForCodeExchange;
+import static com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestBeginOperation;
 
 import android.net.Uri;
 import android.text.TextUtils;
@@ -41,6 +42,7 @@ import androidx.annotation.WorkerThread;
 import com.salesforce.androidsdk.accounts.UserAccount;
 import com.salesforce.androidsdk.app.Features;
 import com.salesforce.androidsdk.app.SalesforceSDKManager;
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Operation;
 import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager;
 import com.salesforce.androidsdk.auth.dpop.DPoPNonceCache;
 import com.salesforce.androidsdk.auth.dpop.DPoPProofBuilder;
@@ -898,40 +900,56 @@ public class OAuth2 {
                                                                   boolean isRefreshRequest)
             throws OAuthFailedException, IOException {
 
-        final FormBody operationBody = formBodyBuilder.build();
-        String operationGrant = null;
-        String operationClientId = null;
-        for (int index = 0; index < operationBody.size(); index++) {
-            if (GRANT_TYPE.equals(operationBody.name(index))) operationGrant = operationBody.value(index);
-            if (CLIENT_ID.equals(operationBody.name(index))) operationClientId = operationBody.value(index);
+        // Read the grant type and OAuth client ID from the token request form.
+        final FormBody body = formBodyBuilder.build();
+        String grant = null;
+        String clientId = null;
+        for (int index = 0; index < body.size(); index++) {
+            if (GRANT_TYPE.equals(body.name(index))) grant = body.value(index);
+            if (CLIENT_ID.equals(body.name(index))) clientId = body.value(index);
         }
-        final String attestationOwner = ownerForCredentials(
-                credentialsIdentifier, userAccount);
-        final AppAttestationOperation attestationOperation = begin(
-                salesforceSdkManager, operationGrant, attestationOwner);
+
+        /*
+         * Consume this thread's App Attestation transaction for code exchange;
+         * otherwise capture appAttestationEnabled from SDK Manager.
+         */
+        final AppAttestationTransaction attestationTransaction =
+                takeAppAttestationTransactionForCodeExchange(grant);
+        final boolean capturedAppAttestationEnabled = attestationTransaction != null
+                ? attestationTransaction.getEnabled() : salesforceSdkManager.getAppAttestationEnabled();
+
+        /*
+         * Test support: obtain per-operation App Attestation callbacks, or
+         * null without an installed test controller.
+         */
+        final Operation testOperation = appAttestationTestBeginOperation(grant,
+                credentialsIdentifier, userAccount, capturedAppAttestationEnabled,
+                attestationTransaction != null ? attestationTransaction.getTestReservation() : null);
         try {
             final StringBuilder sb = new StringBuilder(loginServer.toString());
             sb.append(OAUTH_TOKEN_PATH);
             sb.append(QUESTION).append(DEVICE_ID).append(EQUAL).append(salesforceSdkManager.getDeviceId());
 
-            final String attestationValue = attestationOperation.collectAttestation(salesforceSdkManager, loginServer, operationClientId);
+            /*
+             * Generate App Attestation with captured appAttestationEnabled and
+             * this OAuth server and client ID. Null omits App Attestation;
+             * generation exceptions propagate.
+             */
+            final String attestationValue = collectAppAttestationForTokenRequest(
+                    salesforceSdkManager, capturedAppAttestationEnabled, loginServer, clientId, testOperation);
             if (attestationValue != null) {
-                /*
-                 * Note: The App Attestation parameter value is appended to the
-                 * OAuth token endpoint query string without Uri.encode by
-                 * design. The value produced by
-                 * OAuthAuthorizationAttestation.toBase64String() is accepted
-                 * as-is by the Salesforce OAuth token endpoint's server-side
-                 * contract. This has been verified end-to-end; do not wrap in
-                 * Uri.encode.
-                 */
+
+                // Note: The attestation value is appended to the token endpoint
+                // query string without Uri.encode by design. The value produced
+                // by OAuthAuthorizationAttestation.toBase64String() is accepted
+                // as-is by the Salesforce token endpoint's server-side contract.
+                // This has been verified end-to-end; do not wrap in Uri.encode.
                 sb.append(AND).append(ATTESTATION).append(EQUAL).append(attestationValue);
                 salesforceSdkManager.registerUsedAppFeature(Features.FEATURE_APP_ATTESTATION);
             }
 
             final String refreshPath = sb.toString();
             final String tokenHost = HttpUrl.get(refreshPath).host();
-            final RequestBody body = formBodyBuilder.build();
             final Request.Builder requestBuilder = new Request.Builder().url(refreshPath).post(body);
             if (userAccount != null) {
                 requestBuilder.tag(UserAccount.class, userAccount);
@@ -981,18 +999,24 @@ public class OAuth2 {
             }
 
             final Request request = requestBuilder.build();
-            Response response = attestationOperation.execute(httpAccessor, request);
 
             /*
-             * Harvest the DPoP nonce from every OAuth token response for reuse
-             * by the next OAuth token request.
+             * Test support: use a supplied synthetic OAuth response; otherwise
+             * execute the HTTP request.
              */
+            Response response = testOperation != null ? testOperation.tokenResponse(request) : null;
+            if (response == null) {
+                response = httpAccessor.getOkHttpClient().newCall(request).execute();
+            }
+
+            // Harvest nonce from every response (proactive caching for next call).
             if (attachDPoP) {
                 final String responseNonce = response.header("DPoP-Nonce");
                 if (!TextUtils.isEmpty(responseNonce)) {
                     DPoPNonceCache.INSTANCE.store(credentialsIdentifier, tokenHost, responseNonce);
                 }
             }
+
             // Nonce challenge: server requires a nonce. Retry once with the harvested nonce.
             if (attachDPoP && isNonceChallenge(response)) {
                 response.close();
@@ -1015,21 +1039,34 @@ public class OAuth2 {
                     }
                     throw new IOException("Failed to build DPoP proof for refresh nonce retry", e);
                 }
-                response = attestationOperation.execute(httpAccessor, retryRequest);
+                // Test support: reuse the OAuth response override.
+                Response retryResponse = testOperation != null ? testOperation.tokenResponse(retryRequest) : null;
+                if (retryResponse == null) {
+                    retryResponse = httpAccessor.getOkHttpClient().newCall(retryRequest).execute();
+                }
+
+                // Preserve the original response if the retry throws.
+                response = retryResponse;
             }
 
             if (response.isSuccessful()) {
                 final TokenEndpointResponse tokenResponse = new TokenEndpointResponse(response);
                 tokenResponse.credentialsIdentifier = credentialsIdentifier;
-                attestationOperation.tokenResult("success");
+
+                // Test support: record parsed OAuth success.
+                if (testOperation != null) testOperation.onTokenResult("success");
                 return tokenResponse;
             } else {
                 final TokenErrorResponse error = new TokenErrorResponse(response);
-                attestationOperation.tokenResult(error.errorCode.name());
+
+                // Test support: record the parsed OAuth error.
+                if (testOperation != null) testOperation.onTokenResult(error.errorCode.name());
                 throw new OAuthFailedException(error, response.code());
             }
         } finally {
-            attestationOperation.finish();
+
+            // Test support: finish App Attestation observation.
+            if (testOperation != null) testOperation.onFinished();
         }
     }
 

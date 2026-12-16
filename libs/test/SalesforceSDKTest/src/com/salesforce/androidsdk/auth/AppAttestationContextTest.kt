@@ -1,0 +1,198 @@
+/*
+ * Copyright (c) 2026-present, salesforce.com, inc.
+ * All rights reserved.
+ * Redistribution and use of this software in source and binary forms, with or
+ * without modification, are permitted provided that the following conditions
+ * are met:
+ * - Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ * - Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ * - Neither the name of salesforce.com, inc. nor the names of its contributors
+ * may be used to endorse or promote products derived from this software without
+ * specific prior written permission of salesforce.com, inc.
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+package com.salesforce.androidsdk.auth
+
+import android.content.Context
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.salesforce.androidsdk.app.SalesforceSDKManager
+import com.salesforce.androidsdk.auth.AppAttestationContext.captureAppAttestationTransaction
+import com.salesforce.androidsdk.auth.AppAttestationContext.takeAppAttestationTransactionForCodeExchange
+import com.salesforce.androidsdk.auth.AppAttestationContext.withAppAttestationTransaction
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Controller
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestBeginOperation
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestBindOperation
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestCurrentOperation
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestInstall
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestRestoreOperation
+import io.mockk.every
+import io.mockk.mockk
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Exercises production enablement snapshots and inactive/active hook contracts.
+ *
+ * This is for test purposes only and not intended for production use.
+ */
+@RunWith(AndroidJUnit4::class)
+class AppAttestationContextTest {
+
+    /**
+     * Original callbacks restored after each case.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private var previous: Controller? = null
+
+    /**
+     * Clears optional callbacks before each case.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Before fun setUp() { previous = replaceAppAttestationTestController(null) }
+
+    /**
+     * Restores original callbacks after each case.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @After fun tearDown() { replaceAppAttestationTestController(previous) }
+
+    /**
+     * Verifies that inactive hooks create no test reservation or operation.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenNoController_whenCapturing_thenOnlyRuntimeSettingIsRetained() {
+        val manager = mockk<SalesforceSDKManager> { every { appAttestationEnabled } returns true }
+        val attestationTransaction = captureAppAttestationTransaction(manager)
+        assertTrue(attestationTransaction.enabled)
+        assertNull(attestationTransaction.testReservation)
+        assertNull(appAttestationTestBeginOperation("refresh_token", "owner", null, true, null))
+        assertNull(appAttestationTestCurrentOperation())
+    }
+
+    /**
+     * Verifies one-time transfer of the browser's captured disabled setting.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenBrowserCapture_whenFlagChanges_thenCodeExchangeRetainsCapturedValue() {
+        val manager = mockk<SalesforceSDKManager> { every { appAttestationEnabled } returns false }
+        val attestationTransaction = captureAppAttestationTransaction(manager)
+        every { manager.appAttestationEnabled } returns true
+        withAppAttestationTransaction(attestationTransaction) {
+            assertNull(takeAppAttestationTransactionForCodeExchange("refresh_token"))
+            assertFalse(requireNotNull(takeAppAttestationTransactionForCodeExchange("authorization_code")).enabled)
+            assertNull(takeAppAttestationTransactionForCodeExchange("authorization_code"))
+        }
+    }
+
+    /**
+     * Verifies restoration of an outer browser context after a nested failure.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenNestedBrowserContext_whenBlockThrows_thenPreviousCaptureIsRestored() {
+        val outer = AppAttestationTransaction(true, null)
+        val inner = AppAttestationTransaction(false, null)
+        withAppAttestationTransaction(outer) {
+            assertThrows(IllegalStateException::class.java) {
+                withAppAttestationTransaction(inner) { error("synthetic-block-failure") }
+            }
+            assertSame(outer, takeAppAttestationTransactionForCodeExchange("authorization_code"))
+        }
+        assertNull(takeAppAttestationTransactionForCodeExchange("authorization_code"))
+    }
+
+    /**
+     * Verifies opaque reservation forwarding and operation binding restoration.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenController_whenCapturingAndBinding_thenStateIsDelegatedAndRestored() {
+        val controller = RecordingAppAttestationController()
+        replaceAppAttestationTestController(controller)
+        val manager = mockk<SalesforceSDKManager> { every { appAttestationEnabled } returns true }
+        val attestationTransaction = captureAppAttestationTransaction(manager)
+        assertSame(controller.reservations.single(), attestationTransaction.testReservation)
+        val operation = requireNotNull(appAttestationTestBeginOperation(
+            "authorization_code", "owner", null, attestationTransaction.enabled, attestationTransaction.testReservation,
+        ))
+        assertSame(controller.reservations.single(), controller.operations.single().reservation)
+        val prior = appAttestationTestBindOperation(operation)
+        try { assertSame(operation, appAttestationTestCurrentOperation()) }
+        finally { appAttestationTestRestoreOperation(operation, prior) }
+        assertNull(appAttestationTestCurrentOperation())
+    }
+
+    /**
+     * Verifies that reverse-order browser exchanges transfer each distinct
+     * reservation and captured appAttestationEnabled value exactly once.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenInterleavedBrowserCaptures_whenExchanged_thenReservationsRemainDistinct() {
+        val controller = RecordingAppAttestationController()
+        replaceAppAttestationTestController(controller)
+        val manager = mockk<SalesforceSDKManager> { every { appAttestationEnabled } returns true }
+        val first = captureAppAttestationTransaction(manager)
+        every { manager.appAttestationEnabled } returns false
+        val second = captureAppAttestationTransaction(manager)
+        assertEquals(2, controller.reservations.size)
+        assertNotSame(first.testReservation, second.testReservation)
+        for ((attestationTransaction, owner) in listOf(second to "second-owner", first to "first-owner")) {
+            withAppAttestationTransaction(attestationTransaction) {
+                assertNull(takeAppAttestationTransactionForCodeExchange("refresh_token"))
+                val captured = requireNotNull(takeAppAttestationTransactionForCodeExchange("authorization_code"))
+                appAttestationTestBeginOperation("authorization_code", owner, null,
+                    captured.enabled, captured.testReservation)
+                assertNull(takeAppAttestationTransactionForCodeExchange("authorization_code"))
+            }
+        }
+        assertEquals(listOf("second-owner", "first-owner"),
+            controller.operations.map { it.credentialsIdentifier })
+        assertEquals(listOf(false, true), controller.operations.map { it.enabled })
+        assertSame(controller.reservations[1], controller.operations[0].reservation)
+        assertSame(controller.reservations[0], controller.operations[1].reservation)
+        assertNull(takeAppAttestationTransactionForCodeExchange("authorization_code"))
+    }
+
+    /**
+     * Verifies rejection of installation from an ordinary consumer app context.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenConsumerContext_whenInstalling_thenCallbacksRemainAbsent() {
+        val context = mockk<Context>()
+        every { context.applicationContext } returns context
+        every { context.packageName } returns "synthetic.consumer"
+        assertThrows(IllegalArgumentException::class.java) {
+            appAttestationTestInstall(context, RecordingAppAttestationController())
+        }
+        assertNull(appAttestationTestBeginOperation("refresh_token", "owner", null, true, null))
+    }
+}

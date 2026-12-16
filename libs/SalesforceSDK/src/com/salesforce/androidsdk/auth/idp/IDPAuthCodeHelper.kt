@@ -60,6 +60,7 @@ internal class IDPAuthCodeHelper @VisibleForTesting internal constructor(
     val spConfig: SPConfig,
     val codeChallenge: String,
     val onResult: (result: Result) -> Unit,
+
     /**
      * App Attestation client captured at helper creation; defaults to the SDK
      * manager's appAttestationClientIfEnabled value.

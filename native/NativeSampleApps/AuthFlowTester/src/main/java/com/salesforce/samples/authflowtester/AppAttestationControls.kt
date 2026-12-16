@@ -60,7 +60,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
-import com.salesforce.androidsdk.accounts.UserAccount
 import com.salesforce.androidsdk.app.SalesforceSDKManager
 import com.salesforce.androidsdk.ui.LoginActivity
 import com.salesforce.androidsdk.ui.LoginViewModel
@@ -78,6 +77,8 @@ import com.salesforce.samples.authflowtester.AppAttestationControls.label
 import com.salesforce.samples.authflowtester.AppAttestationControls.projectConfigured
 import com.salesforce.samples.authflowtester.AppAttestationControls.reset
 import com.salesforce.samples.authflowtester.AppAttestationControls.selectedOwner
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.ownerAlias
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.ownerForCredentials
 import com.salesforce.samples.authflowtester.R.string.sf__aa_arm_code
 import com.salesforce.samples.authflowtester.R.string.sf__aa_arm_refresh
 import com.salesforce.samples.authflowtester.R.string.sf__aa_code
@@ -102,6 +103,11 @@ import android.widget.Button as AndroidButton
 import com.salesforce.androidsdk.accounts.UserAccountManager.getInstance as getAccountManager
 import com.salesforce.androidsdk.app.SalesforceSDKManager.Companion.getInstance as getSdkManager
 import com.salesforce.samples.authflowtester.AppAttestationControls.report as readAttestationReport
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.arm as armTestFault
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.choices as testChoices
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.controller as createController
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.reset as resetTestOperations
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.snapshot as operationSnapshot
 
 /**
  * Internal AuthFlowTester App Attestation controls and reflection access to SDK
@@ -110,12 +116,14 @@ import com.salesforce.samples.authflowtester.AppAttestationControls.report as re
  * This is for test purposes only and not intended for production use.
  */
 internal object AppAttestationControls {
+
     /**
      * Accessibility identifier for opening App Attestation controls.
      *
      * This is for test purposes only and not intended for production use.
      */
     const val OPEN = "aa_open_controls"
+
     /**
      * Accessibility identifier for resetting App Attestation faults and
      * reports.
@@ -123,18 +131,21 @@ internal object AppAttestationControls {
      * This is for test purposes only and not intended for production use.
      */
     const val RESET = "aa_reset"
+
     /**
      * Accessibility identifier for the redacted App Attestation/OAuth report.
      *
      * This is for test purposes only and not intended for production use.
      */
     const val REPORT = "aa_report"
+
     /**
      * Accessibility identifier for the appAttestationEnabled control.
      *
      * This is for test purposes only and not intended for production use.
      */
     const val ENABLED = "aa_enabled"
+
     /**
      * Accessibility identifier for reserving an App Attestation test fault for
      * the next browser OAuth authorization attempt.
@@ -142,6 +153,7 @@ internal object AppAttestationControls {
      * This is for test purposes only and not intended for production use.
      */
     const val ARM_CODE = "aa_arm_code_exchange"
+
     /**
      * Accessibility identifier for reserving an App Attestation test fault for
      * the selected account's next OAuth token refresh.
@@ -149,6 +161,7 @@ internal object AppAttestationControls {
      * This is for test purposes only and not intended for production use.
      */
     const val ARM_REFRESH = "aa_arm_refresh"
+
     /**
      * Accessibility identifier for updating the redacted App Attestation/OAuth
      * report.
@@ -156,12 +169,14 @@ internal object AppAttestationControls {
      * This is for test purposes only and not intended for production use.
      */
     const val REFRESH_REPORT = "aa_refresh_report"
+
     /**
      * Accessibility identifier for returning to authentication.
      *
      * This is for test purposes only and not intended for production use.
      */
     const val DONE = "aa_done"
+
     /**
      * Launch extra selecting an App Attestation test fault for one OAuth
      * authorization code exchange.
@@ -169,6 +184,7 @@ internal object AppAttestationControls {
      * This is for test purposes only and not intended for production use.
      */
     const val EXTRA_CODE = "AA_CODE_EXCHANGE"
+
     /**
      * Launch extra selecting an App Attestation test fault for one OAuth token
      * refresh.
@@ -176,6 +192,7 @@ internal object AppAttestationControls {
      * This is for test purposes only and not intended for production use.
      */
     const val EXTRA_REFRESH = "AA_REFRESH"
+
     /**
      * Launch extra resetting App Attestation controls before reserving new App
      * Attestation test faults.
@@ -183,29 +200,29 @@ internal object AppAttestationControls {
      * This is for test purposes only and not intended for production use.
      */
     const val EXTRA_RESET = "AA_RESET"
+
     /**
      * Launch extra identifying App Attestation controls opened from login.
      *
      * This is for test purposes only and not intended for production use.
      */
     const val FROM_LOGIN = "from_login"
+
     /**
      * Fully qualified name of the retained SDK App Attestation reflection
      * bridge.
      *
      * This is for test purposes only and not intended for production use.
      */
-    private const val SDK_BRIDGE = "com.salesforce.androidsdk.auth.AppAttestationOperations"
+    private const val SDK_BRIDGE = "com.salesforce.androidsdk.auth.AppAttestationTestHooks"
+
     /**
      * Supported App Attestation test-fault selector values.
      *
      * This is for test purposes only and not intended for production use.
      */
-    val choices = listOf(
-        "normal", "omit_parameter", "skip_challenge_acquisition",
-        "different_challenge_hash", "local_provider_failure",
-        "app_attest_failed", "app_attest_failed_retry",
-    )
+    val choices get() = testChoices
+
     /**
      * Returns the string resource ID for [choice]'s App Attestation test-fault
      * label. Unrecognized selectors use the retryable-error label.
@@ -221,6 +238,7 @@ internal object AppAttestationControls {
         "app_attest_failed" -> sf__aa_terminal
         else -> sf__aa_retryable
     }
+
     /**
      * Whether a Google Cloud Project ID has been loaded successfully for App
      * Attestation.
@@ -229,6 +247,7 @@ internal object AppAttestationControls {
      */
     var projectConfigured = false
         private set
+
     /**
      * Whether a browser OAuth authorization URL reload is pending for
      * [LoginActivity].
@@ -236,6 +255,7 @@ internal object AppAttestationControls {
      * This is for test purposes only and not intended for production use.
      */
     private var reloadLoginOnReturn = false
+
     /**
      * The SDK App Attestation reflection-bridge class, resolved on demand.
      *
@@ -266,8 +286,13 @@ internal object AppAttestationControls {
      * This is for test purposes only and not intended for production use.
      */
     fun install(application: Application) {
-        bridge.getMethod("install", Context::class.java).invoke(null, application)
+        val controllerType = bridge.declaredClasses.single { it.simpleName == "Controller" }
+        val operationType = bridge.declaredClasses.single { it.simpleName == "Operation" }
+        val controller = createController(controllerType, operationType)
+        bridge.getMethod("appAttestationTestInstall", Context::class.java, controllerType)
+            .invoke(null, application, controller)
         application.registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+
             /**
              * Leaves App Attestation controls unchanged.
              *
@@ -275,6 +300,7 @@ internal object AppAttestationControls {
              * use.
              */
             override fun onActivityCreated(activity: Activity, state: Bundle?) {}
+
             /**
              * Adds an App Attestation controls entry to [LoginActivity]. Does
              * nothing for other activity types.
@@ -298,6 +324,7 @@ internal object AppAttestationControls {
                     BOTTOM or END,
                 ))
             }
+
             /**
              * Consumes a pending browser OAuth authorization URL reload by
              * reloading [LoginActivity]'s web view. Does nothing for other
@@ -314,6 +341,7 @@ internal object AppAttestationControls {
                     )[LoginViewModel::class.java].reloadWebView()
                 }
             }
+
             /**
              * Leaves App Attestation controls unchanged.
              *
@@ -321,6 +349,7 @@ internal object AppAttestationControls {
              * use.
              */
             override fun onActivityStarted(activity: Activity) {}
+
             /**
              * Leaves App Attestation controls unchanged.
              *
@@ -328,6 +357,7 @@ internal object AppAttestationControls {
              * use.
              */
             override fun onActivityPaused(activity: Activity) {}
+
             /**
              * Leaves App Attestation controls unchanged.
              *
@@ -335,6 +365,7 @@ internal object AppAttestationControls {
              * use.
              */
             override fun onActivityStopped(activity: Activity) {}
+
             /**
              * Adds no entries to the saved activity-instance [state] bundle.
              *
@@ -342,6 +373,7 @@ internal object AppAttestationControls {
              * use.
              */
             override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) {}
+
             /**
              * Leaves App Attestation controls unchanged.
              *
@@ -362,10 +394,10 @@ internal object AppAttestationControls {
         val owner = if (phase == "code_exchange") "next_login" else {
             requireNotNull(selectedOwner()) { "Refresh controls require a selected account" }
         }
-        bridge.getMethod("arm", String::class.java, String::class.java, String::class.java)
-            .invoke(null, phase, owner, choice)
+        armTestFault(phase, owner, choice)
         if (phase == "code_exchange" && fromLogin) reloadLoginOnReturn = true
     }
+
     /**
      * Disarms App Attestation test faults and clears AuthFlowTester reports
      * without changing account credentials.
@@ -374,8 +406,9 @@ internal object AppAttestationControls {
      */
     fun reset() {
         reloadLoginOnReturn = false
-        bridge.getMethod("reset").invoke(null)
+        resetTestOperations()
     }
+
     /**
      * Returns the selected account's credentialsIdentifier, with org/user
      * identity as the fallback for legacy account credentials, or null when no
@@ -385,8 +418,7 @@ internal object AppAttestationControls {
      */
     fun selectedOwner(): String? {
         val user = getAccountManager().currentUser
-        return bridge.getMethod("ownerForCredentials", String::class.java, UserAccount::class.java)
-            .invoke(null, user?.credentialsIdentifier, user) as String?
+        return ownerForCredentials(user?.credentialsIdentifier, user)
     }
 
     /**
@@ -399,18 +431,18 @@ internal object AppAttestationControls {
     fun report(): String {
         val manager = getSdkManager()
         val users = getAccountManager().authenticatedUsers.orEmpty()
-        return JSONObject(bridge.getMethod("snapshot").invoke(null) as String)
+        return JSONObject(operationSnapshot())
             .put("configured", projectConfigured)
             .put("enabled", manager.appAttestationEnabled)
-            .put("warmupRequested", bridge.getMethod("warmupRequested", SalesforceSDKManager::class.java)
+            .put("warmupRequested", bridge.getMethod("appAttestationTestWarmupRequested", SalesforceSDKManager::class.java)
                 .invoke(null, manager))
             .put("accountPresent", users.isNotEmpty())
             .put("selectedAccountPresent", getAccountManager().currentUser != null)
-            .put("selectedAccountAlias", bridge.getMethod("ownerAlias", String::class.java)
-                .invoke(null, selectedOwner()))
+            .put("selectedAccountAlias", ownerAlias(selectedOwner()))
             .put("selectedRefreshCredentialPresent", !getAccountManager().currentUser?.refreshToken.isNullOrEmpty())
             .toString(2)
     }
+
     /**
      * Applies launch-time App Attestation test-fault selections without
      * replacing the SDK's Google Cloud Project ID.
@@ -431,6 +463,7 @@ internal object AppAttestationControls {
  * This is for test purposes only and not intended for production use.
  */
 class AppAttestationControlsActivity : ComponentActivity() {
+
     /**
      * Displays appAttestationEnabled, App Attestation test-fault selectors and
      * redacted App Attestation/OAuth reports.

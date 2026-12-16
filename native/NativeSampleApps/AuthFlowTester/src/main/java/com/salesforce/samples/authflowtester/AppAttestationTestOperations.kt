@@ -24,15 +24,10 @@
  * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  * POSSIBILITY OF SUCH DAMAGE.
  */
-package com.salesforce.androidsdk.auth
+package com.salesforce.samples.authflowtester
 
-import android.content.Context
-import androidx.annotation.Keep
 import com.salesforce.androidsdk.accounts.UserAccount
-import com.salesforce.androidsdk.app.SalesforceSDKManager
-import com.salesforce.androidsdk.auth.AppAttestationClient.Companion.supportsTokenServer
-import com.salesforce.androidsdk.auth.AppAttestationOperations.isCurrent
-import com.salesforce.androidsdk.auth.AppAttestationOperations.observing
+import com.salesforce.samples.authflowtester.AppAttestationTestOperations.isCurrent
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol.HTTP_1_1
 import okhttp3.Request
@@ -42,17 +37,16 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONObject.NULL
-import java.net.URI
+import java.lang.System.identityHashCode
+import java.lang.reflect.Proxy.newProxyInstance
 
 /**
- * Captures App Attestation decisions for OAuth token operations and exposes
- * retained reflection methods for App Attestation test controls.
+ * App-owned App Attestation fault reservations and redacted OAuth observations.
  *
- * Reflection-bridge installation requires the AuthFlowTester application
- * context.
+ * This is for test purposes only and not intended for production use.
  */
-@Keep
-internal object AppAttestationOperations {
+internal object AppAttestationTestOperations {
+
     /**
      * Identifies which OAuth token operation may consume an App Attestation
      * test fault.
@@ -60,12 +54,14 @@ internal object AppAttestationOperations {
      * This is for test purposes only and not intended for production use.
      */
     private data class Selection(
+
         /**
          * The OAuth grant phase matched to an App Attestation test fault.
          *
          * This is for test purposes only and not intended for production use.
          */
         val phase: String,
+
         /**
          * The credentials identifier, legacy account identity or next-login
          * selector matched to an App Attestation test fault.
@@ -74,6 +70,7 @@ internal object AppAttestationOperations {
          */
         val owner: String
     )
+
     /**
      * Unconsumed App Attestation test faults matched by OAuth grant phase and
      * credentials identifier or legacy account identity.
@@ -81,11 +78,7 @@ internal object AppAttestationOperations {
      * This is for test purposes only and not intended for production use.
      */
     private val armed = mutableMapOf<Selection, String>()
-    /**
-     * Thread-local browser OAuth authorization snapshot containing the captured
-     * appAttestationEnabled value and reserved App Attestation test fault.
-     */
-    private val loginContext = ThreadLocal<AppAttestationLogin?>()
+
     /**
      * Number of browser App Attestation fault reservations observed since the
      * latest AuthFlowTester controls reset.
@@ -93,12 +86,14 @@ internal object AppAttestationOperations {
      * This is for test purposes only and not intended for production use.
      */
     private var loginReservations = 0L
+
     /**
      * The most recent browser App Attestation test-fault reservation.
      *
      * This is for test purposes only and not intended for production use.
      */
-    private var lastBrowserReservation: AppAttestationLogin? = null
+    private var lastBrowserReservation: AppAttestationTestLogin? = null
+
     /**
      * Maps OAuth credential identities to anonymous aliases until App
      * Attestation controls are reset.
@@ -106,32 +101,22 @@ internal object AppAttestationOperations {
      * This is for test purposes only and not intended for production use.
      */
     private val owners = mutableMapOf<String, String>()
+
     /**
      * Bounded history of OAuth token operations observed by App Attestation
      * test controls.
      *
      * This is for test purposes only and not intended for production use.
      */
-    private val reports = ArrayDeque<AppAttestationOperation>()
-    /**
-     * Whether the AuthFlowTester application installed the internal bridge.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    private var installed = false
-    /**
-     * Enables App Attestation and OAuth token operation observation without
-     * requiring reflection-bridge installation.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    internal var testAccess = false
+    private val reports = ArrayDeque<AppAttestationTestOperation>()
+
     /**
      * The current App Attestation controls reset generation.
      *
      * This is for test purposes only and not intended for production use.
      */
     @Volatile private var generation = 0L
+
     /**
      * The most recently assigned OAuth token operation identifier since the
      * latest App Attestation controls reset.
@@ -139,34 +124,17 @@ internal object AppAttestationOperations {
      * This is for test purposes only and not intended for production use.
      */
     private var sequence = 0L
-    /**
-     * The current thread's App Attestation observation context for an OAuth
-     * token operation.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    private val current = ThreadLocal<AppAttestationOperation?>()
+
     /**
      * Supported App Attestation test-fault selector values.
      *
      * This is for test purposes only and not intended for production use.
      */
-    private val choices = setOf(
+    val choices = setOf(
         "normal", "omit_parameter", "skip_challenge_acquisition",
         "different_challenge_hash", "local_provider_failure",
         "app_attest_failed", "app_attest_failed_retry",
     )
-
-    /**
-     * Installs the bridge only for the AuthFlowTester application context.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    @JvmStatic @Synchronized
-    fun install(context: Context) {
-        require(context.applicationContext.packageName == "com.salesforce.samples.authflowtester")
-        installed = true
-    }
 
     /**
      * Reserves an App Attestation test fault for the matching OAuth grant phase
@@ -174,9 +142,8 @@ internal object AppAttestationOperations {
      *
      * This is for test purposes only and not intended for production use.
      */
-    @JvmStatic @Synchronized
+    @Synchronized
     fun arm(phase: String, owner: String, choice: String) {
-        check(installed || testAccess)
         require(phase in setOf("code_exchange", "refresh", "native_login"))
         require(owner.isNotBlank() && choice in choices)
         val selection = Selection(phase, owner)
@@ -184,28 +151,18 @@ internal object AppAttestationOperations {
     }
 
     /**
-     * Captures [SalesforceSDKManager.appAttestationEnabled] and reserves the
-     * next-login App Attestation test fault for one browser OAuth authorization
-     * attempt.
+     * Reserves the next browser App Attestation test fault and records the
+     * captured [enabled] setting.
+     *
+     * This is for test purposes only and not intended for production use.
      */
     @Synchronized
-    fun reserveLogin(manager: SalesforceSDKManager): AppAttestationLogin {
-        val observed = installed || testAccess
-        if (observed) loginReservations++
-        return AppAttestationLogin(
-            manager.appAttestationEnabled, generation,
+    fun reserveLogin(enabled: Boolean): AppAttestationTestLogin {
+        loginReservations++
+        return AppAttestationTestLogin(
+            enabled, generation,
             armed.remove(Selection("code_exchange", "next_login")) ?: "normal", loginReservations,
-        ).also { if (observed) lastBrowserReservation = it }
-    }
-
-    /**
-     * Runs [block] with [login] as the current thread's browser App Attestation
-     * snapshot. Restores the previous snapshot when [block] returns or throws.
-     */
-    fun <T> withLogin(login: AppAttestationLogin?, block: () -> T): T {
-        val previous = loginContext.get()
-        loginContext.set(login)
-        return try { block() } finally { loginContext.set(previous) }
+        ).also { lastBrowserReservation = it }
     }
 
     /**
@@ -215,38 +172,37 @@ internal object AppAttestationOperations {
      *
      * This is for test purposes only and not intended for production use.
      */
-    @JvmStatic
     fun ownerForCredentials(credentialsIdentifier: String?, account: UserAccount?) =
         credentialsIdentifier ?: account?.credentialsIdentifier
         ?: account?.let { "account:${it.orgId}/${it.userId}" }
 
     /**
-     * Captures appAttestationEnabled for one OAuth token operation and consumes
-     * the matching App Attestation test fault.
+     * Consumes the matching App Attestation test fault and records an OAuth
+     * operation with its captured [enabled] setting and browser [reservation].
+     *
+     * This is for test purposes only and not intended for production use.
      */
-    @JvmStatic @Synchronized
-    fun begin(
-        manager: SalesforceSDKManager, grant: String?, owner: String?,
-    ): AppAttestationOperation {
+    @Synchronized
+    fun beginOperation(
+        grant: String?, credentialsIdentifier: String?, account: UserAccount?,
+        enabled: Boolean, reservation: Any?,
+    ): AppAttestationTestOperation {
         val phase = when (grant) {
             "authorization_code", "hybrid_auth_code" -> "code_exchange"
             "refresh_token" -> "refresh"
             "password" -> "native_login"
             else -> "other"
         }
-        val login = if (phase == "code_exchange") loginContext.get() else null
-        if (login != null) loginContext.remove()
+        val owner = ownerForCredentials(credentialsIdentifier, account)
+        val login = if (phase == "code_exchange") reservation as AppAttestationTestLogin? else null
         val choice = login?.consumeChoice()
             ?: owner?.let { armed.remove(Selection(phase, it)) } ?: "normal"
-        val operation = AppAttestationOperation(
-            ++sequence, generation, phase, login?.enabled ?: manager.appAttestationEnabled,
-            choice, installed || testAccess, ownerAlias(owner),
-        )
-        if (installed || testAccess) {
-            reports.addLast(operation)
+        return AppAttestationTestOperation(
+            ++sequence, generation, phase, enabled, choice, ownerAlias(owner),
+        ).also {
+            reports.addLast(it)
             while (reports.size > 50) reports.removeFirst()
         }
-        return operation
     }
 
     /**
@@ -254,12 +210,12 @@ internal object AppAttestationOperations {
      * reservations and OAuth token operation reports, and clears AuthFlowTester
      * counters.
      *
-     * Preserves captured [AppAttestationLogin.enabled] values, account
+     * Preserves captured [AppAttestationTestLogin.enabled] values, account
      * credentials and cryptographic keys.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @JvmStatic @Synchronized
+    @Synchronized
     fun reset() {
         generation++
         armed.clear()
@@ -271,22 +227,12 @@ internal object AppAttestationOperations {
     }
 
     /**
-     * Returns [manager]'s recorded Google Play Integrity Token Provider
-     * preparation-request flag. Does not establish successful App Attestation
-     * client construction or Google Play Integrity Token Provider readiness.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    @JvmStatic
-    fun warmupRequested(manager: SalesforceSDKManager) = manager.isAppAttestationWarmupRequested
-
-    /**
      * Serializes redacted AuthFlowTester fault selections and the bounded App
      * Attestation/OAuth token operation history.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @JvmStatic @Synchronized
+    @Synchronized
     fun snapshot(): String = JSONObject()
         .put("variant", "internal_authflowtester_controls")
         .put("armed", JSONArray(armed.map { (selection, choice) ->
@@ -301,14 +247,12 @@ internal object AppAttestationOperations {
 
     /**
      * Returns a stable anonymous alias for [owner] until App Attestation
-     * controls are reset. Returns unobserved when observation is disabled, or
-     * unattributed when [owner] is null or blank.
+     * controls are reset. Returns unattributed when [owner] is null or blank.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @JvmStatic @Synchronized
-    fun ownerAlias(owner: String?) = if (!installed && !testAccess) "unobserved"
-    else if (owner.isNullOrBlank()) "unattributed" else {
+    @Synchronized
+    fun ownerAlias(owner: String?) = if (owner.isNullOrBlank()) "unattributed" else {
         owners.getOrPut(owner) { "account_${owners.size + 1}" }
     }
 
@@ -319,36 +263,72 @@ internal object AppAttestationOperations {
      * This is for test purposes only and not intended for production use.
      */
     fun isCurrent(value: Long) = generation == value
+
     /**
-     * Returns the current thread's OAuth token operation observation context,
-     * or null when no App Attestation observation context is bound.
+     * Creates callbacks implementing the retained SDK [controllerType] and
+     * [operationType] contracts through reflection proxies.
      *
      * This is for test purposes only and not intended for production use.
      */
-    fun active() = current.get()
+    fun controller(controllerType: Class<*>, operationType: Class<*>) =
+        proxy(controllerType) { method, arguments ->
+            when (method) {
+                "reserveLogin" -> reserveLogin(arguments[0] as Boolean)
+                "beginOperation" -> operationProxy(operationType, beginOperation(
+                    arguments[0] as String?, arguments[1] as String?,
+                    arguments[2] as UserAccount?, arguments[3] as Boolean, arguments[4],
+                ))
+                else -> error("Unknown App Attestation controller method: $method")
+            }
+        }
+
     /**
-     * Runs [block] with [operation] as the current thread's App Attestation
-     * observation context when [operation] is observed. Restores the previous
-     * observation context when [block] returns or throws.
+     * Creates SDK operation callbacks backed by [operation]'s app-owned state.
      *
      * This is for test purposes only and not intended for production use.
      */
-    fun <T> observing(operation: AppAttestationOperation, block: () -> T): T {
-        if (!operation.observed) return block()
-        val previous = current.get()
-        current.set(operation)
-        return try { block() } finally { current.set(previous) }
-    }
+    private fun operationProxy(type: Class<*>, operation: AppAttestationTestOperation) =
+        proxy(type) { method, arguments ->
+            when (method) {
+                "beforeChallenge" -> operation.beforeChallenge()
+                "challengeInput" -> operation.challengeInput(arguments[0] as String)
+                "attestationParameter" -> operation.attestationParameter(arguments[0] as String?)
+                "tokenResponse" -> operation.tokenResponse(arguments[0] as Request)
+                "onEvent" -> operation.onEvent((arguments[0] as Enum<*>).name)
+                "onTokenResult" -> operation.tokenResult(arguments[0] as String)
+                "onFinished" -> operation.finish()
+                else -> error("Unknown App Attestation operation method: $method")
+            }
+        }
+
+    /**
+     * Creates a [type] proxy with identity equality and delegates its retained
+     * callback methods to [dispatch]. Unknown callback methods fail visibly.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private fun proxy(type: Class<*>, dispatch: (String, Array<out Any?>) -> Any?) =
+        newProxyInstance(type.classLoader, arrayOf(type)) { instance, method, arguments ->
+            when (method.name) {
+                "equals" -> instance === arguments?.firstOrNull()
+                "hashCode" -> identityHashCode(instance)
+                "toString" -> "AuthFlowTester App Attestation ${type.simpleName}"
+                else -> dispatch(method.name, arguments.orEmpty())
+            }
+        }
 }
 
 /**
- * Immutable App Attestation settings reserved for one browser OAuth
+ * App-owned App Attestation test settings reserved for one browser OAuth
  * authorization attempt.
  *
  * @property enabled The browser attempt's captured appAttestationEnabled value.
+ *
+ * This is for test purposes only and not intended for production use.
  */
-internal class AppAttestationLogin(
+internal class AppAttestationTestLogin(
     val enabled: Boolean,
+
     /**
      * App Attestation controls reset generation in which the browser App
      * Attestation test fault was reserved.
@@ -356,6 +336,7 @@ internal class AppAttestationLogin(
      * This is for test purposes only and not intended for production use.
      */
     private val generation: Long,
+
     /**
      * The App Attestation test fault reserved for this browser OAuth
      * authorization attempt.
@@ -363,6 +344,7 @@ internal class AppAttestationLogin(
      * This is for test purposes only and not intended for production use.
      */
     private val choice: String,
+
     /**
      * Anonymous browser reservation identifier.
      *
@@ -370,6 +352,7 @@ internal class AppAttestationLogin(
      */
     private val attempt: Long,
 ) {
+
     /**
      * Whether the reserved browser App Attestation test fault has already been
      * consumed.
@@ -377,6 +360,7 @@ internal class AppAttestationLogin(
      * This is for test purposes only and not intended for production use.
      */
     @Volatile private var consumed = false
+
     /**
      * Returns the reserved browser App Attestation test fault once. Returns
      * normal if the App Attestation test fault was already consumed or its
@@ -391,6 +375,7 @@ internal class AppAttestationLogin(
         consumed = true
         return if (isCurrent(generation)) choice else "normal"
     }
+
     /**
      * Serializes the browser App Attestation reservation identifier, captured
      * settings and consumption state as a JSON object.
@@ -403,18 +388,23 @@ internal class AppAttestationLogin(
 }
 
 /**
- * App Attestation settings captured for one OAuth token operation.
+ * App-owned App Attestation test selection and observations for one OAuth
+ * token operation.
  *
  * @property enabled The appAttestationEnabled value captured for this OAuth
  * token operation.
+ *
+ * This is for test purposes only and not intended for production use.
  */
-internal class AppAttestationOperation(
+internal class AppAttestationTestOperation(
+
     /**
      * Anonymous OAuth token operation identifier.
      *
      * This is for test purposes only and not intended for production use.
      */
     private val id: Long,
+
     /**
      * App Attestation controls reset generation in which this OAuth token
      * operation began.
@@ -422,26 +412,22 @@ internal class AppAttestationOperation(
      * This is for test purposes only and not intended for production use.
      */
     private val generation: Long,
+
     /**
-     * OAuth grant phase: code exchange, refresh, password or other.
+     * OAuth phase: code_exchange, refresh, native_login or other.
      *
      * This is for test purposes only and not intended for production use.
      */
     private val phase: String,
     private val enabled: Boolean,
+
     /**
      * App Attestation test fault reserved for this OAuth token operation.
      *
      * This is for test purposes only and not intended for production use.
      */
     private val selectedChoice: String,
-    /**
-     * Whether App Attestation observation is enabled for this OAuth token
-     * operation.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    val observed: Boolean,
+
     /**
      * Anonymous account alias for this OAuth token operation.
      *
@@ -449,6 +435,7 @@ internal class AppAttestationOperation(
      */
     private val owner: String,
 ) {
+
     /**
      * The reserved App Attestation test fault, or normal after a controls reset
      * invalidates this OAuth token operation.
@@ -457,6 +444,7 @@ internal class AppAttestationOperation(
      */
     val choice
         get() = if (isCurrent(generation)) selectedChoice else "normal"
+
     /**
      * The App Attestation generation outcome for this OAuth token operation.
      *
@@ -464,12 +452,14 @@ internal class AppAttestationOperation(
      */
     @Volatile var preparation = "not_attempted"
         private set
+
     /**
      * Whether the OAuth token request URL included the attestation parameter.
      *
      * This is for test purposes only and not intended for production use.
      */
     @Volatile private var parameterPresent = false
+
     /**
      * Whether an AuthFlowTester test fault changed App Attestation generation,
      * attestation parameter inclusion or the OAuth response.
@@ -477,6 +467,7 @@ internal class AppAttestationOperation(
      * This is for test purposes only and not intended for production use.
      */
     @Volatile private var injected = false
+
     /**
      * Salesforce Challenge HTTP requests observed during this OAuth token
      * operation.
@@ -484,6 +475,7 @@ internal class AppAttestationOperation(
      * This is for test purposes only and not intended for production use.
      */
     @Volatile private var challengeRequests = 0
+
     /**
      * Google Play Integrity Token Provider preparations observed within this
      * OAuth token operation.
@@ -491,6 +483,7 @@ internal class AppAttestationOperation(
      * This is for test purposes only and not intended for production use.
      */
     @Volatile private var providerPreparations = 0
+
     /**
      * Google Play Integrity Token requests observed during this OAuth token
      * operation.
@@ -498,6 +491,7 @@ internal class AppAttestationOperation(
      * This is for test purposes only and not intended for production use.
      */
     @Volatile private var providerRequests = 0
+
     /**
      * Google Play Integrity Token Provider preparation callbacks and Integrity
      * Token request callbacks observed for this OAuth token operation.
@@ -505,12 +499,14 @@ internal class AppAttestationOperation(
      * This is for test purposes only and not intended for production use.
      */
     @Volatile private var providerCallbacks = 0
+
     /**
      * OAuth token HTTP request attempts, including DPoP nonce retries.
      *
      * This is for test purposes only and not intended for production use.
      */
     @Volatile private var physicalRequests = 0
+
     /**
      * Synthetic OAuth token responses returned without sending an OAuth token
      * HTTP request.
@@ -518,6 +514,7 @@ internal class AppAttestationOperation(
      * This is for test purposes only and not intended for production use.
      */
     @Volatile private var simulatedResponses = 0
+
     /**
      * Completion marker for this OAuth token operation; zero before completion
      * and one afterward.
@@ -525,6 +522,7 @@ internal class AppAttestationOperation(
      * This is for test purposes only and not intended for production use.
      */
     @Volatile private var completions = 0
+
     /**
      * Parsed OAuth token outcome, or a failure marker when OAuth token request
      * handling ends before an OAuth token response is parsed.
@@ -534,69 +532,56 @@ internal class AppAttestationOperation(
     @Volatile private var result = "pending"
 
     /**
-     * Generates optional App Attestation using the captured
-     * appAttestationEnabled value, OAuth server hostname and reserved App
-     * Attestation test fault.
+     * Returns false and records the selected Challenge-skipping test fault.
+     *
+     * This is for test purposes only and not intended for production use.
      */
-    fun collectAttestation(
-        manager: SalesforceSDKManager, server: URI? = null, clientId: String? = null,
-    ): String? {
-        if (!enabled) {
-            preparation = "off"
-            return null
-        }
-        if (server != null && !supportsTokenServer(server)) {
-            preparation = "unsupported"
-            return null
-        }
-        return observing(this) {
-            /*
-             * Use the shared App Attestation client after checking the OAuth
-             * token operation's captured appAttestationEnabled value. Later
-             * changes to appAttestationEnabled apply to new OAuth token
-             * operations.
-             */
-            val client = manager.appAttestationClient ?: run {
-                preparation = "unconfigured"
-                return@observing null
-            }
-            if (choice == "skip_challenge_acquisition") {
-                injected = true
-                preparation = "challenge_skipped_simulated"
-                return@observing null
-            }
-            preparation = "preparing"
-            val challenge = (if (server == null) {
-                client.fetchMobileAppAttestationChallengeBlocking()
-            } else client.fetchChallengeForTokenBlocking(server, clientId)) ?: run {
-                preparation = "unavailable"
-                return@observing null
-            }
-            if (choice == "local_provider_failure") {
-                injected = true
-                preparation = "provider_failure_simulated"
-                return@observing null
-            }
-            val input = if (choice == "different_challenge_hash") {
-                injected = true
-                "$challenge:authflowtester-different-challenge"
-            } else challenge
-            val attestation = client.createAppAttestationBlocking(input)
-            preparation = if (attestation == null) "preparation_failed" else "attestation_prepared"
-            val attached = if (attestation != null && choice == "omit_parameter") {
-                injected = true
-                null
-            } else attestation
-            parameterPresent = attached != null
-            attached
-        }
+    fun beforeChallenge(): Boolean {
+        if (choice != "skip_challenge_acquisition") return true
+        injected = true
+        preparation = "challenge_skipped_simulated"
+        return false
     }
 
     /**
-     * Sends the OAuth token HTTP request or returns the selected synthetic
-     * OAuth App Attestation error response.
+     * Applies the selected unavailable-token or changed-Challenge-input fault
+     * to [challenge]. Returns null for simulated local provider unavailability.
+     *
+     * This is for test purposes only and not intended for production use.
      */
-    fun execute(httpAccess: HttpAccess, request: Request): Response {
+    fun challengeInput(challenge: String): String? {
+        if (choice == "local_provider_failure") {
+            injected = true
+            preparation = "provider_failure_simulated"
+            return null
+        }
+        return if (choice == "different_challenge_hash") {
+            injected = true
+            "$challenge:authflowtester-different-challenge"
+        } else challenge
+    }
+
+    /**
+     * Applies whole-parameter omission to [attestation] and records inclusion.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    fun attestationParameter(attestation: String?): String? {
+        val attached = if (attestation != null && choice == "omit_parameter") {
+            injected = true
+            null
+        } else attestation
+        parameterPresent = attached != null
+        return attached
+    }
+
+    /**
+     * Returns the selected synthetic OAuth error or null for real transport.
+     * Records the corresponding synthetic response or physical request count.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    fun tokenResponse(request: Request): Response? {
         val fault = choice
         if (fault == "app_attest_failed" || fault == "app_attest_failed_retry") {
             injected = true
@@ -607,7 +592,28 @@ internal class AppAttestationOperation(
                 .build()
         }
         physicalRequests++
-        return httpAccess.okHttpClient.newCall(request).execute()
+        return null
+    }
+
+    /**
+     * Records a retained SDK App Attestation Event name or its observed count.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    fun onEvent(event: String) {
+        when (event) {
+            "DISABLED" -> preparation = "off"
+            "UNSUPPORTED_SERVER" -> preparation = "unsupported"
+            "CLIENT_UNAVAILABLE" -> preparation = "unconfigured"
+            "GENERATION_STARTED" -> preparation = "preparing"
+            "CHALLENGE_UNAVAILABLE" -> preparation = "unavailable"
+            "ATTESTATION_UNAVAILABLE" -> preparation = "preparation_failed"
+            "ATTESTATION_CREATED" -> preparation = "attestation_prepared"
+            "CHALLENGE_REQUESTED" -> challengeRequested()
+            "PROVIDER_PREPARATION_REQUESTED" -> providerPreparationRequested()
+            "INTEGRITY_TOKEN_REQUESTED" -> integrityTokenRequested()
+            "INTEGRITY_TASK_CALLBACK_RECEIVED" -> integrityTaskCallbackReceived()
+        }
     }
 
     /**
@@ -616,6 +622,7 @@ internal class AppAttestationOperation(
      * This is for test purposes only and not intended for production use.
      */
     fun tokenResult(value: String) { result = value }
+
     /**
      * Marks this OAuth token operation complete once. Replaces a pending
      * outcome with failed_before_token_result and leaves an already recorded
@@ -629,32 +636,36 @@ internal class AppAttestationOperation(
             if (result == "pending") result = "failed_before_token_result"
         }
     }
+
     /**
      * Increments the observed Salesforce Challenge HTTP request count.
      *
      * This is for test purposes only and not intended for production use.
      */
     @Synchronized fun challengeRequested() { challengeRequests++ }
+
     /**
      * Increments the observed Google Play Integrity Token Provider preparation
-     * count.
+     * request count, without implying successful preparation.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Synchronized fun providerPrepared() { providerPreparations++ }
+    @Synchronized fun providerPreparationRequested() { providerPreparations++ }
+
     /**
      * Increments the observed Google Play Integrity Token request count.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Synchronized fun providerRequested() { providerRequests++ }
+    @Synchronized fun integrityTokenRequested() { providerRequests++ }
+
     /**
      * Increments the combined Google Play Integrity Token Provider preparation
      * and Integrity Token request callback count.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Synchronized fun providerCompleted() { providerCallbacks++ }
+    @Synchronized fun integrityTaskCallbackReceived() { providerCallbacks++ }
 
     /**
      * Serializes redacted App Attestation and OAuth token operation settings,
@@ -674,5 +685,5 @@ internal class AppAttestationOperation(
         .put("simulatedResponses", simulatedResponses)
         .put("resultOrigin", if (simulatedResponses > 0) "injected_oauth_response" else "sdk_transport")
         .put("tokenBuilderCompletions", completions).put("tokenResult", result)
-        .put("observed", observed)
+        .put("observed", true)
 }
