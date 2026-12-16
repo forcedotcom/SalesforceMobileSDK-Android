@@ -18,10 +18,12 @@ key exchange; `HttpAccessTlsTest` fails if a version is pinned again.
 Salesforce is rolling out TLS 1.3 with hybrid ML-KEM (`X25519MLKEM768`). The device's TLS provider does not
 offer it on any Android version tested (API 31 to 37, including a Pixel 8 Pro on Android 17). Conscrypt 2.7.0
 and later does. The SDK therefore bundles `org.conscrypt:conscrypt-android` and, by default, uses it for its own
-clients:
+clients and installs it process-wide:
 
 - `createNewClientBuilder()` gives the client an `SSLContext` built from the bundled Conscrypt provider.
-  The provider is **not** installed process-wide.
+- By default the provider is also installed as the top security provider (`Security.insertProviderAt`), when
+  `HttpAccess.init` runs or the first client builder is created, so other libraries in the process get ML-KEM
+  too. See [Process-wide mode](#process-wide-mode) to turn this off.
 - Certificate validation still uses the platform's default `X509TrustManager`, so system and user CAs and the
   app's network security configuration apply as before.
 - If the bundled provider cannot be initialized, the SDK logs a warning and the client uses the device's TLS
@@ -37,20 +39,20 @@ example in `Application.onCreate`, before `SalesforceSDKManager` is initialized.
 
 | API | Default | Effect |
 |---|---|---|
-| `HttpAccess.setBundledConscryptEnabled(boolean)` | `true` | `false` opts out: SDK clients use the device's TLS provider (no ML-KEM on current Android versions). Also turns the process-wide option off. |
+| `HttpAccess.setBundledConscryptEnabled(boolean)` | `true` | `false` opts out completely: SDK clients use the device's TLS provider (no ML-KEM on current Android versions) and the provider is not installed process-wide. |
 | `HttpAccess.isBundledConscryptEnabled()` | | Current value. |
-| `HttpAccess.setBundledConscryptProcessWide(boolean)` | `false` | `true` also installs the bundled provider as the top security provider (`Security.insertProviderAt(provider, 1)`). Other libraries in the process that talk to Salesforce directly, without going through `RestClient`/`HttpAccess` (for example an AI SDK with its own networking), then also get ML-KEM. Has no effect while the bundled provider is disabled. |
+| `HttpAccess.setBundledConscryptProcessWide(boolean)` | `true` | `true` installs the bundled provider as the top security provider (`Security.insertProviderAt(provider, 1)`), so other libraries in the process that talk to Salesforce directly, without going through `RestClient`/`HttpAccess` (for example an AI SDK with its own networking), also get ML-KEM. `false` keeps the bundled provider limited to the SDK's own clients. Has no effect while the bundled provider is disabled. |
 | `HttpAccess.isBundledConscryptProcessWide()` | | Current value. |
 
 ```kotlin
 class MyApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        // Opt out of the bundled TLS provider:
+        // Opt out of the bundled TLS provider altogether:
         // HttpAccess.setBundledConscryptEnabled(false)
 
-        // Or: share it with every library in the process.
-        HttpAccess.setBundledConscryptProcessWide(true)
+        // Or keep it limited to the SDK's own clients (not installed process-wide):
+        // HttpAccess.setBundledConscryptProcessWide(false)
         SalesforceSDKManager.initNative(applicationContext, MainActivity::class.java)
     }
 }
@@ -58,23 +60,24 @@ class MyApp : Application() {
 
 ### Process-wide mode
 
-- It changes TLS for every library in the process that obtains its TLS implementation through the default
-  JSSE providers after the call, including libraries that have nothing to do with Salesforce. Use it only
-  if you need it.
-- Objects created before the call keep the provider they were built with, so call it before other
-  libraries initialize their networking.
+- It is on by default. It changes TLS for every library in the process that obtains its TLS implementation
+  through the default JSSE providers after the provider is installed, including libraries that have nothing to
+  do with Salesforce. Apps that do not want this should call `setBundledConscryptProcessWide(false)`.
+- Objects created before the provider is installed keep the provider they were built with, so to affect other
+  libraries the provider must be installed before they initialize their networking. Apps that need to opt
+  out must do so before the SDK is initialized (`Application.onCreate`).
 - Platform `HttpsURLConnection` may keep a socket factory that was created earlier by the platform. Libraries
   that create their own `SSLContext` or OkHttp client after the call get the bundled provider.
 - If another provider named "Conscrypt" is already installed (for example by the app), the SDK leaves it in
-  place and does not insert its own. Turning the option off removes only the provider instance the SDK
-  installed.
+  place and does not insert its own. Turning the option off (or opting out) removes only the provider
+  instance the SDK installed.
 - Apps that bundle their own Conscrypt artifact should check for duplicate classes; this has not been
   verified yet.
 
 ## Testing
 
 `HttpAccessTlsTest` (TLS versions, handshakes with TLS 1.3-only and TLS 1.2-only servers) and
-`HttpAccessConscryptTest` (default-on, opt-out, process-wide install and removal, untrusted certificate
+`HttpAccessConscryptTest` (default-on, default process-wide install, opt-out, turning process-wide off, untrusted certificate
 rejected, `cloudflare.com/cdn-cgi/trace` reporting `kex=X25519MLKEM768`) in `libs/test/SalesforceSDKTest`. Run
 them on an emulator or device with
 `./gradlew :libs:SalesforceSDK:connectedAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.salesforce.androidsdk.auth.HttpAccessConscryptTest`.

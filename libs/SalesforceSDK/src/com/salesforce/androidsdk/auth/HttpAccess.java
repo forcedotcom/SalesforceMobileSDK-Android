@@ -87,7 +87,7 @@ public class HttpAccess {
     private static volatile boolean bundledConscryptEnabled = true;
 
     // Whether the bundled provider is also installed process-wide (see setBundledConscryptProcessWide).
-    private static volatile boolean bundledConscryptProcessWide = false;
+    private static volatile boolean bundledConscryptProcessWide = true;
 
     // Bundled Conscrypt provider; created lazily.
     private static Provider conscryptProvider;
@@ -105,7 +105,8 @@ public class HttpAccess {
      * user CAs, network security configuration). If the bundled provider cannot be
      * initialized, clients silently use the device's TLS provider.
      * <p>
-     * Disabling also disables {@link #setBundledConscryptProcessWide(boolean)}.
+     * Disabling also disables the process-wide installation, see
+     * {@link #setBundledConscryptProcessWide(boolean)}.
      *
      * @param enabled False to opt out of the bundled Conscrypt provider.
      */
@@ -122,20 +123,23 @@ public class HttpAccess {
     }
 
     /**
-     * Also installs the bundled Conscrypt provider as the app's top security provider
-     * ({@code Security.insertProviderAt(provider, 1)}), so that other libraries in the
-     * process that talk to Salesforce directly, without going through
+     * Controls whether the bundled Conscrypt provider is also installed as the app's top
+     * security provider ({@code Security.insertProviderAt(provider, 1)}), so that other
+     * libraries in the process that talk to Salesforce directly, without going through
      * {@code RestClient}/{@code HttpAccess}, also get the hybrid post-quantum key
-     * exchange. Off by default.
+     * exchange. On by default (when the bundled provider is enabled); the provider is
+     * installed when {@link #init(Context)} runs or the first client builder is created.
      * <p>
      * This changes TLS for every library in the process that creates its connections
-     * through the default JSSE providers after the call, so use it only if the app needs
-     * it. Call it early (for example in {@code Application.onCreate}): connections and
-     * factories that were created earlier keep the provider they were built with. Has no
-     * effect while {@link #setBundledConscryptEnabled(boolean)} is false. If another
-     * provider named "Conscrypt" is already installed, it is left in place.
+     * through the default JSSE providers afterwards, including libraries unrelated to
+     * Salesforce. Pass false to keep the bundled provider limited to MSDK's own clients.
+     * Call it early (for example in {@code Application.onCreate}, before the SDK is
+     * initialized): connections and factories that were created before the provider is
+     * installed keep the provider they were built with. Has no effect while
+     * {@link #setBundledConscryptEnabled(boolean)} is false. If another provider named
+     * "Conscrypt" is already installed, it is left in place.
      *
-     * @param processWide True to install the bundled provider process-wide.
+     * @param processWide False to keep the bundled provider limited to MSDK's clients.
      */
     public static void setBundledConscryptProcessWide(boolean processWide) {
         bundledConscryptProcessWide = processWide;
@@ -143,7 +147,7 @@ public class HttpAccess {
     }
 
     /**
-     * @return True if the bundled Conscrypt provider is requested process-wide.
+     * @return True if the bundled Conscrypt provider is to be installed process-wide.
      */
     public static boolean isBundledConscryptProcessWide() {
         return bundledConscryptProcessWide;
@@ -176,6 +180,7 @@ public class HttpAccess {
         if (DEFAULT == null) {
             DEFAULT = new HttpAccess(app, null /* user agent will be calculated at request time */);
         }
+        updateProcessWideProvider();
     }
 
     /**
@@ -240,6 +245,7 @@ public class HttpAccess {
                 .readTimeout(READ_TIMEOUT, TimeUnit.SECONDS)
                 .addNetworkInterceptor(new UserAgentInterceptor());
         if (bundledConscryptEnabled) {
+            updateProcessWideProvider();
             applyBundledConscrypt(builder);
         }
         return builder;

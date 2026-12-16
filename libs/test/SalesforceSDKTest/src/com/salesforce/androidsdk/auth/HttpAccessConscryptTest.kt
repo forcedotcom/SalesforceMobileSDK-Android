@@ -59,14 +59,15 @@ class HttpAccessConscryptTest {
 
     @After
     fun tearDown() {
-        HttpAccess.setBundledConscryptProcessWide(false)
+        // Back to the defaults (enabled, process-wide).
         HttpAccess.setBundledConscryptEnabled(true)
+        HttpAccess.setBundledConscryptProcessWide(true)
     }
 
     @Test
-    fun test_givenDefaults_whenChecked_thenBundledConscryptIsEnabledAndNotProcessWide() {
+    fun test_givenDefaults_whenChecked_thenBundledConscryptIsEnabledAndProcessWide() {
         assertTrue(HttpAccess.isBundledConscryptEnabled())
-        assertFalse(HttpAccess.isBundledConscryptProcessWide())
+        assertTrue(HttpAccess.isBundledConscryptProcessWide())
     }
 
     @Test
@@ -81,22 +82,23 @@ class HttpAccessConscryptTest {
     }
 
     @Test
-    fun test_givenDefaults_whenBuilderCreated_thenSecurityProvidersUnchanged() {
+    fun test_givenProcessWideTurnedOff_whenBuilderCreated_thenSecurityProvidersUnchanged() {
+        HttpAccess.setBundledConscryptProcessWide(false)
         val before = Security.getProviders().map { it.name }
         httpAccess.createNewClientBuilder()
         assertEquals(before, Security.getProviders().map { it.name })
+        assertTrue(usesBundledConscrypt())
     }
 
     @Test
-    fun test_givenProcessWide_whenEnabled_thenConscryptIsTopProviderForOtherLibraries() {
-        HttpAccess.setBundledConscryptProcessWide(true)
+    fun test_givenDefaults_whenBuilderCreated_thenConscryptIsTopProviderForOtherLibraries() {
+        httpAccess.createNewClientBuilder()
         assertEquals("Conscrypt", Security.getProviders().first().name)
         assertEquals("Conscrypt", SSLContext.getInstance("TLS").provider.name)
     }
 
     @Test
     fun test_givenProcessWide_whenTurnedOff_thenProviderIsRemoved() {
-        HttpAccess.setBundledConscryptProcessWide(true)
         HttpAccess.setBundledConscryptProcessWide(false)
         assertEquals(null, Security.getProvider("Conscrypt"))
     }
@@ -104,7 +106,7 @@ class HttpAccessConscryptTest {
     @Test
     fun test_givenProcessWide_whenOptedOut_thenProviderIsNotInstalled() {
         HttpAccess.setBundledConscryptEnabled(false)
-        HttpAccess.setBundledConscryptProcessWide(true)
+        httpAccess.createNewClientBuilder()
         assertEquals(null, Security.getProvider("Conscrypt"))
     }
 
