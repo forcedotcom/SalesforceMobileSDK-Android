@@ -74,4 +74,10 @@ public class Features {
     public static final String FEATURE_TOKEN_FORMAT_JWT                = "JT";
     public static final String FEATURE_TOKEN_FORMAT_OPAQUE             = "OT";
     public static final String FEATURE_BEACON                          = "BN";
+
+    // Bundled Conscrypt TLS provider (global flags, reflect the current state)
+    // CS: MSDK's own OkHttp clients are using the bundled Conscrypt provider (scoped install)
+    // CP: MSDK installed the bundled Conscrypt provider process-wide (Security.insertProviderAt)
+    public static final String FEATURE_CONSCRYPT_SCOPED                = "CS";
+    public static final String FEATURE_CONSCRYPT_PROCESS_WIDE          = "CP";
 }

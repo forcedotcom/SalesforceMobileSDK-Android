@@ -74,10 +74,24 @@ class MyApp : Application() {
 - Apps that bundle their own Conscrypt artifact should check for duplicate classes; this has not been
   verified yet.
 
+## Feature flags (telemetry)
+
+The SDK reports the state of the bundled provider in the `ftr_` segment of the user agent, as two global
+flags (see `docs/feature-flags/feature-flags-reference.md` in the Mobile SDK workspace). They reflect the
+current state and are not persisted:
+
+| Code | Meaning |
+|---|---|
+| `CS` | The SDK's own OkHttp clients use the bundled Conscrypt provider (scoped install). Absent if the app opted out or the provider could not be initialized (the clients then use the device's provider). |
+| `CP` | The SDK installed the bundled provider process-wide. Absent if the app turned it off, opted out, or another provider named "Conscrypt" was already installed. |
+
+With the defaults both are present. `CS` appears once the first client is created. The flags are registered
+only after `SalesforceSDKManager` is initialized.
+
 ## Testing
 
 `HttpAccessTlsTest` (TLS versions, handshakes with TLS 1.3-only and TLS 1.2-only servers) and
 `HttpAccessConscryptTest` (default-on, default process-wide install, opt-out, turning process-wide off, untrusted certificate
-rejected, `cloudflare.com/cdn-cgi/trace` reporting `kex=X25519MLKEM768`) in `libs/test/SalesforceSDKTest`. Run
+rejected, the `CS`/`CP` feature flags, `cloudflare.com/cdn-cgi/trace` reporting `kex=X25519MLKEM768`) in `libs/test/SalesforceSDKTest`. Run
 them on an emulator or device with
 `./gradlew :libs:SalesforceSDK:connectedAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.salesforce.androidsdk.auth.HttpAccessConscryptTest`.

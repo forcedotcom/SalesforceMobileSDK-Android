@@ -35,6 +35,7 @@ import androidx.annotation.RestrictTo;
 import androidx.annotation.VisibleForTesting;
 
 import com.salesforce.androidsdk.accounts.UserAccount;
+import com.salesforce.androidsdk.app.Features;
 import com.salesforce.androidsdk.app.SalesforceSDKManager;
 import com.salesforce.androidsdk.util.SalesforceSDKLogger;
 
@@ -92,6 +93,9 @@ public class HttpAccess {
     // Bundled Conscrypt provider; created lazily.
     private static Provider conscryptProvider;
 
+    // Whether a client builder was last configured with the bundled provider (reported as feature flag CS).
+    private static volatile boolean bundledConscryptInUse = false;
+
     /**
      * Enables or disables the TLS stack bundled with the SDK (Conscrypt) for MSDK's own
      * OkHttp clients. It is enabled by default: it adds the hybrid post-quantum key
@@ -112,6 +116,9 @@ public class HttpAccess {
      */
     public static void setBundledConscryptEnabled(boolean enabled) {
         bundledConscryptEnabled = enabled;
+        if (!enabled) {
+            bundledConscryptInUse = false;
+        }
         updateProcessWideProvider();
     }
 
@@ -170,6 +177,32 @@ public class HttpAccess {
             }
         } catch (Exception | LinkageError e) {
             SalesforceSDKLogger.w(TAG, "Could not update the process-wide Conscrypt provider", e);
+        }
+        updateFeatureFlags();
+    }
+
+    /**
+     * Reports the state of the bundled Conscrypt provider in the user agent feature flags
+     * ({@link Features#FEATURE_CONSCRYPT_SCOPED} and {@link Features#FEATURE_CONSCRYPT_PROCESS_WIDE}).
+     * Does nothing until {@link SalesforceSDKManager} is initialized; the flags are registered
+     * by the next call after that (HttpAccess initialization or client creation).
+     */
+    private static void updateFeatureFlags() {
+        if (!SalesforceSDKManager.hasInstance()) {
+            return;
+        }
+        final SalesforceSDKManager sdkManager = SalesforceSDKManager.getInstance();
+        final boolean processWide = conscryptProvider != null
+                && Security.getProvider(conscryptProvider.getName()) == conscryptProvider;
+        if (bundledConscryptInUse) {
+            sdkManager.registerUsedAppFeature(Features.FEATURE_CONSCRYPT_SCOPED);
+        } else {
+            sdkManager.unregisterUsedAppFeature(Features.FEATURE_CONSCRYPT_SCOPED);
+        }
+        if (processWide) {
+            sdkManager.registerUsedAppFeature(Features.FEATURE_CONSCRYPT_PROCESS_WIDE);
+        } else {
+            sdkManager.unregisterUsedAppFeature(Features.FEATURE_CONSCRYPT_PROCESS_WIDE);
         }
     }
 
@@ -259,9 +292,12 @@ public class HttpAccess {
         try {
             final X509TrustManager trustManager = defaultTrustManager();
             builder.sslSocketFactory(createConscryptSocketFactory(trustManager), trustManager);
+            bundledConscryptInUse = true;
         } catch (Exception | LinkageError e) {
+            bundledConscryptInUse = false;
             SalesforceSDKLogger.w(TAG, "Bundled Conscrypt unavailable, using the device TLS provider", e);
         }
+        updateFeatureFlags();
     }
 
     /**

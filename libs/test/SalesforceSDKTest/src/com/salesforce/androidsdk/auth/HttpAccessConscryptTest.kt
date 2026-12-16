@@ -27,6 +27,8 @@
 package com.salesforce.androidsdk.auth
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.salesforce.androidsdk.app.Features
+import com.salesforce.androidsdk.app.SalesforceSDKManager
 import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -109,6 +111,33 @@ class HttpAccessConscryptTest {
         httpAccess.createNewClientBuilder()
         assertEquals(null, Security.getProvider("Conscrypt"))
     }
+
+    @Test
+    fun test_givenDefaults_whenBuilderCreated_thenBothConscryptFeatureFlagsAreRegistered() {
+        httpAccess.createNewClientBuilder()
+        assertTrue(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        assertTrue(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+    }
+
+    @Test
+    fun test_givenProcessWideTurnedOff_whenBuilderCreated_thenOnlyScopedFeatureFlagIsRegistered() {
+        HttpAccess.setBundledConscryptProcessWide(false)
+        httpAccess.createNewClientBuilder()
+        assertTrue(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+    }
+
+    @Test
+    fun test_givenOptedOut_whenBuilderCreated_thenNoConscryptFeatureFlagIsRegistered() {
+        httpAccess.createNewClientBuilder()
+        HttpAccess.setBundledConscryptEnabled(false)
+        httpAccess.createNewClientBuilder()
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+    }
+
+    private fun isFeatureRegistered(code: String) =
+        SalesforceSDKManager.getInstance().isGlobalFeatureRegistered(code)
 
     @Test
     fun test_givenDefaults_whenBuilderCreated_thenStillOffersTls13WithTls12Fallback() {
