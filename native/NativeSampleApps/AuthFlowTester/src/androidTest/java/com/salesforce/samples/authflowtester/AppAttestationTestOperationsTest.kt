@@ -316,6 +316,73 @@ class AppAttestationTestOperationsTest {
     }
 
     /**
+     * Verifies SDK callback finalization records aborted App Attestation
+     * generation and preserves that outcome through a later Google Play
+     * Integrity Task callback.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenUnfinishedGeneration_whenFinalized_thenAdapterReportsAbortedGeneration() {
+        val events = requireNotNull(eventType.enumConstants).associateBy { (it as Enum<*>).name }
+        withInstalledAdapter {
+            for (stage in listOf("CHALLENGE_REQUESTED", "PROVIDER_PREPARATION_REQUESTED")) {
+                val operation = sdkBegin("refresh_token", "owner", null, true, null)
+                callback(operation, "onEvent", events.getValue("GENERATION_STARTED"))
+                callback(operation, "onEvent", events.getValue(stage))
+                assertEquals("preparing", latestReport().getString("preparation"))
+                callback(operation, "onFinished")
+                val report = latestReport()
+                assertEquals("preparation_aborted", report.getString("preparation"))
+                assertEquals("failed_before_token_result", report.getString("tokenResult"))
+                assertEquals(1, report.getInt("tokenBuilderCompletions"))
+                callback(operation, "onEvent", events.getValue("INTEGRITY_TASK_CALLBACK_RECEIVED"))
+                assertEquals("preparation_aborted", latestReport().getString("preparation"))
+                assertEquals(1, latestReport().getInt("providerCallbacks"))
+            }
+        }
+    }
+
+    /**
+     * Verifies finalization preserves existing App Attestation generation
+     * outcomes and recorded OAuth token outcomes.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenRecordedGenerationOutcomes_whenFinalized_thenOutcomesArePreserved() {
+        val outcomes = mapOf(
+            null to "not_attempted",
+            "DISABLED" to "off",
+            "UNSUPPORTED_SERVER" to "unsupported",
+            "CLIENT_UNAVAILABLE" to "unconfigured",
+            "CHALLENGE_UNAVAILABLE" to "unavailable",
+            "ATTESTATION_UNAVAILABLE" to "preparation_failed",
+            "ATTESTATION_CREATED" to "attestation_prepared",
+        )
+        for ((event, outcome) in outcomes) {
+            val operation = beginOperation("refresh_token", "owner", null, event != "DISABLED", null)
+            event?.let(operation::onEvent)
+            operation.tokenResult("synthetic-token-outcome")
+            operation.finish()
+            val report = operation.report()
+            assertEquals(outcome, report.getString("preparation"))
+            assertEquals("synthetic-token-outcome", report.getString("tokenResult"))
+        }
+        for ((fault, outcome) in mapOf(
+            "skip_challenge_acquisition" to "challenge_skipped_simulated",
+            "local_provider_failure" to "provider_failure_simulated",
+        )) {
+            arm("refresh", "owner", fault)
+            val operation = begin("refresh", "owner")
+            if (operation.beforeChallenge()) {
+                operation.onEvent("GENERATION_STARTED")
+                operation.challengeInput("synthetic-challenge")
+            }
+            operation.finish()
+            assertEquals(outcome, operation.report().getString("preparation"))
+        }
+    }
+
+    /**
      * Verifies explicit, account and legacy ownership using a real account
      * fixture.
      *

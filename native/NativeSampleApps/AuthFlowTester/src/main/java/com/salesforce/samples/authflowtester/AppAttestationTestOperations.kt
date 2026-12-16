@@ -624,15 +624,17 @@ internal class AppAttestationTestOperation(
     fun tokenResult(value: String) { result = value }
 
     /**
-     * Marks this OAuth token operation complete once. Replaces a pending
-     * outcome with failed_before_token_result and leaves an already recorded
-     * outcome unchanged.
+     * Marks this OAuth token operation complete once. Changes an unfinished
+     * App Attestation generation outcome from preparing to preparation_aborted.
+     * Replaces a pending OAuth token outcome with failed_before_token_result.
+     * Preserves recorded terminal App Attestation and OAuth token outcomes.
      *
      * This is for test purposes only and not intended for production use.
      */
     @Synchronized fun finish() {
         if (completions == 0) {
             completions = 1
+            if (preparation == "preparing") preparation = "preparation_aborted"
             if (result == "pending") result = "failed_before_token_result"
         }
     }
