@@ -39,6 +39,9 @@ import org.json.JSONObject
 import org.json.JSONObject.NULL
 import java.lang.System.identityHashCode
 import java.lang.reflect.Proxy.newProxyInstance
+import java.security.MessageDigest.getInstance
+import java.util.Base64.getUrlEncoder
+import java.util.UUID.randomUUID
 
 /**
  * App-owned App Attestation fault reservations and redacted OAuth observations.
@@ -95,12 +98,11 @@ internal object AppAttestationTestOperations {
     private var lastBrowserReservation: AppAttestationTestLogin? = null
 
     /**
-     * Maps OAuth credential identities to anonymous aliases until App
-     * Attestation controls are reset.
+     * Random input for deriving anonymous account aliases within this process.
      *
      * This is for test purposes only and not intended for production use.
      */
-    private val owners = mutableMapOf<String, String>()
+    private val ownerAliasSalt = randomUUID().toString()
 
     /**
      * Bounded history of OAuth token operations observed by App Attestation
@@ -220,7 +222,6 @@ internal object AppAttestationTestOperations {
         generation++
         armed.clear()
         reports.clear()
-        owners.clear()
         sequence = 0
         loginReservations = 0
         lastBrowserReservation = null
@@ -246,14 +247,18 @@ internal object AppAttestationTestOperations {
         .toString(2)
 
     /**
-     * Returns a stable anonymous alias for [owner] until App Attestation
-     * controls are reset. Returns unattributed when [owner] is null or blank.
+     * Derives an anonymous alias from [owner], the process salt and the current
+     * App Attestation controls reset generation without retaining [owner].
+     * Aliases remain stable until reset. Returns unattributed for null or blank
+     * account identities.
      *
      * This is for test purposes only and not intended for production use.
      */
     @Synchronized
     fun ownerAlias(owner: String?) = if (owner.isNullOrBlank()) "unattributed" else {
-        owners.getOrPut(owner) { "account_${owners.size + 1}" }
+        val input = "$ownerAliasSalt:$generation:$owner".toByteArray()
+        val digest = getInstance("SHA-256").digest(input)
+        "account_${getUrlEncoder().withoutPadding().encodeToString(digest)}"
     }
 
     /**

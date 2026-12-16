@@ -51,6 +51,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -415,6 +416,50 @@ class AppAttestationTestOperationsTest {
                 assertEquals(first.getString("tokenResult"), repeated.getString("tokenResult"))
             }
         }
+    }
+
+    /**
+     * Verifies account aliases remain stable after reports expire and match
+     * aliases in armed faults and later OAuth token operations.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenManyAccountIdentities_whenReportsExpire_thenAliasesRemainStable() {
+        val owner = "synthetic-original-owner"
+        val alias = ownerAlias(owner)
+        val original = begin("refresh", owner)
+        assertEquals(alias, original.report().getString("owner"))
+        repeat(75) { begin("refresh", "synthetic-other-owner-$it") }
+        val reports = JSONObject(snapshot()).getJSONArray("operations")
+        assertEquals(50, reports.length())
+        assertFalse((0 until reports.length()).any { reports.getJSONObject(it).getString("owner") == alias })
+        assertEquals(alias, ownerAlias(owner))
+        arm("refresh", owner, "omit_parameter")
+        val armed = JSONObject(snapshot()).getJSONArray("armed").getJSONObject(0)
+        assertEquals(alias, armed.getString("owner"))
+        val later = begin("refresh", owner)
+        assertEquals("omit_parameter", later.choice)
+        assertEquals(alias, later.report().getString("owner"))
+        assertFalse(snapshot().contains(owner))
+    }
+
+    /**
+     * Verifies distinct account aliases within a reset generation, fresh
+     * aliases after reset, and unchanged unattributed account handling.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenAccountAliases_whenControlsReset_thenNewAliasesAreDerived() {
+        for (owner in listOf(null, "", " ")) assertEquals("unattributed", ownerAlias(owner))
+        val first = ownerAlias("synthetic-owner-a")
+        assertNotEquals(first, ownerAlias("synthetic-owner-b"))
+        assertEquals(first, ownerAlias("synthetic-owner-a"))
+        reset()
+        val afterReset = ownerAlias("synthetic-owner-a")
+        assertNotEquals(first, afterReset)
+        assertEquals(afterReset, ownerAlias("synthetic-owner-a"))
+        assertTrue(afterReset.startsWith("account_"))
+        assertFalse(afterReset.contains("synthetic-owner-a"))
     }
 
     /**
