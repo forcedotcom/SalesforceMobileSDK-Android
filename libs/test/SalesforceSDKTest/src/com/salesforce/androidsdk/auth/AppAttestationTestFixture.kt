@@ -117,6 +117,13 @@ internal class RecordingAppAttestationOperation(
     val events = CopyOnWriteArrayList<Event>()
 
     /**
+     * Observer notified after each SDK App Attestation event is recorded.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    var eventReceived: (Event) -> Unit = {}
+
+    /**
      * OAuth requests presented to the optional synthetic-response callback.
      *
      * This is for test purposes only and not intended for production use.
@@ -203,7 +210,10 @@ internal class RecordingAppAttestationOperation(
      *
      * This is for test purposes only and not intended for production use.
      */
-    override fun onEvent(event: Event) { events.add(event) }
+    override fun onEvent(event: Event) {
+        events.add(event)
+        eventReceived(event)
+    }
 
     /**
      * Records the parsed SDK token result.

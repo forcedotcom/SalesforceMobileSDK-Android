@@ -44,7 +44,9 @@ import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.ATTESTATION_
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.CHALLENGE_REQUESTED
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.DISABLED
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.GENERATION_STARTED
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.INTEGRITY_TASK_CALLBACK_RECEIVED
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.INTEGRITY_TOKEN_REQUESTED
+import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.PROVIDER_PREPARATION_REQUESTED
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestBindOperation
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestCurrentOperation
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestRestoreOperation
@@ -88,6 +90,8 @@ import java.io.IOException
 import java.net.URI
 import java.security.KeyPair
 import java.security.MessageDigest.getInstance
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.SECONDS
 import com.salesforce.androidsdk.auth.dpop.DPoPNonceCache.get as getDPoPNonce
 import com.salesforce.androidsdk.auth.dpop.DPoPNonceCache.store as storeDPoPNonce
 
@@ -404,6 +408,42 @@ class AppAttestationControlTokenTests {
         assertNotNull(requests.single().url.queryParameter("attestation"))
         tokenRequest()
         assertNull(requests.last().url.queryParameter("attestation"))
+    }
+
+    /**
+     * Verifies a delayed provider-preparation Task listener reports to the
+     * original App Attestation operation after the thread binding changes.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenDelayedPreparation_whenBindingChanges_thenOriginalOperationReceivesCallback() {
+        val delayed = TaskCompletionSource<StandardIntegrityTokenProvider>()
+        every { integrity.prepareIntegrityToken(any()) } returns delayed.task
+        val received = CountDownLatch(1)
+        val original = RecordingAppAttestationOperation(null, "original", null, true, null)
+        original.eventReceived = { if (it == INTEGRITY_TASK_CALLBACK_RECEIVED) received.countDown() }
+        val previous = appAttestationTestBindOperation(original)
+        try {
+            assertSame(delayed.task, client.prepareIntegrityTokenProvider())
+        } finally {
+            appAttestationTestRestoreOperation(original, previous)
+        }
+        val replacement = RecordingAppAttestationOperation(null, "replacement", null, true, null)
+        val outer = appAttestationTestBindOperation(replacement)
+        try {
+            assertFalse(delayed.task.isComplete)
+            assertEquals(listOf(PROVIDER_PREPARATION_REQUESTED), original.events.toList())
+            assertEquals(0, original.events.count { it == INTEGRITY_TASK_CALLBACK_RECEIVED })
+            delayed.setResult(provider)
+            assertTrue(received.await(5, SECONDS))
+            assertEquals(1, original.events.count { it == INTEGRITY_TASK_CALLBACK_RECEIVED })
+            assertTrue(replacement.events.isEmpty())
+            assertSame(replacement, appAttestationTestCurrentOperation())
+            verify(exactly = 2) { integrity.prepareIntegrityToken(any()) }
+            verify(exactly = 0) { provider.request(any()) }
+        } finally {
+            appAttestationTestRestoreOperation(replacement, outer)
+        }
     }
 
     /**

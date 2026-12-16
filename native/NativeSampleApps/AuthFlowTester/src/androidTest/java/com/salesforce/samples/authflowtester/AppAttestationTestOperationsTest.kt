@@ -61,8 +61,10 @@ import org.junit.runner.RunWith
 import java.lang.Boolean.TYPE
 import java.lang.Class.forName
 import java.net.URI
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors.newFixedThreadPool
+import java.util.concurrent.Executors.newSingleThreadExecutor
 import java.util.concurrent.TimeUnit.SECONDS
 import com.salesforce.androidsdk.accounts.UserAccountBuilder.Companion.getInstance as accountBuilder
 import java.lang.Void.TYPE as VOID
@@ -185,20 +187,50 @@ class AppAttestationTestOperationsTest {
     }
 
     /**
-     * Verifies reset invalidation and rejection of late record updates from
-     * report history.
+     * Verifies a delayed callback through the retained SDK operation proxy
+     * cannot restore reset reports or consume a newly armed fault.
      *
      * This is for test purposes only and not intended for production use.
      */
     @Test fun test_givenArmedAndInFlight_whenReset_thenNoFaultOrLateReportSurvives() {
-        arm("refresh", "owner", "omit_parameter")
-        val operation = begin("refresh", "owner")
-        reset()
-        operation.onEvent("INTEGRITY_TASK_CALLBACK_RECEIVED")
-        operation.finish()
-        assertEquals("normal", operation.choice)
-        assertEquals(0, JSONObject(snapshot()).getJSONArray("operations").length())
-        assertEquals("normal", begin("refresh", "owner").choice)
+        withInstalledAdapter {
+            arm("refresh", "owner", "omit_parameter")
+            val operation = sdkBegin("refresh_token", "owner", null, true, null)
+            val ready = CountDownLatch(1)
+            val deliver = CountDownLatch(1)
+            val worker = newSingleThreadExecutor()
+            try {
+                val callbackResult = worker.submit {
+                    ready.countDown()
+                    assertTrue(deliver.await(5, SECONDS))
+                    val event = requireNotNull(eventType.enumConstants)
+                        .single { (it as Enum<*>).name == "INTEGRITY_TASK_CALLBACK_RECEIVED" }
+                    callback(operation, "onEvent", event)
+                    callback(operation, "onFinished")
+                }
+                assertTrue(ready.await(5, SECONDS))
+                reset()
+                arm("refresh", "owner", "skip_challenge_acquisition")
+                deliver.countDown()
+                callbackResult.get(10, SECONDS)
+                assertEquals(0, JSONObject(snapshot()).getJSONArray("operations").length())
+                assertEquals("synthetic-attestation",
+                    callback(operation, "attestationParameter", "synthetic-attestation"))
+                val next = sdkBegin("refresh_token", "owner", null, true, null)
+                assertFalse(callback(next, "beforeChallenge") as Boolean)
+                val report = latestReport()
+                assertEquals("skip_challenge_acquisition", report.getString("choice"))
+                assertEquals(0, report.getInt("providerCallbacks"))
+                assertEquals(0, report.getInt("tokenBuilderCompletions"))
+                assertEquals(1, JSONObject(snapshot()).getJSONArray("operations").length())
+                sdkBegin("refresh_token", "owner", null, true, null)
+                assertEquals("normal", latestReport().getString("choice"))
+            } finally {
+                deliver.countDown()
+                worker.shutdownNow()
+                assertTrue(worker.awaitTermination(5, SECONDS))
+            }
+        }
     }
 
     /**
