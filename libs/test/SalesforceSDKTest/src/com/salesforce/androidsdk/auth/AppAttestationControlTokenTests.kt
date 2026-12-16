@@ -35,6 +35,7 @@ import com.google.android.play.core.integrity.IntegrityServiceException
 import com.google.android.play.core.integrity.StandardIntegrityManager
 import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityToken
 import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenProvider
+import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenRequest
 import com.google.android.play.core.integrity.model.StandardIntegrityErrorCode.INTEGRITY_TOKEN_PROVIDER_INVALID
 import com.salesforce.androidsdk.app.SalesforceSDKManager
 import com.salesforce.androidsdk.auth.AppAttestationContext.captureAppAttestationTransaction
@@ -457,8 +458,10 @@ class AppAttestationControlTokenTests {
             every { errorCode } returns INTEGRITY_TOKEN_PROVIDER_INVALID
         }
         val recovered = mockk<StandardIntegrityToken> { every { token() } returns "synthetic-recovered" }
+        val tokenRequests = mutableListOf<StandardIntegrityTokenRequest>()
         var first = true
         every { provider.request(any()) } answers {
+            tokenRequests += firstArg<StandardIntegrityTokenRequest>()
             if (first) {
                 first = false
                 controller.configure = { it.transformAttestation = { null } }
@@ -469,6 +472,14 @@ class AppAttestationControlTokenTests {
         tokenRequest()
         assertEquals(1, controller.operations.size)
         assertEquals(2, controller.operations.single().events.count { it == INTEGRITY_TOKEN_REQUESTED })
+        val hash = getInstance("SHA-256").digest("synthetic-challenge:controlled-change".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        assertEquals(listOf(hash, hash), tokenRequests.map { it.requestHash() })
+        assertEquals(1, controller.operations.single().events.count { it == PROVIDER_PREPARATION_REQUESTED })
+        assertEquals(1, controller.operations.single().finishes)
+        verify(exactly = 1) { rest.sendSync(any()) }
+        verify(exactly = 2) { integrity.prepareIntegrityToken(any()) }
+        verify(exactly = 2) { provider.request(any()) }
         assertNotNull(requests.single().url.queryParameter("attestation"))
         tokenRequest()
         assertEquals(2, controller.operations.size)
