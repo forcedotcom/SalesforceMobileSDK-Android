@@ -37,6 +37,18 @@ clients and installs it process-wide:
 All settings are static on `HttpAccess` and apply to clients created afterwards, so set them early, for
 example in `Application.onCreate`, before `SalesforceSDKManager` is initialized.
 
+### Calling the settings late
+
+The SDK creates `HttpAccess.DEFAULT` and its first client builder while `SalesforceSDKManager` initializes, and
+`RestClient` caches clients per user. A setting changed after that point is only partly effective:
+
+- `setBundledConscryptEnabled(false)` affects only builders created afterwards. `RestClient` clients that
+  already exist keep the bundled `SSLContext` until `RestClient.clearCaches()` runs (at logout).
+- `setBundledConscryptProcessWide(false)` removes the provider from `Security`, but sockets, factories and
+  `SSLContext` objects that were already obtained through it keep using Conscrypt.
+
+To be sure nothing uses the bundled provider, call the settings first thing in `Application.onCreate`.
+
 | API | Default | Effect |
 |---|---|---|
 | `HttpAccess.setBundledConscryptEnabled(boolean)` | `true` | `false` opts out completely: SDK clients use the device's TLS provider (no ML-KEM on current Android versions) and the provider is not installed process-wide. |

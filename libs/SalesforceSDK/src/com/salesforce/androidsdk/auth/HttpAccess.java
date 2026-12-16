@@ -105,6 +105,9 @@ public class HttpAccess {
      * <p>
      * Applies to clients created by {@link #createNewClientBuilder()} after the call, so
      * call it before the SDK is initialized (for example in {@code Application.onCreate}).
+     * Called later, it does not reconfigure clients that already exist: cached
+     * {@code RestClient} clients keep the bundled provider until their caches are cleared
+     * (at logout).
      * Certificate validation still uses the platform's default trust manager (system and
      * user CAs, network security configuration). If the bundled provider cannot be
      * initialized, clients silently use the device's TLS provider.
