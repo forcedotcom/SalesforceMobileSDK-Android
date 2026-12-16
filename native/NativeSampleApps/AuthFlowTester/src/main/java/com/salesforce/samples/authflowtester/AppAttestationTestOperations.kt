@@ -516,8 +516,7 @@ internal class AppAttestationTestOperation(
     @Volatile private var simulatedResponses = 0
 
     /**
-     * Completion marker for this OAuth token operation; zero before completion
-     * and one afterward.
+     * Number of [finish] calls for this OAuth token operation.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -624,16 +623,17 @@ internal class AppAttestationTestOperation(
     fun tokenResult(value: String) { result = value }
 
     /**
-     * Marks this OAuth token operation complete once. Changes an unfinished
-     * App Attestation generation outcome from preparing to preparation_aborted.
+     * Counts each call and finalizes this OAuth token operation's outcomes on
+     * the first call. Changes an unfinished App Attestation generation outcome
+     * from preparing to preparation_aborted.
      * Replaces a pending OAuth token outcome with failed_before_token_result.
      * Preserves recorded terminal App Attestation and OAuth token outcomes.
      *
      * This is for test purposes only and not intended for production use.
      */
     @Synchronized fun finish() {
-        if (completions == 0) {
-            completions = 1
+        completions++
+        if (completions == 1) {
             if (preparation == "preparing") preparation = "preparation_aborted"
             if (result == "pending") result = "failed_before_token_result"
         }

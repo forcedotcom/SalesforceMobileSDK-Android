@@ -383,6 +383,41 @@ class AppAttestationTestOperationsTest {
     }
 
     /**
+     * Verifies repeated SDK finalization callbacks are counted while preserving
+     * the first finalized App Attestation and OAuth token outcomes.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenRepeatedFinalization_whenCallbacksRepeat_thenEveryCallIsCounted() {
+        val events = requireNotNull(eventType.enumConstants).associateBy { (it as Enum<*>).name }
+        withInstalledAdapter {
+            for (outcome in listOf(null, "success", APP_ATTESTATION_FAILED.name)) {
+                val operation = sdkBegin("refresh_token", "owner", null, true, null)
+                callback(operation, "onEvent", events.getValue("GENERATION_STARTED"))
+                if (outcome != null) {
+                    callback(operation, "onEvent", events.getValue("ATTESTATION_CREATED"))
+                    callback(operation, "onTokenResult", outcome)
+                }
+                assertEquals(0, latestReport().getInt("tokenBuilderCompletions"))
+                callback(operation, "onFinished")
+                val first = latestReport()
+                assertEquals(1, first.getInt("tokenBuilderCompletions"))
+                assertEquals(outcome ?: "failed_before_token_result", first.getString("tokenResult"))
+                assertEquals(if (outcome == null) "preparation_aborted" else "attestation_prepared",
+                    first.getString("preparation"))
+                callback(operation, "onEvent", events.getValue("INTEGRITY_TASK_CALLBACK_RECEIVED"))
+                assertEquals(1, latestReport().getInt("tokenBuilderCompletions"))
+                assertEquals(1, latestReport().getInt("providerCallbacks"))
+                callback(operation, "onFinished")
+                val repeated = latestReport()
+                assertEquals(2, repeated.getInt("tokenBuilderCompletions"))
+                assertEquals(first.getString("preparation"), repeated.getString("preparation"))
+                assertEquals(first.getString("tokenResult"), repeated.getString("tokenResult"))
+            }
+        }
+    }
+
+    /**
      * Verifies explicit, account and legacy ownership using a real account
      * fixture.
      *
