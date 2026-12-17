@@ -195,7 +195,7 @@ An entry is `{sequence, soupName, recordId, sobjectType, kind, changes, status: 
 | `status` | `PENDING` or `PARKED` |
 | `attempts`, `lastError` | Written by replay: the count and the error of the last failed attempt |
 | `base`, `parentRef` | Indexed. The write API does not write them yet; replay rewrites `parentRef` when present |
-| `plainCreate`, `acceptedUnresolved` | Boolean markers written by replay on a CREATE (meaning in the shared doc) |
+| `plainCreate`, `acceptedUnresolved` | Boolean markers written by replay on a CREATE (see Temp-id remapping and the 404 handling below) |
 
 Index specs: `sequence`, `attempts` (integer); `soupName`, `recordId`, `sobjectType`, `kind`, `status`, `parentRef` (string); `changes`, `base`, `lastError` (json1).
 
