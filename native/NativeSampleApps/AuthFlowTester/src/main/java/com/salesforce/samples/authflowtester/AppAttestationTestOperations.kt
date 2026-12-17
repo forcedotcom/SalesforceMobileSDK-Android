@@ -191,7 +191,7 @@ internal object AppAttestationTestOperations {
     ): AppAttestationTestOperation {
         val phase = when (grant) {
             "authorization_code", "hybrid_auth_code" -> "code_exchange"
-            "refresh_token" -> "refresh"
+            "refresh_token", "hybrid_refresh" -> "refresh"
             "password" -> "native_login"
             else -> "other"
         }
