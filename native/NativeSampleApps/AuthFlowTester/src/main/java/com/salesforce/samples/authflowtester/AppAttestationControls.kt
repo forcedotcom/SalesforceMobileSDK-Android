@@ -512,7 +512,7 @@ class AppAttestationControlsActivity : ComponentActivity() {
                     }
                     Text(stringResource(sf__aa_code))
                     choices.forEach { choice ->
-                        Row {
+                        Row(verticalAlignment = CenterVertically) {
                             RadioButton(codeChoice == choice, onClick = { codeChoice = choice },
                                 modifier = Modifier.semantics { contentDescription = "aa_code_$choice" })
                             Text(stringResource(label(choice)))
@@ -527,7 +527,7 @@ class AppAttestationControlsActivity : ComponentActivity() {
                     }
                     Text(stringResource(sf__aa_refresh))
                     choices.forEach { choice ->
-                        Row {
+                        Row(verticalAlignment = CenterVertically) {
                             RadioButton(refreshChoice == choice, onClick = { refreshChoice = choice },
                                 modifier = Modifier.semantics { contentDescription = "aa_refresh_$choice" })
                             Text(stringResource(label(choice)))
