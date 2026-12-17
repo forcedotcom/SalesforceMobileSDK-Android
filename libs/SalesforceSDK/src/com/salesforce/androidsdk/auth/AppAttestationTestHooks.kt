@@ -169,7 +169,8 @@ internal object AppAttestationTestHooks {
         GENERATION_STARTED,
 
         /**
-         * Salesforce Challenge acquisition returned no Challenge.
+         * Salesforce App Attestation ECA Plug-In challenge acquisition returned
+         * no value.
          *
          * This is for test purposes only and not intended for production use.
          */
@@ -190,7 +191,8 @@ internal object AppAttestationTestHooks {
         ATTESTATION_CREATED,
 
         /**
-         * A Salesforce Challenge HTTP request is starting.
+         * A Salesforce App Attestation ECA Plug-In challenge HTTP request is
+         * starting.
          *
          * This is for test purposes only and not intended for production use.
          */
@@ -255,15 +257,17 @@ internal object AppAttestationTestHooks {
     interface Operation {
 
         /**
-         * Returns whether Salesforce Challenge acquisition should proceed.
+         * Returns whether Salesforce App Attestation ECA Plug-In challenge
+         * acquisition should proceed.
          *
          * This is for test purposes only and not intended for production use.
          */
         fun beforeChallenge(): Boolean
 
         /**
-         * Returns the Challenge input for Integrity Token generation, or null
-         * to simulate unavailable local App Attestation generation.
+         * Returns the Salesforce App Attestation ECA Plug-In challenge input
+         * for Google Play Integrity Token generation, or null to simulate
+         * unavailable local App Attestation generation.
          *
          * This is for test purposes only and not intended for production use.
          */

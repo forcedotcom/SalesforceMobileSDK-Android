@@ -72,10 +72,11 @@ fun interface RemoteAccessConsumerKeyProvider {
 
 /**
  * App attestation features supporting the Salesforce App Attestation External
- * Client App (ECA) Plugin, the Salesforce Challenge API, Google Play Integrity
- * API and integration of app attestation with Salesforce Authentication.
+ * Client App (ECA) Plugin, the Salesforce App Attestation ECA Plug-In challenge
+ * API, Google Play Integrity API and integration of app attestation with
+ * Salesforce Authentication.
  *
- * This method is not intended for public use outside of Salesforce Mobile SDK.
+ * This class is not intended for public use outside of Salesforce Mobile SDK.
  *
  * TODO: Make this class internal once Java support is removed. ECJ20260421
  *
@@ -85,9 +86,8 @@ fun interface RemoteAccessConsumerKeyProvider {
  * @param integrityManager The Google Play App Integrity API Integrity Manager.
  * This parameter is intended for testing purposes only. Defaults to a new
  * instance
- * @param remoteAccessConsumerKeyProvider Provides the Salesforce External
- * Client App (ECA) remote access consumer key, usually sourced from the boot
- * config
+ * @param remoteAccessConsumerKeyProvider Provides the Salesforce ECA remote
+ * access consumer key, usually sourced from the boot config
  * @param restClient The REST client, usually provided by the Salesforce SDK
  * Manager's unauthenticated REST client
  */
@@ -105,7 +105,10 @@ class AppAttestationClient(
     internal val restClient: RestClient,
 ) {
 
-    /** The Salesforce App Attestation Challenge API host or null to disable Salesforce App Attestation */
+    /**
+     * The Salesforce App Attestation ECA Plug-In challenge API host or null to
+     * disable Salesforce App Attestation.
+     */
     @Volatile
     internal var apiHostName: String? = null
 
@@ -166,20 +169,18 @@ class AppAttestationClient(
     }
 
     /**
-     * Creates a Salesforce App Attestation External Client App (ECA) Plugin
-     * "attestation".  First a Salesforce Mobile App Attestation "Challenge" is
-     * requested for the device id.  Then, a Google Play Integrity API Token is
-     * fetched using the "Challenge" as the Request Hash. The resulting token is
-     * encoded into a value usable as the "attestation" parameter in the
-     * Salesforce OAuth authorization request.
+     * Creates a Salesforce App Attestation External Client App (ECA) Plug-In
+     * "attestation" parameter from [appAttestationChallenge]. Uses the SHA-256
+     * hash of the Salesforce App Attestation ECA Plug-In challenge in a Google
+     * Play Integrity Token request and Base64-encodes the returned Token.
      *
      * This method is not intended for public use outside of Salesforce Mobile
      * SDK.
      *
      * TODO: Make this Kotlin-internal once it is no longer referenced by Java. ECJ20260420
      *
-     * @param appAttestationChallenge The Salesforce Mobile App Attestation
-     * External Client App (ECA) Plug-In "Challenge" to use
+     * @param appAttestationChallenge The Salesforce App Attestation ECA Plug-In
+     * challenge to use
      * @param integrityTokenProvider The Google Play App Integrity API Integrity
      * Token Provider.  This parameter is intended for testing purposes only
      * @param canRetryOnInvalidTokenProvider When true (the default), a single
@@ -198,7 +199,7 @@ class AppAttestationClient(
         // Guard to ensure the Google Play Integrity API Integrity Provider was asynchronously resolved or do so synchronously now.
         val integrityTokenProviderResolved = integrityTokenProvider ?: prepareIntegrityTokenProvider().await()
 
-        // Fetch the Challenge from Salesforce Mobile App Attestation.
+        // Hash the Salesforce App Attestation ECA Plug-In challenge.
         val salesforceAppAttestationChallengeHashByteArray = MessageDigest.getInstance("SHA-256")
             .digest(appAttestationChallenge.toByteArray(UTF_8))
         val salesforceAppAttestationChallengeHashHexString = salesforceAppAttestationChallengeHashByteArray.joinToString("") { "%02x".format(it) }
@@ -258,16 +259,15 @@ class AppAttestationClient(
      * SDK.
      *
      * TODO: Remove method when no longer referenced by Java. ECJ20260420
-     * @param appAttestationChallenge The Salesforce Mobile App Attestation
-     * External Client App (ECA) Plug-In "Challenge" to use
+     * @param appAttestationChallenge The Salesforce App Attestation ECA Plug-In
+     * challenge to use
      */
     fun createAppAttestationBlocking(appAttestationChallenge: String) = runBlocking {
         createAppAttestation(appAttestationChallenge)
     }
 
     /**
-     * Fetches a new "Challenge" from the Salesforce App Attestation External
-     * Client App (ECA) Plug-In.
+     * Fetches a new Salesforce App Attestation ECA Plug-In challenge.
      *
      * @return The Salesforce App Attestation ECA Plug-In challenge, or null if
      * App Attestation is disabled (apiHostName is null) or the remote access
@@ -276,7 +276,11 @@ class AppAttestationClient(
      * @throws org.json.JSONException if the response cannot be parsed
      */
     internal suspend fun fetchMobileAppAttestationChallenge(): String? {
-        // Create the Salesforce App Attestation Challenge API client and fetch a new challenge.
+
+        /*
+         * Create the Salesforce App Attestation ECA Plug-In challenge API
+         * client and fetch a new challenge.
+         */
         val apiHost = apiHostName ?: return null
         val appAttestationChallengeApiClient = AppAttestationChallengeApiClient(
             apiHostName = apiHost,
@@ -289,9 +293,10 @@ class AppAttestationClient(
     }
 
     /**
-     * Synchronously fetches a Salesforce Challenge using [server]'s hostname
-     * and the OAuth [clientId]. Returns null when the server is ineligible for
-     * App Attestation or the OAuth client ID is absent or blank.
+     * Synchronously fetches a Salesforce App Attestation ECA Plug-In challenge
+     * using [server]'s hostname and the OAuth [clientId]. Returns null when the
+     * server is ineligible for App Attestation or the OAuth client ID is absent
+     * or blank.
      */
     internal fun fetchChallengeForTokenBlocking(server: URI, clientId: String?): String? {
         if (!isOAuthTokenServerEligibleForAppAttestation(server) || clientId.isNullOrBlank()) return null
@@ -323,14 +328,14 @@ class AppAttestationClient(
     }
 
     /**
-     * Fetches a new "Challenge" from the Salesforce App Attestation External
-     * Client App (ECA) Plug-In.
+     * Fetches a new Salesforce App Attestation ECA Plug-In challenge.
      *
      * This method is not intended for public use outside of Salesforce Mobile
      * SDK.
      *
-     * @return The Salesforce Challenge, or null if the Salesforce App
-     * Attestation API hostname or OAuth client ID is unavailable.
+     * @return The Salesforce App Attestation ECA Plug-In challenge, or null if
+     * the Salesforce App Attestation API hostname or OAuth client ID is
+     * unavailable.
      * @throws java.io.IOException if the network request fails
      * @throws org.json.JSONException if the response cannot be parsed
      */
@@ -341,9 +346,9 @@ class AppAttestationClient(
 
 /**
  * A Salesforce OAuth 2.0 authorization "attestation" parameter.
- * @param attestationId The attestation id used when creating the Salesforce
- * Mobile App Attestation API Challenge.  This is intended to be the
- * Salesforce Mobile SDK device id
+ * @param attestationId The attestation id used to request the Salesforce App
+ * Attestation ECA Plug-In challenge.  This is intended to be the Salesforce
+ * Mobile SDK device id
  * @param attestationData The token provided by the Google Play Integrity API
  */
 @Serializable

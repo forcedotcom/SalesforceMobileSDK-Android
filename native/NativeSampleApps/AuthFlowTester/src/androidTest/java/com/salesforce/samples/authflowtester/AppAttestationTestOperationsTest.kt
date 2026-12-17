@@ -247,8 +247,8 @@ class AppAttestationTestOperationsTest {
     }
 
     /**
-     * Verifies app-owned skip, Challenge-input and parameter policies as policy
-     * transformations.
+     * Verifies app-owned skip, Salesforce App Attestation ECA Plug-In challenge
+     * input and parameter policies as policy transformations.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -286,8 +286,8 @@ class AppAttestationTestOperationsTest {
     }
 
     /**
-     * Verifies report separation and exclusion of raw owner, Challenge and
-     * Attestation payloads.
+     * Verifies report separation and exclusion of raw owner, Salesforce App
+     * Attestation ECA Plug-In challenge and Attestation payloads.
      *
      * This is for test purposes only and not intended for production use.
      */

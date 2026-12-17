@@ -329,12 +329,12 @@ open class SalesforceSDKManager protected constructor(
      * true without a Google Cloud Project ID leaves App Attestation disabled
      * and logs a warning.
      *
-     * Assigning false prevents new Salesforce Challenge requests, Google Play
-     * Integrity Token requests and App Attestation generation. It removes App
-     * Attestation's requirement to select OAuth web-server flow. Independent
-     * browser and OAuth flow settings stay unchanged. Assigning false does not
-     * cancel an in-flight OAuth token operation or discard an existing Google
-     * Play Integrity Token Provider.
+     * Assigning false prevents new Salesforce App Attestation ECA Plug-In
+     * challenge requests, Google Play Integrity Token requests and App
+     * Attestation generation. It removes App Attestation's requirement to
+     * select OAuth web-server flow. Independent browser and OAuth flow settings
+     * stay unchanged. Assigning false does not cancel an in-flight OAuth token
+     * operation or discard an existing Google Play Integrity Token Provider.
      *
      * Changing this property does not construct or replace the shared App
      * Attestation client, change the Google Cloud Project ID, or start or wait
@@ -381,11 +381,11 @@ open class SalesforceSDKManager protected constructor(
     }
 
     /**
-     * Creates the Salesforce App Attestation ECA Plugin Client for the selected
-     * Google Cloud Project ID.  When using Salesforce App Attestation, this
-     * value must match the linked Google Cloud Project ID for the app in Google
-     * Play Console's Play Integrity API and provided to the Salesforce App
-     * Attestation External Client App Plugin.
+     * Creates the Salesforce App Attestation External Client App (ECA) Plugin
+     * Client for the selected Google Cloud Project ID.  When using Salesforce
+     * App Attestation, this value must match the linked Google Cloud Project ID
+     * for the app in Google Play Console's Play Integrity API and provided to
+     * the Salesforce App Attestation ECA Plugin.
      *
      * @param googleCloudProjectId The Google Cloud Project ID or null to
      * disable Salesforce App Attestation

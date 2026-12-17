@@ -98,10 +98,11 @@ internal object AppAttestationContext {
 
     /**
      * Generates App Attestation using [enabled], [server] and [clientId].
-     * Returns null when App Attestation is disabled, the server or client ID
-     * is ineligible, or Challenge/Attestation generation returns null.
-     * Propagates generation exceptions and restores the previous observation
-     * context on return or exception.
+     * Returns null when App Attestation is disabled, the server or client ID is
+     * ineligible, or Salesforce App Attestation ECA Plug-In challenge
+     * acquisition or App Attestation generation returns null. Propagates
+     * generation exceptions and restores the previous observation context on
+     * return or exception.
      *
      * [testOperation] supplies optional test callbacks for observing or
      * modifying App Attestation stages. Null uses ordinary App Attestation
@@ -126,21 +127,33 @@ internal object AppAttestationContext {
             testOperation?.onEvent(UNSUPPORTED_SERVER)
             return null
         }
-        // Test support: bind callbacks during Challenge and Token generation.
+
+        /*
+         * Test support: bind Salesforce App Attestation ECA Plug-In challenge
+         * and Google Play Integrity Token observations.
+         */
         val previousTestOperation = appAttestationTestBindOperation(testOperation)
         try {
             val client = manager.appAttestationClient ?: run {
                 testOperation?.onEvent(CLIENT_UNAVAILABLE)
                 return null
             }
-            // Test support: optionally skip Salesforce Challenge acquisition.
+
+            /*
+             * Test support: optionally skip Salesforce App Attestation ECA
+             * Plug-In challenge acquisition.
+             */
             if (testOperation?.beforeChallenge() == false) return null
             testOperation?.onEvent(GENERATION_STARTED)
             val challenge = client.fetchChallengeForTokenBlocking(server, clientId) ?: run {
                 testOperation?.onEvent(CHALLENGE_UNAVAILABLE)
                 return null
             }
-            // Test support: optionally replace the Challenge input.
+
+            /*
+             * Test support: optionally replace the Salesforce App Attestation
+             * ECA Plug-In challenge input.
+             */
             val input = if (testOperation == null) challenge
             else testOperation.challengeInput(challenge) ?: return null
             val attestation = client.createAppAttestationBlocking(input)

@@ -1667,9 +1667,9 @@ class NativeLoginManagerTest {
      * [SalesforceSDKManager.appAttestationClientIfEnabled] stubbed to return a
      * controlled App Attestation client.
      *
-     * The controlled App Attestation client returns a synthetic Salesforce
-     * Challenge and [attestation]. Preserves the original SDK singleton's other
-     * behavior.
+     * The controlled App Attestation client returns a synthetic Salesforce App
+     * Attestation ECA Plug-In challenge and [attestation]. Preserves the
+     * original SDK singleton's other behavior.
      *
      * This is for test purposes only and not intended for production use.
      */

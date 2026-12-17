@@ -474,8 +474,8 @@ internal class AppAttestationTestOperation(
     @Volatile private var injected = false
 
     /**
-     * Salesforce Challenge HTTP requests observed during this OAuth token
-     * operation.
+     * Salesforce App Attestation ECA Plug-In challenge HTTP requests observed
+     * during this OAuth token operation.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -536,7 +536,9 @@ internal class AppAttestationTestOperation(
     @Volatile private var result = "pending"
 
     /**
-     * Returns false and records the selected Challenge-skipping test fault.
+     * Returns false and records simulated skipping of the Salesforce App
+     * Attestation ECA Plug-In challenge for the selected skip fault. Otherwise
+     * returns true.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -548,8 +550,10 @@ internal class AppAttestationTestOperation(
     }
 
     /**
-     * Applies the selected unavailable-token or changed-Challenge-input fault
-     * to [challenge]. Returns null for simulated local provider unavailability.
+     * Applies the selected test fault to the Salesforce App Attestation ECA
+     * Plug-In challenge [challenge]. Returns null for simulated local provider
+     * unavailability, changes the input for a hash-mismatch fault, or returns
+     * [challenge] unchanged for other selections.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -645,7 +649,8 @@ internal class AppAttestationTestOperation(
     }
 
     /**
-     * Increments the observed Salesforce Challenge HTTP request count.
+     * Increments the observed Salesforce App Attestation ECA Plug-In challenge
+     * HTTP request count.
      *
      * This is for test purposes only and not intended for production use.
      */

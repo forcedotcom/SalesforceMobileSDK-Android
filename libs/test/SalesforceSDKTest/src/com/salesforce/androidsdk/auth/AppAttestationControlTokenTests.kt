@@ -120,7 +120,7 @@ class AppAttestationControlTokenTests {
     private lateinit var integrity: StandardIntegrityManager
 
     /**
-     * Controlled Salesforce Challenge transport.
+     * Controlled Salesforce App Attestation ECA Plug-In challenge transport.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -177,8 +177,8 @@ class AppAttestationControlTokenTests {
     private var responseForRequest: (Request) -> Response = { successResponse(it) }
 
     /**
-     * Creates controlled provider/Challenge/OAuth dependencies and installs
-     * recording SDK callbacks.
+     * Creates controlled Salesforce App Attestation ECA Plug-In challenge,
+     * provider and OAuth dependencies and installs recording SDK callbacks.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -229,8 +229,9 @@ class AppAttestationControlTokenTests {
     }
 
     /**
-     * Verifies actual Challenge/Integrity Token generation, OAuth transport and
-     * parsed-result/finalization callbacks.
+     * Verifies Salesforce App Attestation ECA Plug-In challenge acquisition,
+     * Integrity Token generation and OAuth transport with parsed-result and
+     * finalization callbacks.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -261,8 +262,9 @@ class AppAttestationControlTokenTests {
     }
 
     /**
-     * Verifies that the captured disabled setting skips client, Challenge and
-     * provider work while ordinary OAuth continues.
+     * Verifies captured appAttestationEnabled=false skips the App Attestation
+     * client, Salesforce App Attestation ECA Plug-In challenge acquisition and
+     * Google Play Integrity work while ordinary OAuth continues.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -291,8 +293,8 @@ class AppAttestationControlTokenTests {
     }
 
     /**
-     * Verifies Challenge-acquisition interception before Challenge HTTP or
-     * provider work.
+     * Verifies interception of Salesforce App Attestation ECA Plug-In challenge
+     * acquisition before HTTP or provider work.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -305,8 +307,8 @@ class AppAttestationControlTokenTests {
     }
 
     /**
-     * Verifies that the provider hashes the callback-supplied Challenge after
-     * real Challenge acquisition.
+     * Verifies that the provider hashes the callback-supplied Salesforce App
+     * Attestation ECA Plug-In challenge after its acquisition.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -320,8 +322,8 @@ class AppAttestationControlTokenTests {
     }
 
     /**
-     * Verifies the nullable Challenge-input hook without inventing an OAuth
-     * error response.
+     * Verifies the nullable Salesforce App Attestation ECA Plug-In challenge
+     * input hook without inventing an OAuth error response.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -506,8 +508,9 @@ class AppAttestationControlTokenTests {
     }
 
     /**
-     * Verifies Challenge transport failure aborts OAuth and restores the outer
-     * App Attestation observation binding with one finalization.
+     * Verifies Salesforce App Attestation ECA Plug-In challenge transport
+     * failure aborts OAuth and restores the outer App Attestation observation
+     * binding with one finalization.
      *
      * This is for test purposes only and not intended for production use.
      */

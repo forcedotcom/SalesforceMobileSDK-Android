@@ -132,14 +132,16 @@ internal class RecordingAppAttestationOperation(
     val requests = CopyOnWriteArrayList<Request>()
 
     /**
-     * Controls whether Challenge acquisition proceeds.
+     * Controls whether Salesforce App Attestation ECA Plug-In challenge
+     * acquisition proceeds.
      *
      * This is for test purposes only and not intended for production use.
      */
     var allowChallenge = true
 
     /**
-     * Controlled Challenge input transformation.
+     * Controlled Salesforce App Attestation ECA Plug-In challenge input
+     * transformation.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -176,14 +178,16 @@ internal class RecordingAppAttestationOperation(
         private set
 
     /**
-     * Supplies the configured Challenge-acquisition decision.
+     * Supplies the configured Salesforce App Attestation ECA Plug-In challenge
+     * acquisition decision.
      *
      * This is for test purposes only and not intended for production use.
      */
     override fun beforeChallenge(): Boolean = allowChallenge
 
     /**
-     * Applies the controlled Challenge transformation.
+     * Applies the controlled Salesforce App Attestation ECA Plug-In challenge
+     * transformation.
      *
      * This is for test purposes only and not intended for production use.
      */
