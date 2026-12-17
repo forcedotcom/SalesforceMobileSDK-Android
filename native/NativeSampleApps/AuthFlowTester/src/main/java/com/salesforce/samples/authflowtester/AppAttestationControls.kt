@@ -96,6 +96,9 @@ import com.salesforce.samples.authflowtester.R.string.sf__aa_terminal
 import com.salesforce.samples.authflowtester.R.string.sf__aa_title
 import com.salesforce.samples.authflowtester.R.string.sf__aa_update_report
 import com.salesforce.samples.authflowtester.R.string.sf__aa_variant
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import org.json.JSONObject
 import java.io.FileNotFoundException
 import java.lang.Class.forName
@@ -274,9 +277,24 @@ internal object AppAttestationControls {
         val config = try {
             context.assets.open("app_attestation_config.json").bufferedReader().use { it.readText() }
         } catch (_: FileNotFoundException) { return null }
-        val number = JSONObject(config)["googleCloudProjectNumber"]
-        require(number is Number && number.toLong() > 0 && (number.toDouble() == number.toLong().toDouble()))
-        return number.toLong().also { projectConfigured = true }
+        return parseProject(config).also { projectConfigured = true }
+    }
+
+    /**
+     * Parses a positive integral Google Cloud Project ID without rounding the
+     * numeric JSON value. Rejects strings, fractions and values outside the
+     * positive Long range.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    fun parseProject(config: String): Long {
+        val number = Json.parseToJsonElement(config).jsonObject["googleCloudProjectNumber"]
+        require(number is JsonPrimitive && !number.isString) {
+            "App Attestation requires a numeric Google Cloud Project ID"
+        }
+        val project = number.content.toBigDecimal().longValueExact()
+        require(project > 0) { "App Attestation requires a positive Google Cloud Project ID" }
+        return project
     }
 
     /**

@@ -10,7 +10,7 @@ Supply `app_attestation_config.json` in the existing `shared/test` asset input b
 {"googleCloudProjectNumber": 123456789}
 ```
 
-The example is synthetic. Use the fixture owner's Google Cloud Project ID for an actual run. The loader rejects JSON strings, fractional numbers and nonpositive numbers. Without the asset file, AuthFlowTester uses the SDK initializer without a Google Cloud Project ID and App Attestation is disabled. AuthFlowTester retains the SDK manager singleton and its shared App Attestation client. Changing the Google Cloud Project ID requires a newly initialized app process; repeated SDK initializer calls and changes to `appAttestationEnabled` retain the original Google Cloud Project ID.
+The example is synthetic. Use the fixture owner's Google Cloud Project ID for an actual run. The loader preserves numeric JSON precision and rejects strings, fractional numbers, nonpositive numbers and values outside the positive Long range. Without the asset file, AuthFlowTester uses the SDK initializer without a Google Cloud Project ID and App Attestation is disabled. AuthFlowTester retains the SDK manager singleton and its shared App Attestation client. Changing the Google Cloud Project ID requires a newly initialized app process; repeated SDK initializer calls and changes to `appAttestationEnabled` retain the original Google Cloud Project ID.
 
 The consumer API is `SalesforceSDKManager.appAttestationEnabled` in Kotlin (`getAppAttestationEnabled()` / `setAppAttestationEnabled(boolean)` in Java). The default is true when a Google Cloud Project ID is configured for App Attestation, otherwise false. Assigning true without a Google Cloud Project ID leaves `appAttestationEnabled` false and logs a configuration warning.
 
