@@ -43,8 +43,11 @@ import com.salesforce.samples.authflowtester.AppAttestationTestOperations.reset
 import com.salesforce.samples.authflowtester.AppAttestationTestOperations.snapshot
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
+import okhttp3.Protocol.HTTP_1_1
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.Response.Builder
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -52,11 +55,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.IOException
 import java.lang.Boolean.TYPE
 import java.lang.Class.forName
 import java.net.URI
@@ -333,6 +338,8 @@ class AppAttestationTestOperationsTest {
                 val report = latestReport()
                 assertEquals("preparation_aborted", report.getString("preparation"))
                 assertEquals("failed_before_token_result", report.getString("tokenResult"))
+                assertEquals("not_received", report.getString("resultOrigin"))
+                assertEquals(0, report.getInt("physicalTokenRequests"))
                 assertEquals(1, report.getInt("tokenBuilderCompletions"))
                 callback(operation, "onEvent", events.getValue("INTEGRITY_TASK_CALLBACK_RECEIVED"))
                 assertEquals("preparation_aborted", latestReport().getString("preparation"))
@@ -603,6 +610,99 @@ class AppAttestationTestOperationsTest {
     }
 
     /**
+     * Verifies an HTTP exception has no parsed OAuth result origin.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenHttpFailure_whenSdkRequestsToken_thenNoResultOriginIsReported() {
+        val manager = getInstance()
+        val enabled = manager.appAttestationEnabled
+        val failure = IOException("synthetic-token-transport-failure")
+        val client = OkHttpClient.Builder().addInterceptor { throw failure }.build()
+        val http = object : HttpAccess(null, null) {
+
+            /**
+             * HTTP client that fails before any socket access.
+             *
+             * This is for test purposes only and not intended for production
+             * use.
+             */
+            override fun getOkHttpClient() = client
+        }
+        try {
+            manager.appAttestationEnabled = false
+            withInstalledAdapter {
+                for (grant in listOf("authorization_code", "refresh_token")) {
+                    assertSame(failure, assertThrows(IOException::class.java) {
+                        makeTokenEndpointRequest(http, URI("https://token.example"),
+                            FormBody.Builder().add("grant_type", grant),
+                            manager, "synthetic-owner", "Bearer")
+                    })
+                    val report = latestReport()
+                    assertEquals("not_received", report.getString("resultOrigin"))
+                    assertEquals("failed_before_token_result", report.getString("tokenResult"))
+                    assertEquals(1, report.getInt("physicalTokenRequests"))
+                    assertEquals(0, report.getInt("simulatedResponses"))
+                }
+            }
+        } finally {
+            manager.appAttestationEnabled = enabled
+        }
+    }
+
+    /**
+     * Verifies parsed OAuth success and error retain SDK transport provenance.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenHttpResponse_whenSdkParsesToken_thenTransportOriginIsReported() {
+        val manager = getInstance()
+        val enabled = manager.appAttestationEnabled
+        try {
+            manager.appAttestationEnabled = false
+            withInstalledAdapter {
+                for (code in listOf(200, 400)) {
+                    val responseBody = if (code == 200) {
+                        """{"access_token":"synthetic-token","instance_url":"https://instance.example","id":"https://identity.example/id/synthetic-org/synthetic-user"}"""
+                    } else {
+                        """{"error":"invalid_grant","error_description":"synthetic-error"}"""
+                    }
+                    val client = OkHttpClient.Builder().addInterceptor { chain ->
+                        Builder().request(chain.request()).protocol(HTTP_1_1)
+                            .code(code).message("Synthetic transport fixture")
+                            .body(responseBody.toResponseBody()).build()
+                    }.build()
+                    val http = object : HttpAccess(null, null) {
+
+                        /**
+                         * HTTP client returning a controlled OAuth response.
+                         *
+                         * This is for test purposes only and not intended for
+                         * production use.
+                         */
+                        override fun getOkHttpClient() = client
+                    }
+                    val request = {
+                        makeTokenEndpointRequest(http, URI("https://token.example"),
+                            FormBody.Builder().add("grant_type", "refresh_token"),
+                            manager, "synthetic-owner", "Bearer")
+                    }
+                    if (code == 200) assertEquals("synthetic-token", request().authToken)
+                    else assertThrows(OAuthFailedException::class.java) { request() }
+                    val report = latestReport()
+                    assertEquals("sdk_transport", report.getString("resultOrigin"))
+                    assertEquals(if (code == 200) "success" else "INVALID_GRANT",
+                        report.getString("tokenResult"))
+                    assertEquals(1, report.getInt("physicalTokenRequests"))
+                    assertEquals(0, report.getInt("simulatedResponses"))
+                }
+            }
+        } finally {
+            manager.appAttestationEnabled = enabled
+        }
+    }
+
+    /**
      * Verifies actual SDK OAuth error parsing and app-adapter finalization for
      * disabled App Attestation, with transport access prohibited.
      *
@@ -635,6 +735,7 @@ class AppAttestationTestOperationsTest {
                     assertEquals("app_attest_failed", failure.tokenErrorResponse.error)
                     assertEquals(APP_ATTESTATION_FAILED, failure.tokenErrorResponse.errorCode)
                     assertEquals(400, failure.httpStatusCode)
+                    assertEquals("injected_oauth_response", latestReport().getString("resultOrigin"))
                     val report = latestReport()
                     assertEquals(phase, report.getString("phase"))
                     assertFalse(report.getBoolean("enabled"))

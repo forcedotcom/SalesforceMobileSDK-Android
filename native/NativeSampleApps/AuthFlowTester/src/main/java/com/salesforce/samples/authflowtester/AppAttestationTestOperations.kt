@@ -685,17 +685,24 @@ internal class AppAttestationTestOperation(
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Synchronized fun report(): JSONObject = JSONObject()
-        .put("operation", id).put("phase", phase).put("owner", owner).put("enabled", enabled)
-        .put("choice", choice).put("consumed", selectedChoice != "normal")
-        .put("injected", injected)
-        .put("preparation", preparation).put("parameterPresent", parameterPresent)
-        .put("challengeRequests", challengeRequests)
-        .put("providerPreparations", providerPreparations)
-        .put("providerRequests", providerRequests).put("providerCallbacks", providerCallbacks)
-        .put("physicalTokenRequests", physicalRequests)
-        .put("simulatedResponses", simulatedResponses)
-        .put("resultOrigin", if (simulatedResponses > 0) "injected_oauth_response" else "sdk_transport")
-        .put("tokenBuilderCompletions", completions).put("tokenResult", result)
-        .put("observed", true)
+    @Synchronized fun report(): JSONObject {
+        val tokenOutcome = result
+        return JSONObject()
+            .put("operation", id).put("phase", phase).put("owner", owner).put("enabled", enabled)
+            .put("choice", choice).put("consumed", selectedChoice != "normal")
+            .put("injected", injected)
+            .put("preparation", preparation).put("parameterPresent", parameterPresent)
+            .put("challengeRequests", challengeRequests)
+            .put("providerPreparations", providerPreparations)
+            .put("providerRequests", providerRequests).put("providerCallbacks", providerCallbacks)
+            .put("physicalTokenRequests", physicalRequests)
+            .put("simulatedResponses", simulatedResponses)
+            .put("resultOrigin", when {
+                tokenOutcome == "pending" || tokenOutcome == "failed_before_token_result" -> "not_received"
+                simulatedResponses > 0 -> "injected_oauth_response"
+                else -> "sdk_transport"
+            })
+            .put("tokenBuilderCompletions", completions).put("tokenResult", tokenOutcome)
+            .put("observed", true)
+    }
 }
