@@ -90,6 +90,8 @@ public class HttpAccess {
     // Whether the bundled provider is also installed process-wide (see setBundledConscryptProcessWide).
     private static volatile boolean bundledConscryptProcessWide = true;
 
+    private static final String CONSCRYPT_PROVIDER_NAME = "Conscrypt";
+
     // Bundled Conscrypt provider; created lazily.
     private static Provider conscryptProvider;
 
@@ -117,7 +119,7 @@ public class HttpAccess {
      *
      * @param enabled False to opt out of the bundled Conscrypt provider.
      */
-    public static void setBundledConscryptEnabled(boolean enabled) {
+    public static synchronized void setBundledConscryptEnabled(boolean enabled) {
         bundledConscryptEnabled = enabled;
         if (!enabled) {
             bundledConscryptInUse = false;
@@ -126,10 +128,22 @@ public class HttpAccess {
     }
 
     /**
-     * @return True if MSDK's OkHttp clients use the bundled Conscrypt provider.
+     * Returns the configured setting, not the actual state: it can be true before the SDK is
+     * initialized or after the bundled provider failed to initialize (clients then use the
+     * device's provider), and false while already cached clients still use the bundled provider.
+     *
+     * @return True if the app has not opted out of the bundled Conscrypt provider.
      */
     public static boolean isBundledConscryptEnabled() {
         return bundledConscryptEnabled;
+    }
+
+    /**
+     * @return True if the last client builder was configured with the bundled provider.
+     */
+    @VisibleForTesting
+    static boolean isBundledConscryptInUse() {
+        return bundledConscryptInUse;
     }
 
     /**
@@ -151,7 +165,7 @@ public class HttpAccess {
      *
      * @param processWide False to keep the bundled provider limited to MSDK's clients.
      */
-    public static void setBundledConscryptProcessWide(boolean processWide) {
+    public static synchronized void setBundledConscryptProcessWide(boolean processWide) {
         bundledConscryptProcessWide = processWide;
         updateProcessWideProvider();
     }
@@ -172,6 +186,8 @@ public class HttpAccess {
             if (bundledConscryptEnabled && bundledConscryptProcessWide) {
                 final Provider provider = getConscryptProvider();
                 if (Security.getProvider(provider.getName()) == null) {
+                    // Validate that the provider works before promoting it for the whole process.
+                    createConscryptSocketFactory(defaultTrustManager());
                     Security.insertProviderAt(provider, 1);
                 }
             } else if (conscryptProvider != null
@@ -190,7 +206,7 @@ public class HttpAccess {
      * Does nothing until {@link SalesforceSDKManager} is initialized; the flags are registered
      * by the next call after that (HttpAccess initialization or client creation).
      */
-    private static void updateFeatureFlags() {
+    private static synchronized void updateFeatureFlags() {
         if (!SalesforceSDKManager.hasInstance()) {
             return;
         }
@@ -281,8 +297,11 @@ public class HttpAccess {
                 .readTimeout(READ_TIMEOUT, TimeUnit.SECONDS)
                 .addNetworkInterceptor(new UserAgentInterceptor());
         if (bundledConscryptEnabled) {
-            updateProcessWideProvider();
             applyBundledConscrypt(builder);
+            updateProcessWideProvider();
+        } else {
+            // Corrects the feature flags if a builder in flight published them before the opt-out.
+            updateFeatureFlags();
         }
         return builder;
     }
@@ -291,7 +310,13 @@ public class HttpAccess {
      * Configures the builder to use the bundled Conscrypt provider, keeping the platform's
      * default trust manager. Leaves the builder unchanged if initialization fails.
      */
-    private static void applyBundledConscrypt(OkHttpClient.Builder builder) {
+    private static synchronized void applyBundledConscrypt(OkHttpClient.Builder builder) {
+        // Re-checked under the lock so that an opt-out cannot be overtaken by a builder in flight.
+        if (!bundledConscryptEnabled) {
+            bundledConscryptInUse = false;
+            updateFeatureFlags();
+            return;
+        }
         try {
             final X509TrustManager trustManager = defaultTrustManager();
             builder.sslSocketFactory(createConscryptSocketFactory(trustManager), trustManager);
@@ -299,8 +324,30 @@ public class HttpAccess {
         } catch (Exception | LinkageError e) {
             bundledConscryptInUse = false;
             SalesforceSDKLogger.w(TAG, "Bundled Conscrypt unavailable, using the device TLS provider", e);
+            applyDeviceTls(builder);
         }
         updateFeatureFlags();
+    }
+
+    /**
+     * Configures the builder explicitly with a TLS provider other than Conscrypt, so that the
+     * fallback does not depend on the process-wide provider order (the bundled provider may
+     * already be installed at position 1). Leaves the builder unchanged if that fails.
+     */
+    private static void applyDeviceTls(OkHttpClient.Builder builder) {
+        try {
+            final X509TrustManager trustManager = defaultTrustManager();
+            for (final Provider provider : Security.getProviders("SSLContext.TLS")) {
+                if (!CONSCRYPT_PROVIDER_NAME.equals(provider.getName())) {
+                    final SSLContext sslContext = SSLContext.getInstance("TLS", provider);
+                    sslContext.init(null, new TrustManager[]{trustManager}, null);
+                    builder.sslSocketFactory(sslContext.getSocketFactory(), trustManager);
+                    return;
+                }
+            }
+        } catch (Exception e) {
+            SalesforceSDKLogger.w(TAG, "Could not configure the device TLS provider explicitly", e);
+        }
     }
 
     /**
@@ -314,7 +361,8 @@ public class HttpAccess {
         return sslContext.getSocketFactory();
     }
 
-    private static synchronized Provider getConscryptProvider() {
+    @VisibleForTesting
+    static synchronized Provider getConscryptProvider() {
         if (conscryptProvider == null) {
             conscryptProvider = Conscrypt.newProvider();
         }
@@ -325,7 +373,22 @@ public class HttpAccess {
      * @return The platform's default trust manager (system and user CAs, network security configuration).
      */
     private static X509TrustManager defaultTrustManager() throws Exception {
-        final TrustManagerFactory factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        // Looked up from the first provider that is not Conscrypt: the bundled provider may be at
+        // position 1 and its trust manager need not honor the app's network security configuration.
+        final String algorithm = TrustManagerFactory.getDefaultAlgorithm();
+        TrustManagerFactory factory = null;
+        final Provider[] providers = Security.getProviders("TrustManagerFactory." + algorithm);
+        if (providers != null) {
+            for (final Provider provider : providers) {
+                if (!CONSCRYPT_PROVIDER_NAME.equals(provider.getName())) {
+                    factory = TrustManagerFactory.getInstance(algorithm, provider);
+                    break;
+                }
+            }
+        }
+        if (factory == null) {
+            factory = TrustManagerFactory.getInstance(algorithm);
+        }
         factory.init((KeyStore) null);
         for (final TrustManager trustManager : factory.getTrustManagers()) {
             if (trustManager instanceof X509TrustManager) {
