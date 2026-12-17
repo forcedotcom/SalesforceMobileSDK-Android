@@ -147,7 +147,7 @@ fun deleteSync(name: String?)
 
 `createLocal`, `updateLocal` and `deleteLocal` write a record in a record soup and append one entry to the sync-up change queue, in a single SmartStore transaction: both writes happen or neither does.
 
-Behavior of the queue (replay, error policy, ordering, upserts, remapping, 404 handling, sync-down consistency) is described in docs/mobilesync/sync-up-change-queue.md of the SalesforceMobileSDK-Workspace repo. This section covers the Android API.
+This section covers the Android API and the behavior of the queue.
 
 #### The queue soup
 
@@ -244,9 +244,20 @@ Android-specific behavior:
 - Only one queue replay runs at a time per store (a lock held for the whole run, taken before the queue is read), so two sync managers on the same store never send the same entry twice.
 - Flagged records without a queue entry are never touched.
 
+#### Temp-id remapping
+
+When a `CREATE` of local id `L` returns server id `S`, one transaction (together with removing the replayed entry):
+
+1. Rewrites the record in place by soup entry id (`Id` = `S`, flags cleared). If a row with `Id` = `S` already exists (an upsert onto a stored record, or a sync down got there first), that duplicate row is removed: no second row is created.
+2. Replaces `recordId` = `L` by `S` in the entries of **the same soup** only (pending and parked).
+3. In entries of **any soup**, replaces `parentRef` and the **top-level** `changes` values that are exactly `L` (a lookup field to the new record). Nested values and substrings are not touched. Matching uses decoded values, so ids that need JSON escaping are remapped too.
+4. Sets `plainCreate` on a pending `CREATE` whose external id field held exactly `L`, so it stays a plain `POST` and is not turned into an upsert on `S`. After a 404 re-create the replaced id is an old server id, which stays a valid upsert key.
+
+The 15- and 18-character forms of a server id are one record. The `(soupName, localId) -> serverId` map of the run is applied to later requests of the same run; it is not persisted, because the rewrite above already persisted every completed `CREATE`. Local ids are unique store-wide, because references are rewritten across soups: `createLocal` rejects a caller-supplied id already used by a record or an entry of another soup.
+
 #### Parked entries
 
-A parked entry has `status` `PARKED` and is never replayed (rules in the shared doc).
+A parked entry has `status` `PARKED` and is never replayed or counted in `totalSize`. Its dependants (later entries of the same record, entries that refer to it, upserts on the same external id) are parked with it.
 
 - There is no public inspection, unpark or discard API yet. Query the queue soup with SmartStore, for example:
 
@@ -276,7 +287,17 @@ Android-specific:
 - Lookup fields in the record-soup copies of later, still-unsent records keep the local id. Their queue entries are remapped (that is what is sent) and the copies heal on the next sync down. Tracked as W-25080581 (iOS) and W-25080584 (Android).
 - A sync-down save whose SmartStore write returns `null` without an exception rolls back and fails the sync down (records and entries unchanged).
 
-Shared with iOS (details in the shared doc): `createFieldlist` / `updateFieldlist` ignored; `mergeMode` and `fieldlist` read only for the 404 re-create; no conflict check; re-create after a 404 is a plain `POST` and can duplicate; a plain CREATE can be duplicated after a lost response (use a Unique External Id field to avoid it); in-flight race with sync down; stale entry after a crash; no unpark or inspection API; not covered yet: a write API that populates `parentRef`, per-field conflicts, batching, coalescing, `type: "queue"` in the JSON sync config, Cordova / React Native bridges.
+Behavior shared with iOS:
+
+- `createFieldlist` / `updateFieldlist` are ignored; `mergeMode` and `fieldlist` are read only by the 404 re-create; there is no conflict check yet.
+- A plain `CREATE` or a 404 re-create is a `POST`: if the server commits it but the answer or the local commit is lost, a retry creates a second record. Set `externalIdFieldName` to a **Unique** External Id field with a stable value to make the CREATE an upsert.
+- **In-flight race:** if a sync down saves a record while the replay is already sending an entry of that record, the entry's row is dropped but the request may already be on the wire. The server then holds the local edit, and the next sync down brings it back.
+- **Interrupted `CREATE`:** a `CREATE` whose answer was lost is not dropped by sync down (its local id is never a server id) and is sent again on the next run.
+- **Cross-soup copies:** copies of the same server id in other soups are not rewritten by the 404 re-create; under `OVERWRITE` each gets its own re-create, which can create a duplicate.
+- **`OVERWRITE` window:** an edit made between the page snapshot and its save is overwritten and its entries are dropped (the server wins, by design).
+- **Crash between a send and its commit:** a crash after a successful send leaves the entry, which is replayed on the next run.
+- There is no unpark, retry or discard API yet.
+- Not covered yet: a write API that populates `parentRef`, per-field conflicts, batching, coalescing, `type: "queue"` in the JSON sync config, Cordova / React Native bridges.
 
 ### Callbacks
 
