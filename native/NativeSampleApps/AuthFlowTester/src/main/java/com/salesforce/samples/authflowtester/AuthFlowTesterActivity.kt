@@ -371,11 +371,6 @@ class AuthFlowTesterActivity : SalesforceActivity() {
                 verticalArrangement = Arrangement.Top,
             ) {
                 Spacer(Modifier.height(innerPadding.calculateTopPadding()))
-                Button(onClick = {
-                    startActivity(Intent(this@AuthFlowTesterActivity, AppAttestationControlsActivity::class.java))
-                }, modifier = Modifier.semantics { contentDescription = OPEN }) {
-                    Text(stringResource(R.string.sf__aa_title))
-                }
                 RevokeButtonCard()
                 RequestButtonCard()
                 ConcurrentRestRequestsCard(
@@ -408,6 +403,28 @@ class AuthFlowTesterActivity : SalesforceActivity() {
                         }
                     },
                 )
+
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding((INNER_CARD_PADDING / 2).dp),
+                    shape = RoundedCornerShape(CORNER_SHAPE.dp),
+                ) {
+                    Column(modifier = Modifier.padding(PADDING.dp)) {
+                        Button(
+                            onClick = {
+                                startActivity(Intent(this@AuthFlowTesterActivity, AppAttestationControlsActivity::class.java))
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(PADDING.dp)
+                                .semantics { contentDescription = OPEN },
+                            shape = RoundedCornerShape(CORNER_SHAPE.dp),
+                        ) {
+                            Text(stringResource(R.string.sf__aa_title))
+                        }
+                    }
+                }
 
                 // Use key() to force recomposition when tokens change (UserAccount.equals only compares userId/orgId)
                 key(currentUser.value?.authToken, currentUser.value?.refreshToken) {
