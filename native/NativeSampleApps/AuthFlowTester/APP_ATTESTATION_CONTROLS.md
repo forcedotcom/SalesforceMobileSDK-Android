@@ -96,3 +96,25 @@ The SDK retains an internal `AppAttestationTestHooks.Event` enum for optional st
 Prepared adapter tests cover the complete retained callback signatures, nullable policy results, account and browser-reservation forwarding, both OAuth grants and every SDK event. A separate composition case calls the actual SDK token endpoint implementation with App Attestation disabled and a synthetic OAuth error; its HTTP accessor rejects transport access and its explicit Bearer token type avoids DPoP key lookup. Generation-policy fixtures use enabled App Attestation settings. These source cases distinguish direct app-policy transformations from SDK token-path composition; they do not qualify enabled real-provider behavior or provider preparation at app startup. Compilation and execution status are recorded separately in the local review evidence.
 
 Controlled UI integration tests connect browser fault arming through the production lifecycle callback and SDK authorization capture to actual code exchange. Selected-account refresh tests use the public SDK refresh API in both `refresh_token` and `hybrid_refresh` modes; both belong to the `refresh` control phase. Launch/reset tests retain the selected account and credentials. Lifecycle scheduling, account selection and HTTP responses are controlled, without starting a login WebView, external browser or genuine provider operation.
+
+## Release configuration verification
+
+Verify the reflection adapter against the release SDK and AuthFlowTester code, not only a debug APK. The repository's AuthFlowTester release configuration currently disables minification. For local instrumentation, select the release test target and use existing local debug signing for installation without changing release debuggability or optimization. For example, save this Gradle init script outside the source tree:
+
+```groovy
+gradle.beforeProject { project ->
+    if (project.path == ':native:NativeSampleApps:AuthFlowTester') {
+        project.plugins.withId('com.android.application') {
+            project.extensions.getByName('androidComponents').finalizeDsl { android ->
+                android.testBuildType = 'release'
+                android.buildTypes.getByName('release').signingConfig =
+                        android.signingConfigs.getByName('debug')
+            }
+        }
+    }
+}
+```
+
+Build `:native:NativeSampleApps:AuthFlowTester:assembleRelease` and `:native:NativeSampleApps:AuthFlowTester:assembleReleaseAndroidTest` with that init script. Install the APKs named by their release `output-metadata.json` files on an isolated test emulator. Omit `app_attestation_config.json` and disable network access for controlled-only checks. Run `AppAttestationProjectConfigTest`, `AppAttestationTestOperationsTest`, `AppAttestationControlIntegrationTest` and `AppAttestationControlUiTests` with AndroidJUnitRunner. These cases verify retained interface discovery, controller installation, every callback and event, report generation, runtime controls and SDK token-path composition.
+
+Record the release settings, APK hashes and individual test results. Local debug signing qualifies release code and reflection behavior; it does not qualify a Play signing identity, Google Play Integrity acceptance or genuine Salesforce authentication. If release shrinking is enabled later, repeat this verification on that configuration. Shrinker name-retention inspection alone does not establish that a packaged app runs successfully.
