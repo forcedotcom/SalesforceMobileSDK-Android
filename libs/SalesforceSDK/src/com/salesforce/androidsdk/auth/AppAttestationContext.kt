@@ -27,7 +27,7 @@
 package com.salesforce.androidsdk.auth
 
 import com.salesforce.androidsdk.app.SalesforceSDKManager
-import com.salesforce.androidsdk.auth.AppAttestationClient.Companion.supportsAppAttestationTokenServer
+import com.salesforce.androidsdk.auth.AppAttestationClient.Companion.isOAuthTokenServerEligibleForAppAttestation
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.ATTESTATION_CREATED
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.ATTESTATION_UNAVAILABLE
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.CHALLENGE_UNAVAILABLE
@@ -122,7 +122,7 @@ internal object AppAttestationContext {
             testOperation?.onEvent(DISABLED)
             return null
         }
-        if (!supportsAppAttestationTokenServer(server)) {
+        if (!isOAuthTokenServerEligibleForAppAttestation(server)) {
             testOperation?.onEvent(UNSUPPORTED_SERVER)
             return null
         }

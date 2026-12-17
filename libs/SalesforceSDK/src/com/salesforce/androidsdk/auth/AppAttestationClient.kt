@@ -294,7 +294,7 @@ class AppAttestationClient(
      * App Attestation or the OAuth client ID is absent or blank.
      */
     internal fun fetchChallengeForTokenBlocking(server: URI, clientId: String?): String? {
-        if (!supportsAppAttestationTokenServer(server) || clientId.isNullOrBlank()) return null
+        if (!isOAuthTokenServerEligibleForAppAttestation(server) || clientId.isNullOrBlank()) return null
         return AppAttestationChallengeApiClient(server.host, restClient).fetchChallenge(deviceId, clientId)
     }
 
@@ -313,7 +313,7 @@ class AppAttestationClient(
          * This method is not intended for public use outside of Salesforce
          * Mobile SDK.
          */
-        fun supportsAppAttestationTokenServer(server: URI): Boolean {
+        fun isOAuthTokenServerEligibleForAppAttestation(server: URI): Boolean {
             val host = server.host ?: return false
             val origin = "https://${host.lowercase()}"
             return server.scheme.equals("https", ignoreCase = true) &&
