@@ -60,7 +60,22 @@ The `preparation` field changes from `preparing` to `preparation_aborted` when i
 
 App Attestation test-fault selection, reservations, reset generations, account aliases, synthetic OAuth responses and JSON reports live in AuthFlowTester's `AppAttestationTestOperations`. These application classes are outside the published SalesforceSDK library. SDK `AppAttestationContext` retains the captured appAttestationEnabled value and normal generation; SDK `AppAttestationTestHooks` supplies a nullable callback controller and retained internal callback interfaces. Without an installed controller, the SDK creates no test operation record and performs no fault-map, report-counter or controls-lock work. Small callback checks and the required browser snapshot remain in the SDK.
 
-AuthFlowTester explicitly registers its controller through the retained SDK bridge using reflection proxies because it is a separate Kotlin module and cannot directly reference SDK-internal declarations. The installer accepts the controller without an application context or package-name check. Runtime callbacks use the retained interface; the SDK does not repeatedly resolve reflection classes or methods for OAuth requests. SDK tests install and restore controlled callbacks in their fixtures; there is no shared production test-access Boolean. Registration is SDK-internal and for testing only; Kotlin visibility and documentation identify intended use, while Java/reflection access remains possible. Controls remain available in non-debug AuthFlowTester builds. `@Keep` retains the SDK bridge and its callback interfaces. No additional SDK variant, publication or supported consumer bypass API is introduced.
+AuthFlowTester registers its controller through reflection proxies because it is a separate Kotlin module and cannot directly reference SDK-internal declarations. Runtime callbacks use the retained interface; the SDK does not repeatedly resolve reflection classes or methods for OAuth requests. SDK fixtures install and restore controlled callbacks. No shared production test-access Boolean is introduced.
+
+### Retained SDK test-hook boundary
+
+`AppAttestationTestHooks` is Kotlin-internal but its JVM class and members remain callable from Java and reflection. The release SDK retains the following source-declared test surface:
+
+| Declaration | Retained members |
+| --- | --- |
+| `AppAttestationTestHooks` | `appAttestationTestInstall`, `appAttestationTestReserveLogin`, `appAttestationTestBeginOperation`, `appAttestationTestBindOperation`, `appAttestationTestRestoreOperation`, `appAttestationTestCurrentOperation`, `appAttestationTestWarmupRequested` |
+| `AppAttestationTestHooks.Controller` | `reserveLogin`, `beginOperation` |
+| `AppAttestationTestHooks.Operation` | `beforeChallenge`, `challengeInput`, `attestationParameter`, `tokenResponse`, `onEvent`, `onTokenResult`, `onFinished` |
+| `AppAttestationTestHooks.Event` | `DISABLED`, `UNSUPPORTED_SERVER`, `CLIENT_UNAVAILABLE`, `GENERATION_STARTED`, `CHALLENGE_UNAVAILABLE`, `ATTESTATION_UNAVAILABLE`, `ATTESTATION_CREATED`, `CHALLENGE_REQUESTED`, `PROVIDER_PREPARATION_REQUESTED`, `INTEGRITY_TOKEN_REQUESTED`, `INTEGRITY_TASK_CALLBACK_RECEIVED` |
+
+The root object and three nested types carry `@Keep` because the separate test application discovers their names and callback signatures at runtime. This preserves the same SDK code path for ordinary SDK use and non-debug test-app controls without introducing a separate SDK artifact. Fault selection, account aliases, synthetic-response construction and reporting remain in the test application; they are absent from the SDK release AAR. Compiler-generated object and enum members are additional JVM machinery, not additional test features.
+
+The installed controller defaults to null. Ordinary applications do not install it and cannot select the test application's faults through `appAttestationEnabled`. Installing a controller explicitly permits local test code to modify App Attestation stages and substitute an OAuth response. The installer accepts only a controller, without authenticating the calling application or checking its package name. Kotlin-internal visibility and test-only documentation do not enforce a JVM access restriction. These hooks provide internal test support and are outside the supported application API; applications should use `SalesforceSDKManager.appAttestationEnabled` for runtime enablement. Each source-declared hook type, method and event carries the testing-only documentation disclaimer. No claim of server-side acceptance follows from a locally substituted response.
 
 Stable App Attestation control accessibility descriptions:
 
