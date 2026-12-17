@@ -292,9 +292,6 @@ class AppAttestationClient(
      * Synchronously fetches a Salesforce Challenge using [server]'s hostname
      * and the OAuth [clientId]. Returns null when the server is ineligible for
      * App Attestation or the OAuth client ID is absent or blank.
-     *
-     * This method is not intended for public use outside of Salesforce Mobile
-     * SDK.
      */
     internal fun fetchChallengeForTokenBlocking(server: URI, clientId: String?): String? {
         if (!supportsAppAttestationTokenServer(server) || clientId.isNullOrBlank()) return null

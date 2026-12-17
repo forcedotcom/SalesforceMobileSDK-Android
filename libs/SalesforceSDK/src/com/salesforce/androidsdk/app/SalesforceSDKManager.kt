@@ -300,9 +300,6 @@ open class SalesforceSDKManager protected constructor(
      *
      * Access is independent of [appAttestationEnabled] and does not wait for
      * Google Play Integrity Token Provider preparation to complete.
-     *
-     * This property is not intended for public use outside of Salesforce Mobile
-     * SDK.
      */
     internal val appAttestationClient by lazy {
         googleCloudProjectId?.let { createAppAttestationClient(it) }
@@ -316,9 +313,6 @@ open class SalesforceSDKManager protected constructor(
      * Reads [appAttestationEnabled] on each access. When true, accesses
      * [appAttestationClient], constructing the shared App Attestation client if
      * needed.
-     *
-     * This property is not intended for public use outside of Salesforce Mobile
-     * SDK.
      */
     internal val appAttestationClientIfEnabled
         get() = if (appAttestationEnabled) appAttestationClient else null
