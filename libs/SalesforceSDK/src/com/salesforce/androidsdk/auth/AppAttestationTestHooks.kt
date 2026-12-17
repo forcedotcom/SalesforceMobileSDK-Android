@@ -128,6 +128,7 @@ internal object AppAttestationTestHooks {
      * This is for test purposes only and not intended for production use.
      */
     @JvmStatic
+    @Suppress("unused") // Invoked by the App Attestation reflection adapter.
     fun appAttestationTestWarmupRequested(manager: SalesforceSDKManager) = manager.isAppAttestationWarmupRequested
 
     /**

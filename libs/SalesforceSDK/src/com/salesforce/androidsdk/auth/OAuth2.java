@@ -72,7 +72,6 @@ import java.util.TimeZone;
 import okhttp3.FormBody;
 import okhttp3.HttpUrl;
 import okhttp3.Request;
-import okhttp3.RequestBody;
 import okhttp3.Response;
 
 /**
@@ -1040,8 +1039,12 @@ public class OAuth2 {
                     throw new IOException("Failed to build DPoP proof for refresh nonce retry", e);
                 }
                 // Test support: reuse the OAuth response override.
+                // RestResponse.consume() closes the OAuth response.
+                @SuppressWarnings("resource")
                 Response retryResponse = testOperation != null ? testOperation.tokenResponse(retryRequest) : null;
                 if (retryResponse == null) {
+                    // RestResponse.consume() closes this OAuth response.
+                    //noinspection resource
                     retryResponse = httpAccessor.getOkHttpClient().newCall(retryRequest).execute();
                 }
 

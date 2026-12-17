@@ -37,6 +37,7 @@ import androidx.test.uiautomator.UiSelector
  *
  * This is for test purposes only and not intended for production use.
  */
+@Suppress("unused") // Shared App Attestation UI automation entry points.
 class AppAttestationControlsPageObject {
 
     /**

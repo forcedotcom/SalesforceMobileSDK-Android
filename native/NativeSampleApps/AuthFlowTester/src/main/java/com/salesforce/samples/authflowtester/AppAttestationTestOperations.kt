@@ -275,7 +275,7 @@ internal object AppAttestationTestOperations {
      *
      * This is for test purposes only and not intended for production use.
      */
-    fun controller(controllerType: Class<*>, operationType: Class<*>) =
+    fun controller(controllerType: Class<*>, operationType: Class<*>): Any =
         proxy(controllerType) { method, arguments ->
             when (method) {
                 "reserveLogin" -> reserveLogin(arguments[0] as Boolean)
@@ -537,7 +537,7 @@ internal class AppAttestationTestOperation(
 
     /**
      * Returns false and records simulated skipping of the Salesforce App
-     * Attestation ECA Plug-In challenge for the selected skip fault. Otherwise
+     * Attestation ECA Plug-In challenge for the selected skip fault. Otherwise,
      * returns true.
      *
      * This is for test purposes only and not intended for production use.
