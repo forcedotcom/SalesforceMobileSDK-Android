@@ -41,15 +41,14 @@ import okhttp3.Response
 internal object AppAttestationTestHooks {
 
     /**
-     * Installed callbacks, or null without App Attestation test controls.
+     * Installed App Attestation test controller, or null.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Volatile private var callbacks: Controller? = null
+    @Volatile private var installedController: Controller? = null
 
     /**
-     * The current thread's App Attestation test callbacks for an OAuth token
-     * operation.
+     * The current thread's App Attestation test operation.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -62,19 +61,21 @@ internal object AppAttestationTestHooks {
      */
     @JvmStatic
     fun appAttestationTestInstall(controller: Controller) {
-        callbacks = controller
+        installedController = controller
     }
 
     /**
-     * Reserves app-owned browser test state, or returns null without callbacks.
+     * Reserves app-owned browser test state for [enabled], or returns null
+     * when no App Attestation test controller is installed.
      *
      * This is for test purposes only and not intended for production use.
      */
-    fun appAttestationTestReserveLogin(enabled: Boolean) = callbacks?.reserveLogin(enabled)
+    fun appAttestationTestReserveLogin(enabled: Boolean) = installedController?.reserveLogin(enabled)
 
     /**
-     * Returns app-owned callbacks for one OAuth token operation, or null when
-     * no controller is installed. Passes account context without retaining it.
+     * Returns an app-owned App Attestation test operation, or null when no
+     * App Attestation test controller is installed. Passes account context
+     * without retaining it.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -85,11 +86,12 @@ internal object AppAttestationTestHooks {
         account: UserAccount?,
         enabled: Boolean,
         reservation: Any?,
-    ) = callbacks?.beginOperation(grant, credentialsIdentifier, account, enabled, reservation)
+    ) = installedController?.beginOperation(grant, credentialsIdentifier, account, enabled, reservation)
 
     /**
-     * Binds [operation] and returns the previous callbacks. Does nothing and
-     * returns null when [operation] is null.
+     * Binds the App Attestation test [operation] to the current thread and
+     * returns the previously bound operation. Does nothing and returns null
+     * when [operation] is null.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -99,18 +101,20 @@ internal object AppAttestationTestHooks {
     }
 
     /**
-     * Restores [previous] after a non-null [operation] binding. Removes the
-     * thread-local entry when no previous callbacks existed.
+     * Restores [previousOperation] after a non-null App Attestation test
+     * [operation] binding. Removes the thread-local entry when no previous
+     * operation existed.
      *
      * This is for test purposes only and not intended for production use.
      */
-    fun appAttestationTestRestoreOperation(operation: Operation?, previous: Operation?) {
+    fun appAttestationTestRestoreOperation(operation: Operation?, previousOperation: Operation?) {
         if (operation == null) return
-        if (previous == null) currentOperation.remove() else currentOperation.set(previous)
+        if (previousOperation == null) currentOperation.remove() else currentOperation.set(previousOperation)
     }
 
     /**
-     * Returns the current thread's operation callbacks, or null when unbound.
+     * Returns the current thread's App Attestation test operation, or null
+     * when unbound.
      *
      * This is for test purposes only and not intended for production use.
      */

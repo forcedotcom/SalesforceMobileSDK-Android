@@ -689,15 +689,15 @@ class AppAttestationTestOperationsTest {
      * This is for test purposes only and not intended for production use.
      */
     private fun withInstalledAdapter(block: (Any) -> Unit) {
-        val slot = bridge.getDeclaredField("callbacks").apply { isAccessible = true }
-        val original = slot.get(null)
+        val controllerField = bridge.getDeclaredField("installedController").apply { isAccessible = true }
+        val previousController = controllerField.get(null)
         try {
             val adapter = controller(controllerType, operationType)
             bridge.getMethod("appAttestationTestInstall", controllerType)
                 .invoke(null, adapter)
             block(adapter)
         } finally {
-            slot.set(null, original)
+            controllerField.set(null, previousController)
         }
     }
 

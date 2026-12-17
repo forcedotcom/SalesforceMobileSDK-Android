@@ -63,25 +63,25 @@ import java.util.concurrent.TimeUnit.SECONDS
 class AppAttestationContextTest {
 
     /**
-     * Original callbacks restored after each case.
+     * Previously installed App Attestation test controller.
      *
      * This is for test purposes only and not intended for production use.
      */
-    private var previous: Controller? = null
+    private var previousController: Controller? = null
 
     /**
-     * Clears optional callbacks before each case.
+     * Saves and clears the installed App Attestation test controller.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Before fun setUp() { previous = replaceAppAttestationTestController(null) }
+    @Before fun setUp() { previousController = replaceAppAttestationTestController(null) }
 
     /**
-     * Restores original callbacks after each case.
+     * Restores the previously installed App Attestation test controller.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @After fun tearDown() { replaceAppAttestationTestController(previous) }
+    @After fun tearDown() { replaceAppAttestationTestController(previousController) }
 
     /**
      * Verifies that inactive hooks create no test reservation or operation.
@@ -145,9 +145,9 @@ class AppAttestationContextTest {
             "authorization_code", "owner", null, attestationTransaction.enabled, attestationTransaction.testReservation,
         ))
         assertSame(controller.reservations.single(), controller.operations.single().reservation)
-        val prior = appAttestationTestBindOperation(operation)
+        val previousOperation = appAttestationTestBindOperation(operation)
         try { assertSame(operation, appAttestationTestCurrentOperation()) }
-        finally { appAttestationTestRestoreOperation(operation, prior) }
+        finally { appAttestationTestRestoreOperation(operation, previousOperation) }
         assertNull(appAttestationTestCurrentOperation())
     }
 
@@ -208,7 +208,7 @@ class AppAttestationContextTest {
                             "authorization_code", owner, null, transaction.enabled,
                             transaction.testReservation,
                         ))
-                        val previous = appAttestationTestBindOperation(operation)
+                        val previousOperation = appAttestationTestBindOperation(operation)
                         try {
                             bound.await(5, SECONDS)
                             assertSame(operation, appAttestationTestCurrentOperation())
@@ -219,7 +219,7 @@ class AppAttestationContextTest {
                             operation.onFinished()
                             bound.await(5, SECONDS)
                         } finally {
-                            appAttestationTestRestoreOperation(operation, previous)
+                            appAttestationTestRestoreOperation(operation, previousOperation)
                         }
                     }
                     assertNull(appAttestationTestCurrentOperation())

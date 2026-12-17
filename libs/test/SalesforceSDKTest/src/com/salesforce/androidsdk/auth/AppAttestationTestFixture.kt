@@ -35,14 +35,15 @@ import okhttp3.Response
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Replaces the private hook controller and returns its previous value.
+ * Replaces the App Attestation test controller and returns its previous
+ * value.
  *
  * This is for test purposes only and not intended for production use.
  */
 internal fun replaceAppAttestationTestController(controller: Controller?): Controller? {
-    val field = AppAttestationTestHooks::class.java.getDeclaredField("callbacks")
+    val controllerField = AppAttestationTestHooks::class.java.getDeclaredField("installedController")
         .apply { isAccessible = true }
-    return (field.get(null) as Controller?).also { field.set(null, controller) }
+    return (controllerField.get(null) as Controller?).also { controllerField.set(null, controller) }
 }
 
 /**

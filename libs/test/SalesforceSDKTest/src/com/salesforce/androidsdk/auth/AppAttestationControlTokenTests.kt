@@ -149,18 +149,18 @@ class AppAttestationControlTokenTests {
     private lateinit var http: HttpAccess
 
     /**
-     * Recording SDK callback implementation.
+     * Recording App Attestation test controller.
      *
      * This is for test purposes only and not intended for production use.
      */
     private lateinit var controller: RecordingAppAttestationController
 
     /**
-     * Original controller restored after each case.
+     * Previously installed App Attestation test controller.
      *
      * This is for test purposes only and not intended for production use.
      */
-    private var previous: Controller? = null
+    private var previousController: Controller? = null
 
     /**
      * Actual outgoing OAuth requests.
@@ -184,7 +184,7 @@ class AppAttestationControlTokenTests {
      */
     @Before fun setUp() {
         controller = RecordingAppAttestationController()
-        previous = replaceAppAttestationTestController(controller)
+        previousController = replaceAppAttestationTestController(controller)
         val token = mockk<StandardIntegrityToken> { every { token() } returns "synthetic-integrity-token" }
         provider = mockk { every { request(any()) } returns forResult(token) }
         // Keep constructor warm-up from racing per-case provider state.
@@ -219,12 +219,12 @@ class AppAttestationControlTokenTests {
     }
 
     /**
-     * Restores prior callback installation and releases the test mocks.
+     * Restores the App Attestation test controller and releases the mocks.
      *
      * This is for test purposes only and not intended for production use.
      */
     @After fun tearDown() {
-        replaceAppAttestationTestController(previous)
+        replaceAppAttestationTestController(previousController)
         unmockkAll()
     }
 
@@ -423,14 +423,14 @@ class AppAttestationControlTokenTests {
         val received = CountDownLatch(1)
         val original = RecordingAppAttestationOperation(null, "original", null, true, null)
         original.eventReceived = { if (it == INTEGRITY_TASK_CALLBACK_RECEIVED) received.countDown() }
-        val previous = appAttestationTestBindOperation(original)
+        val previousOperation = appAttestationTestBindOperation(original)
         try {
             assertSame(delayed.task, client.prepareIntegrityTokenProvider())
         } finally {
-            appAttestationTestRestoreOperation(original, previous)
+            appAttestationTestRestoreOperation(original, previousOperation)
         }
         val replacement = RecordingAppAttestationOperation(null, "replacement", null, true, null)
-        val outer = appAttestationTestBindOperation(replacement)
+        val previousReplacementOperation = appAttestationTestBindOperation(replacement)
         try {
             assertFalse(delayed.task.isComplete)
             assertEquals(listOf(PROVIDER_PREPARATION_REQUESTED), original.events.toList())
@@ -443,7 +443,7 @@ class AppAttestationControlTokenTests {
             verify(exactly = 2) { integrity.prepareIntegrityToken(any()) }
             verify(exactly = 0) { provider.request(any()) }
         } finally {
-            appAttestationTestRestoreOperation(replacement, outer)
+            appAttestationTestRestoreOperation(replacement, previousReplacementOperation)
         }
     }
 
@@ -515,7 +515,7 @@ class AppAttestationControlTokenTests {
         val failure = IOException("synthetic-challenge-failure")
         every { rest.sendSync(any()) } throws failure
         val outer = RecordingAppAttestationOperation(null, "outer", null, true, null)
-        val previous = appAttestationTestBindOperation(outer)
+        val previousOperation = appAttestationTestBindOperation(outer)
         try {
             assertSame(failure, assertThrows(IOException::class.java) { tokenRequest() })
             assertSame(outer, appAttestationTestCurrentOperation())
@@ -524,7 +524,7 @@ class AppAttestationControlTokenTests {
             assertTrue(requests.isEmpty())
             verify(exactly = 0) { provider.request(any()) }
         } finally {
-            appAttestationTestRestoreOperation(outer, previous)
+            appAttestationTestRestoreOperation(outer, previousOperation)
         }
     }
 
@@ -539,7 +539,7 @@ class AppAttestationControlTokenTests {
         client.integrityTokenProvider = null
         every { integrity.prepareIntegrityToken(any()) } returns forException(failure)
         val outer = RecordingAppAttestationOperation(null, "outer", null, true, null)
-        val previous = appAttestationTestBindOperation(outer)
+        val previousOperation = appAttestationTestBindOperation(outer)
         try {
             assertSame(failure, assertThrows(IOException::class.java) { tokenRequest() })
             assertSame(outer, appAttestationTestCurrentOperation())
@@ -549,7 +549,7 @@ class AppAttestationControlTokenTests {
             verify(exactly = 1) { rest.sendSync(any()) }
             verify(exactly = 0) { provider.request(any()) }
         } finally {
-            appAttestationTestRestoreOperation(outer, previous)
+            appAttestationTestRestoreOperation(outer, previousOperation)
         }
     }
 
@@ -562,7 +562,7 @@ class AppAttestationControlTokenTests {
     @Test fun test_givenTokenTaskFailure_whenOAuthContinues_thenAttestationIsOmitted() {
         every { provider.request(any()) } returns forException(IOException("synthetic-token-failure"))
         val outer = RecordingAppAttestationOperation(null, "outer", null, true, null)
-        val previous = appAttestationTestBindOperation(outer)
+        val previousOperation = appAttestationTestBindOperation(outer)
         try {
             tokenRequest()
             assertNull(requests.single().url.queryParameter("attestation"))
@@ -571,7 +571,7 @@ class AppAttestationControlTokenTests {
             assertSame(outer, appAttestationTestCurrentOperation())
             verify(exactly = 1) { provider.request(any()) }
         } finally {
-            appAttestationTestRestoreOperation(outer, previous)
+            appAttestationTestRestoreOperation(outer, previousOperation)
         }
     }
 
