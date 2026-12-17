@@ -54,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment.Companion.CenterVertically
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -500,7 +501,7 @@ class AppAttestationControlsActivity : ComponentActivity() {
                 Column(Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(16.dp)) {
                     Text(stringResource(sf__aa_title))
                     Text(stringResource(sf__aa_variant))
-                    Row {
+                    Row(verticalAlignment = CenterVertically) {
                         Checkbox(enabled, onCheckedChange = {
                             manager.appAttestationEnabled = it
                             enabled = manager.appAttestationEnabled
