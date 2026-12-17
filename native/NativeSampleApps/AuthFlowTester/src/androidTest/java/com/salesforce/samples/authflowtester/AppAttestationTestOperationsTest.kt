@@ -26,9 +26,7 @@
  */
 package com.salesforce.samples.authflowtester
 
-import android.content.Context
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry.getInstrumentation
 import com.salesforce.androidsdk.accounts.UserAccount
 import com.salesforce.androidsdk.app.SalesforceSDKManager.Companion.getInstance
 import com.salesforce.androidsdk.auth.HttpAccess
@@ -695,8 +693,8 @@ class AppAttestationTestOperationsTest {
         val original = slot.get(null)
         try {
             val adapter = controller(controllerType, operationType)
-            bridge.getMethod("appAttestationTestInstall", Context::class.java, controllerType)
-                .invoke(null, getInstrumentation().targetContext, adapter)
+            bridge.getMethod("appAttestationTestInstall", controllerType)
+                .invoke(null, adapter)
             block(adapter)
         } finally {
             slot.set(null, original)

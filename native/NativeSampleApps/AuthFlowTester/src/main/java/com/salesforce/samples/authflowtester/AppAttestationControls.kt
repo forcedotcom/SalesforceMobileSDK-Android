@@ -289,8 +289,8 @@ internal object AppAttestationControls {
         val controllerType = bridge.declaredClasses.single { it.simpleName == "Controller" }
         val operationType = bridge.declaredClasses.single { it.simpleName == "Operation" }
         val controller = createController(controllerType, operationType)
-        bridge.getMethod("appAttestationTestInstall", Context::class.java, controllerType)
-            .invoke(null, application, controller)
+        bridge.getMethod("appAttestationTestInstall", controllerType)
+            .invoke(null, controller)
         application.registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
 
             /**

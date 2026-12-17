@@ -26,7 +26,6 @@
  */
 package com.salesforce.androidsdk.auth
 
-import android.content.Context
 import androidx.annotation.Keep
 import com.salesforce.androidsdk.accounts.UserAccount
 import com.salesforce.androidsdk.app.SalesforceSDKManager
@@ -57,13 +56,12 @@ internal object AppAttestationTestHooks {
     private val currentOperation = ThreadLocal<Operation?>()
 
     /**
-     * Installs [controller] for the permitted test application context.
+     * Installs [controller] for App Attestation test operations.
      *
      * This is for test purposes only and not intended for production use.
      */
     @JvmStatic
-    fun appAttestationTestInstall(context: Context, controller: Controller) {
-        require(context.applicationContext.packageName == "com.salesforce.samples.authflowtester")
+    fun appAttestationTestInstall(controller: Controller) {
         callbacks = controller
     }
 

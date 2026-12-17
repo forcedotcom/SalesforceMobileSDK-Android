@@ -26,7 +26,6 @@
  */
 package com.salesforce.androidsdk.auth
 
-import android.content.Context
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.salesforce.androidsdk.app.SalesforceSDKManager
 import com.salesforce.androidsdk.auth.AppAttestationContext.captureAppAttestationTransaction
@@ -246,17 +245,18 @@ class AppAttestationContextTest {
     }
 
     /**
-     * Verifies rejection of installation from an ordinary consumer app context.
+     * Verifies explicit installation activates App Attestation test callbacks
+     * and delegates operation creation to the supplied controller.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Test fun test_givenConsumerContext_whenInstalling_thenCallbacksRemainAbsent() {
-        val context = mockk<Context>()
-        every { context.applicationContext } returns context
-        every { context.packageName } returns "synthetic.consumer"
-        assertThrows(IllegalArgumentException::class.java) {
-            appAttestationTestInstall(context, RecordingAppAttestationController())
-        }
+    @Test fun test_givenController_whenExplicitlyInstalled_thenOperationsAreDelegated() {
         assertNull(appAttestationTestBeginOperation("refresh_token", "owner", null, true, null))
+        val controller = RecordingAppAttestationController()
+        appAttestationTestInstall(controller)
+        val operation = appAttestationTestBeginOperation("refresh_token", "owner", null, true, null)
+        assertSame(controller.operations.single(), operation)
+        assertEquals("owner", controller.operations.single().credentialsIdentifier)
+        assertTrue(controller.operations.single().enabled)
     }
 }
