@@ -5,6 +5,10 @@
     <string name="sf__aa_enabled">Enable SDK App Attestation (requires Google Cloud Project ID)</string>
     <string name="sf__aa_code">OAuth authorization code exchange</string>
     <string name="sf__aa_refresh">OAuth token refresh for the selected account</string>
+    <string name="sf__aa_phase_code">Code exchange</string>
+    <string name="sf__aa_phase_refresh">Token refresh</string>
+    <string name="sf__aa_selected_code">Code exchange selection: %1$s</string>
+    <string name="sf__aa_selected_refresh">Token refresh selection: %1$s</string>
     <string name="sf__aa_arm_code">Arm next OAuth browser authorization attempt</string>
     <string name="sf__aa_arm_refresh">Arm next OAuth token refresh</string>
     <string name="sf__aa_reset">Reset App Attestation faults and counters</string>

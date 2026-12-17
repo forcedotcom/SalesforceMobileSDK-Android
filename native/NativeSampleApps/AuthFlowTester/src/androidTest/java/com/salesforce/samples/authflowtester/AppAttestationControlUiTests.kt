@@ -29,6 +29,8 @@ package com.salesforce.samples.authflowtester
 import android.Manifest.permission.POST_NOTIFICATIONS
 import android.os.Build.VERSION.SDK_INT
 import android.os.Build.VERSION_CODES.TIRAMISU
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
@@ -36,6 +38,8 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.test.rule.GrantPermissionRule
 import androidx.test.rule.GrantPermissionRule.grant
 import com.salesforce.androidsdk.accounts.UserAccountManager.getInstance
+import com.salesforce.samples.authflowtester.AppAttestationControls.choices
+import com.salesforce.samples.authflowtester.AppAttestationControls.label
 import com.salesforce.samples.authflowtester.AppAttestationControls.reset
 import org.json.JSONObject
 import org.junit.After
@@ -79,6 +83,33 @@ class AppAttestationControlUiTests {
     @After fun tearDown() { reset() }
 
     /**
+     * Verifies all shared-list choices remain independent across phase
+     * switches and both summaries retain their selected values.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenSharedChoices_whenSwitchingPhases_thenEachSelectionIsRetained() {
+        val options = choices.toList()
+        for ((index, code) in options.withIndex()) {
+            val refresh = options[(index + 1) % options.size]
+            compose.onNodeWithContentDescription("aa_phase_code_exchange").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("aa_code_$code").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("aa_phase_refresh").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("aa_code_$code").assertDoesNotExist()
+            compose.onNodeWithContentDescription("aa_refresh_$refresh").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("aa_phase_code_exchange").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("aa_code_$code").assertIsSelected()
+            compose.onNodeWithContentDescription("aa_refresh_$refresh").assertDoesNotExist()
+            compose.onNodeWithContentDescription("aa_code_selection").assertTextEquals(
+                compose.activity.getString(R.string.sf__aa_selected_code, compose.activity.getString(label(code))))
+            compose.onNodeWithContentDescription("aa_refresh_selection").assertTextEquals(
+                compose.activity.getString(R.string.sf__aa_selected_refresh, compose.activity.getString(label(refresh))))
+            compose.onNodeWithContentDescription("aa_phase_refresh").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("aa_refresh_$refresh").assertIsSelected()
+        }
+    }
+
+    /**
      * Verifies that resetting a reserved App Attestation test fault leaves the
      * selected account unchanged.
      *
@@ -90,11 +121,16 @@ class AppAttestationControlUiTests {
         compose.onNodeWithContentDescription("aa_code_omit_parameter").performScrollTo().performClick()
         compose.onNodeWithContentDescription("aa_arm_code_exchange").performScrollTo().performClick()
         assertEquals(1, JSONObject(readAttestationReport()).getJSONArray("armed").length())
+        compose.onNodeWithContentDescription("aa_phase_refresh").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("aa_refresh_skip_challenge_acquisition").performScrollTo().performClick()
         compose.onNodeWithContentDescription("aa_reset").performScrollTo().performClick()
         val report = JSONObject(readAttestationReport())
         assertEquals(0, report.getJSONArray("armed").length())
         assertEquals(0, report.getJSONArray("operations").length())
         assertEquals(accountBefore, getInstance().currentUser?.credentialsIdentifier)
         assertTrue(report.has("selectedRefreshCredentialPresent"))
+        compose.onNodeWithContentDescription("aa_refresh_normal").performScrollTo().assertIsSelected()
+        compose.onNodeWithContentDescription("aa_phase_code_exchange").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("aa_code_normal").assertIsSelected()
     }
 }

@@ -49,6 +49,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults.itemShape
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,10 +69,14 @@ import com.salesforce.androidsdk.ui.LoginActivity
 import com.salesforce.androidsdk.ui.LoginViewModel
 import com.salesforce.samples.authflowtester.AppAttestationControls.ARM_CODE
 import com.salesforce.samples.authflowtester.AppAttestationControls.ARM_REFRESH
+import com.salesforce.samples.authflowtester.AppAttestationControls.CODE_PHASE
+import com.salesforce.samples.authflowtester.AppAttestationControls.CODE_SELECTION
 import com.salesforce.samples.authflowtester.AppAttestationControls.DONE
 import com.salesforce.samples.authflowtester.AppAttestationControls.ENABLED
 import com.salesforce.samples.authflowtester.AppAttestationControls.FROM_LOGIN
+import com.salesforce.samples.authflowtester.AppAttestationControls.REFRESH_PHASE
 import com.salesforce.samples.authflowtester.AppAttestationControls.REFRESH_REPORT
+import com.salesforce.samples.authflowtester.AppAttestationControls.REFRESH_SELECTION
 import com.salesforce.samples.authflowtester.AppAttestationControls.REPORT
 import com.salesforce.samples.authflowtester.AppAttestationControls.RESET
 import com.salesforce.samples.authflowtester.AppAttestationControls.arm
@@ -89,20 +96,24 @@ import com.salesforce.samples.authflowtester.R.string.sf__aa_local_failure
 import com.salesforce.samples.authflowtester.R.string.sf__aa_mismatch
 import com.salesforce.samples.authflowtester.R.string.sf__aa_normal
 import com.salesforce.samples.authflowtester.R.string.sf__aa_omit
+import com.salesforce.samples.authflowtester.R.string.sf__aa_phase_code
+import com.salesforce.samples.authflowtester.R.string.sf__aa_phase_refresh
 import com.salesforce.samples.authflowtester.R.string.sf__aa_refresh
 import com.salesforce.samples.authflowtester.R.string.sf__aa_reset
 import com.salesforce.samples.authflowtester.R.string.sf__aa_retryable
+import com.salesforce.samples.authflowtester.R.string.sf__aa_selected_code
+import com.salesforce.samples.authflowtester.R.string.sf__aa_selected_refresh
 import com.salesforce.samples.authflowtester.R.string.sf__aa_skip
 import com.salesforce.samples.authflowtester.R.string.sf__aa_terminal
 import com.salesforce.samples.authflowtester.R.string.sf__aa_title
 import com.salesforce.samples.authflowtester.R.string.sf__aa_update_report
 import com.salesforce.samples.authflowtester.R.string.sf__aa_variant
+import java.io.FileNotFoundException
+import java.lang.Class.forName
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.json.JSONObject
-import java.io.FileNotFoundException
-import java.lang.Class.forName
 import android.widget.Button as AndroidButton
 import com.salesforce.androidsdk.accounts.UserAccountManager.getInstance as getAccountManager
 import com.salesforce.androidsdk.app.SalesforceSDKManager.Companion.getInstance as getSdkManager
@@ -165,6 +176,34 @@ internal object AppAttestationControls {
      * This is for test purposes only and not intended for production use.
      */
     const val ARM_REFRESH = "aa_arm_refresh"
+
+    /**
+     * Accessibility identifier for the code-exchange phase selector.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    const val CODE_PHASE = "aa_phase_code_exchange"
+
+    /**
+     * Accessibility identifier for the token-refresh phase selector.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    const val REFRESH_PHASE = "aa_phase_refresh"
+
+    /**
+     * Accessibility identifier for the selected code-exchange test fault.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    const val CODE_SELECTION = "aa_code_selection"
+
+    /**
+     * Accessibility identifier for the selected token-refresh test fault.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    const val REFRESH_SELECTION = "aa_refresh_selection"
 
     /**
      * Accessibility identifier for updating the redacted App Attestation/OAuth
@@ -495,6 +534,7 @@ class AppAttestationControlsActivity : ComponentActivity() {
             MaterialTheme {
                 var codeChoice by remember { mutableStateOf("normal") }
                 var refreshChoice by remember { mutableStateOf("normal") }
+                var refreshSelected by remember { mutableStateOf(false) }
                 var report by remember { mutableStateOf(readAttestationReport()) }
                 val manager = getSdkManager()
                 var enabled by remember { mutableStateOf(manager.appAttestationEnabled) }
@@ -510,35 +550,46 @@ class AppAttestationControlsActivity : ComponentActivity() {
                             modifier = Modifier.semantics { contentDescription = ENABLED })
                         Text(stringResource(sf__aa_enabled))
                     }
-                    Text(stringResource(sf__aa_code))
+                    Text(stringResource(sf__aa_selected_code, stringResource(label(codeChoice))),
+                        Modifier.semantics { contentDescription = CODE_SELECTION })
+                    Text(stringResource(sf__aa_selected_refresh, stringResource(label(refreshChoice))),
+                        Modifier.semantics { contentDescription = REFRESH_SELECTION })
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        SegmentedButton(
+                            selected = !refreshSelected,
+                            onClick = { refreshSelected = false },
+                            shape = itemShape(index = 0, count = 2),
+                            modifier = Modifier.semantics { contentDescription = CODE_PHASE },
+                        ) { Text(stringResource(sf__aa_phase_code)) }
+                        SegmentedButton(
+                            selected = refreshSelected,
+                            onClick = { refreshSelected = true },
+                            shape = itemShape(index = 1, count = 2),
+                            modifier = Modifier.semantics { contentDescription = REFRESH_PHASE },
+                        ) { Text(stringResource(sf__aa_phase_refresh)) }
+                    }
+                    Text(stringResource(if (refreshSelected) sf__aa_refresh else sf__aa_code))
                     choices.forEach { choice ->
                         Row(verticalAlignment = CenterVertically) {
-                            RadioButton(codeChoice == choice, onClick = { codeChoice = choice },
-                                modifier = Modifier.semantics { contentDescription = "aa_code_$choice" })
+                            RadioButton((if (refreshSelected) refreshChoice else codeChoice) == choice,
+                                onClick = {
+                                    if (refreshSelected) refreshChoice = choice else codeChoice = choice
+                                }, modifier = Modifier.semantics {
+                                    contentDescription = "aa_${if (refreshSelected) "refresh" else "code"}_$choice"
+                                })
                             Text(stringResource(label(choice)))
                         }
                     }
                     Button(onClick = {
-                        arm("code_exchange", codeChoice,
+                        if (refreshSelected) arm("refresh", refreshChoice)
+                        else arm("code_exchange", codeChoice,
                             intent.getBooleanExtra(FROM_LOGIN, false))
                         report = readAttestationReport()
-                    }, modifier = Modifier.semantics { contentDescription = ARM_CODE }) {
-                        Text(stringResource(sf__aa_arm_code))
-                    }
-                    Text(stringResource(sf__aa_refresh))
-                    choices.forEach { choice ->
-                        Row(verticalAlignment = CenterVertically) {
-                            RadioButton(refreshChoice == choice, onClick = { refreshChoice = choice },
-                                modifier = Modifier.semantics { contentDescription = "aa_refresh_$choice" })
-                            Text(stringResource(label(choice)))
-                        }
-                    }
-                    Button(onClick = {
-                        arm("refresh", refreshChoice)
-                        report = readAttestationReport()
-                    }, enabled = selectedOwner() != null,
-                        modifier = Modifier.semantics { contentDescription = ARM_REFRESH }) {
-                        Text(stringResource(sf__aa_arm_refresh))
+                    }, enabled = !refreshSelected || selectedOwner() != null,
+                        modifier = Modifier.semantics {
+                            contentDescription = if (refreshSelected) ARM_REFRESH else ARM_CODE
+                        }) {
+                        Text(stringResource(if (refreshSelected) sf__aa_arm_refresh else sf__aa_arm_code))
                     }
                     Button(onClick = {
                         reset()

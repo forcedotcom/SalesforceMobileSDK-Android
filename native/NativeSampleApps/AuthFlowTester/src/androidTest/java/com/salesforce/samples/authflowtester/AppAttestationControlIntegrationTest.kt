@@ -32,6 +32,8 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.os.Build.VERSION.SDK_INT
 import android.os.Build.VERSION_CODES.TIRAMISU
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
@@ -55,6 +57,10 @@ import com.salesforce.samples.authflowtester.AppAttestationControls.applyLaunch
 import com.salesforce.samples.authflowtester.AppAttestationControls.install
 import com.salesforce.samples.authflowtester.AppAttestationControls.report
 import com.salesforce.samples.authflowtester.AppAttestationControls.reset
+import com.salesforce.samples.authflowtester.pageObjects.AppAttestationControlsPageObject
+import java.net.URI
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import kotlinx.coroutines.Dispatchers.Unconfined
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
@@ -71,9 +77,6 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
-import java.net.URI
-import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import com.salesforce.androidsdk.accounts.UserAccountBuilder.Companion.getInstance as accountBuilder
 
 /**
@@ -200,6 +203,8 @@ class AppAttestationControlIntegrationTest {
                 reset()
                 manager.useHybridAuthentication = hybrid
                 accounts.selected = accounts.users.first()
+                compose.onNodeWithContentDescription("aa_phase_refresh")
+                    .performScrollTo().performClick()
                 compose.onNodeWithContentDescription("aa_refresh_app_attest_failed_retry")
                     .performScrollTo().performClick()
                 compose.onNodeWithContentDescription("aa_arm_refresh")
@@ -227,6 +232,44 @@ class AppAttestationControlIntegrationTest {
                 assertEquals("invalid_grant", requestRefresh(accounts.users.first()).tokenErrorResponse.error)
                 assertEquals("sdk_transport", latestOperation().getString("resultOrigin"))
             }
+        }
+    }
+
+    /**
+     * Verifies phase switches retain independent armed faults, reset
+     * preserves the selected account, and refresh still requires an account.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenSharedList_whenBothPhasesAreArmed_thenResetPreservesAccountOwnership() {
+        withControlledAccounts { _, accounts ->
+            val selected = accounts.selected
+            val credential = selected?.credentialsIdentifier
+            val controls = AppAttestationControlsPageObject()
+            controls.selectCodeExchange("omit_parameter")
+            controls.armCodeExchange()
+            controls.selectRefresh("skip_challenge_acquisition")
+            controls.armRefresh()
+            compose.waitForIdle()
+            val armed = JSONObject(report()).getJSONArray("armed")
+            assertEquals(setOf("code_exchange", "refresh"),
+                (0 until armed.length()).map { armed.getJSONObject(it).getString("phase") }.toSet())
+            assertEquals(JSONObject(report()).getString("selectedAccountAlias"),
+                (0 until armed.length()).map(armed::getJSONObject)
+                    .single { it.getString("phase") == "refresh" }.getString("owner"))
+            compose.onNodeWithContentDescription("aa_phase_code_exchange")
+                .performScrollTo().performClick()
+            compose.onNodeWithContentDescription("aa_code_omit_parameter").assertIsSelected()
+            assertEquals(2, JSONObject(report()).getJSONArray("armed").length())
+            compose.onNodeWithContentDescription("aa_reset").performScrollTo().performClick()
+            assertEquals(0, JSONObject(report()).getJSONArray("armed").length())
+            assertSame(selected, accounts.currentUser)
+            assertEquals(credential, accounts.currentUser?.credentialsIdentifier)
+            compose.runOnIdle { accounts.selected = null }
+            compose.onNodeWithContentDescription("aa_phase_refresh")
+                .performScrollTo().performClick()
+            compose.onNodeWithContentDescription("aa_refresh_normal").assertIsSelected()
+            compose.onNodeWithContentDescription("aa_arm_refresh").performScrollTo().assertIsNotEnabled()
         }
     }
 

@@ -60,7 +60,10 @@ class AppAttestationControlsPageObject {
      *
      * This is for test purposes only and not intended for production use.
      */
-    fun selectCodeExchange(choice: String) = click("aa_code_$choice")
+    fun selectCodeExchange(choice: String) {
+        click("aa_phase_code_exchange")
+        click("aa_code_$choice")
+    }
 
     /**
      * Selects the App Attestation test fault for the current account's OAuth
@@ -68,7 +71,10 @@ class AppAttestationControlsPageObject {
      *
      * This is for test purposes only and not intended for production use.
      */
-    fun selectRefresh(choice: String) = click("aa_refresh_$choice")
+    fun selectRefresh(choice: String) {
+        click("aa_phase_refresh")
+        click("aa_refresh_$choice")
+    }
 
     /**
      * Reserves the selected App Attestation test fault for the next browser
@@ -76,7 +82,10 @@ class AppAttestationControlsPageObject {
      *
      * This is for test purposes only and not intended for production use.
      */
-    fun armCodeExchange() = click("aa_arm_code_exchange")
+    fun armCodeExchange() {
+        click("aa_phase_code_exchange")
+        click("aa_arm_code_exchange")
+    }
 
     /**
      * Reserves the selected App Attestation test fault for the selected
@@ -84,7 +93,10 @@ class AppAttestationControlsPageObject {
      *
      * This is for test purposes only and not intended for production use.
      */
-    fun armRefresh() = click("aa_arm_refresh")
+    fun armRefresh() {
+        click("aa_phase_refresh")
+        click("aa_arm_refresh")
+    }
 
     /**
      * Disarms App Attestation test faults and clears App Attestation/OAuth
@@ -123,6 +135,12 @@ class AppAttestationControlsPageObject {
         val selector = UiSelector().description(description)
         val objectToClick = device.findObject(selector)
         if (!objectToClick.exists()) UiScrollable(UiSelector().scrollable(true)).scrollIntoView(selector)
-        check(objectToClick.click()) { "Control unavailable: $description" }
+        val bounds = objectToClick.visibleBounds
+        // Tap delivery does not require an accessibility event when an
+        // already-selected OAuth phase is pressed.
+        check(!bounds.isEmpty && device.click(bounds.centerX(), bounds.centerY())) {
+            "Control unavailable: $description"
+        }
+        device.waitForIdle()
     }
 }
