@@ -732,6 +732,39 @@ class QueueInspectionTest {
     }
 
     @Test
+    fun test_givenOtherBlockerRetriedWhileDiscardedBlockerIsDropped_thenNewerUpdateOfItsRecordWaits() {
+        insertCleanRecord(ACCOUNTS, "001B")
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "b")) // B
+        manager.createLocal(ACCOUNTS, account("local_x").put("ExtId__c", "ext-x")) // X (upsert)
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync(QueueSyncUpTarget("ExtId__c")) // B and X parked
+        val seqB = manager.listParkedEntries().first { it.getString(SyncQueue.RECORD_ID) == "001B" }.getLong(SyncQueue.SEQUENCE)
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "n")) // N, newer edit of B's record
+        client.requests.clear()
+        client.responder = {
+            if (it.method == RestRequest.RestMethod.GET) {
+                manager.discardParkedEntries(manager.listParkedEntries().filter { e -> e.getString(SyncQueue.RECORD_ID) == "local_x" }.map { e -> e.getLong(SyncQueue.SEQUENCE) })
+                // The app retries B while the replay checks which of its blockers still exist
+                SyncQueue.afterPageRead = {
+                    SyncQueue.afterPageRead = null
+                    manager.retryParkedEntries(listOf(seqB))
+                }
+                Reply(404, """[{"errorCode":"NOT_FOUND","message":"none"}]""")
+            } else null
+        }
+        try {
+            val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+            assertEquals(SyncState.Status.DONE, sync.status)
+        } finally {
+            SyncQueue.afterPageRead = null
+        }
+
+        assertEquals(emptyList<String>(), client.requestLines().filter { !it.startsWith("GET") })
+        assertEquals(listOf("PENDING", "PENDING"), statuses())
+    }
+
+    @Test
     fun test_givenEntryAppendedBetweenPages_whenSnapshotRead_thenNotInSnapshot() {
         insertCleanRecord(ACCOUNTS, "001R")
         for (i in 1..4) manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "n$i"))

@@ -143,10 +143,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
      * source is checked against one read of the queue, not only [entryId].
      */
     private fun dropSource(entryId: Long) {
-        val present = HashSet<Long>().apply {
-            addAll(SyncQueue.pendingEntryIds(store))
-            addAll(SyncQueue.parkedEntryIds(store))
-        }
+        // One read, whatever the status: a blocker retried meanwhile still exists
+        val present = HashSet(SyncQueue.existingEntryIds(store))
         present.remove(entryId) // read just now by the caller: gone
         val gone = sources.keys.filter { it !in present } + entryId
         if (!sources.keys.removeAll(gone.toSet())) return

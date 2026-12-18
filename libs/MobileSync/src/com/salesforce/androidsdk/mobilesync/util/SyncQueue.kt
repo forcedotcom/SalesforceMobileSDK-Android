@@ -367,6 +367,11 @@ object SyncQueue {
         return queryBySequence(store, "{$QUEUE_SOUP:$RECORD_ID}", null) { row -> row.getString(0) }.toSet()
     }
 
+    /** Returns the soup entry ids of the entries that exist right now, whatever their status (one read of the queue) */
+    @Throws(JSONException::class)
+    internal fun existingEntryIds(store: SmartStore): Set<Long> =
+        queryBySequence(store, "{$QUEUE_SOUP:${SmartStore.SOUP_ENTRY_ID}}", null) { row -> row.getLong(0) }.toSet()
+
     /** Returns the soup entry ids of the entries that are [Status.PARKED] right now */
     @Throws(JSONException::class)
     internal fun parkedEntryIds(store: SmartStore): Set<Long> =
