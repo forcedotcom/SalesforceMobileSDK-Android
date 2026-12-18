@@ -72,6 +72,12 @@ object SyncQueue {
     /** Set on a CREATE whose upsert the server accepted (204) without the record being identified: a DELETE of the record must not discard it as "never sent" */
     const val ACCEPTED_UNRESOLVED = "acceptedUnresolved"
 
+    /**
+     * Set (true) by the retry of the inspection API on the entries given to it: the entry is sent without the
+     * conflict check (it would conflict again forever). Absent means false; removed with the entry on success.
+     */
+    const val SKIP_CONFLICT_CHECK = "skipConflictCheck"
+
     /** Reserved, never written by the write API yet */
     const val BASE = "base"
     const val STATUS = "status"
@@ -402,6 +408,139 @@ object SyncQueue {
             "WHERE {$QUEUE_SOUP:$STATUS} = '${Status.PENDING.name}' AND {$QUEUE_SOUP:$SEQUENCE} > $sequence " +
             "ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
         return queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }
+    }
+
+    /**
+     * Returns the entries (any status) of [entries] that depend on the entry [roots] (same rules as the parking
+     * of dependants, minus the ones that need a request): a later entry for the same record, for the same server
+     * id in another soup, or pointing to such a record (`parentRef` or a top-level value of `changes`), and, in
+     * turn, the entries that depend on those. The roots are part of the result. [entries] are in `sequence` order.
+     * A dependant through the external id of an upsert is not found: it needs the target.
+     */
+    private fun closureOf(entries: List<JSONObject>, roots: Set<Long>): List<JSONObject> {
+        val blockedRecords = HashSet<Pair<String, String>>()
+        val blockedTypedIds = HashSet<Pair<String, String>>()
+        val blockedIds = HashSet<String>()
+        val result = ArrayList<JSONObject>()
+        for (entry in entries) {
+            val soupName = entry.optString(SOUP_NAME)
+            val recordId = entry.optString(RECORD_ID)
+            val sobjectType = entry.optString(SOBJECT_TYPE)
+            val key = orderKey(recordId)
+            val isRoot = entry.optLong(SEQUENCE) in roots
+            val changes = entry.optJSONObject(CHANGES)
+            val sameRecord = if (SyncTarget.isLocalId(recordId)) {
+                (soupName to recordId) in blockedRecords
+            } else {
+                (sobjectType to key) in blockedTypedIds || (soupName to recordId) in blockedRecords ||
+                    (sobjectType.isEmpty() && key in blockedIds)
+            }
+            val refersToBlocked = orderKey(entry.optString(PARENT_REF)) in blockedIds ||
+                (changes != null && changes.keys().asSequence().any { (changes.opt(it) as? String)?.let(::orderKey) in blockedIds })
+            val dependant = !isRoot && (sameRecord || refersToBlocked)
+            if (isRoot || dependant) {
+                result.add(entry)
+                if (recordId.isNotEmpty()) {
+                    blockedTypedIds.add(sobjectType to key)
+                    blockedRecords.add(soupName to recordId)
+                    blockedIds.add(key)
+                }
+            }
+        }
+        return result
+    }
+
+    /** The 15- and 18-character forms of a server id are one record: compared on the first 15 characters */
+    private fun orderKey(id: String): String =
+        if (id.length == 18 && !SyncTarget.isLocalId(id)) id.substring(0, 15) else id
+
+    /**
+     * Reads the entries for the given sequences, which must all be [Status.PARKED], and returns them with their
+     * closure (see [closureOf]) over every entry of the queue. Nothing is written.
+     *
+     * @throws MobileSyncException if a sequence is not a parked entry
+     */
+    private fun parkedClosure(store: SmartStore, sequences: Collection<Long>): List<JSONObject> {
+        val all = allEntries(store)
+        val bySequence = all.associateBy { it.optLong(SEQUENCE) }
+        for (sequence in sequences) {
+            val entry = bySequence[sequence] ?: throw MobileSyncException("No queue entry with sequence $sequence")
+            if (entry.optString(STATUS) != Status.PARKED.name) {
+                throw MobileSyncException("Queue entry $sequence is not parked (status ${entry.optString(STATUS)})")
+            }
+        }
+        return closureOf(all, sequences.toSet())
+    }
+
+    /** Returns every entry of the queue, ordered by [SEQUENCE] */
+    @Throws(JSONException::class)
+    private fun allEntries(store: SmartStore): List<JSONObject> {
+        val sql = "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
+        return queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }
+    }
+
+    /**
+     * Retry of the inspection API: puts the parked entries [sequences] and their parked dependants back to
+     * [Status.PENDING] with `attempts` 0 (`lastError` is kept until the next failure), and marks the given entries
+     * [SKIP_CONFLICT_CHECK]. One transaction; an invalid sequence changes nothing.
+     *
+     * @throws MobileSyncException if a sequence is not a parked entry
+     */
+    internal fun retry(store: SmartStore, sequences: List<Long>) {
+        if (sequences.isEmpty()) return
+        inTransaction(store, QUEUE_SOUP) {
+            if (!store.hasSoup(QUEUE_SOUP)) throw MobileSyncException("No queue entry with sequence ${sequences.first()}")
+            val given = sequences.toSet()
+            for (entry in parkedClosure(store, given)) {
+                if (entry.optString(STATUS) != Status.PARKED.name) continue
+                entry.put(STATUS, Status.PENDING.name)
+                entry.put(ATTEMPTS, 0)
+                if (entry.optLong(SEQUENCE) in given) entry.put(SKIP_CONFLICT_CHECK, true)
+                store.update(QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID), false)
+                    ?: throw MobileSyncException("Failed to update entry ${entry.optLong(SEQUENCE)} of $QUEUE_SOUP")
+            }
+        }
+    }
+
+    /**
+     * Discard of the inspection API: removes the parked entries [sequences] and all their dependants (any
+     * status). A record whose CREATE entry was removed is deleted from its soup; any other record left without
+     * entries gets its dirty flags and `__last_error__` cleared (its values stay). One transaction; an invalid
+     * sequence changes nothing.
+     *
+     * @throws MobileSyncException if a sequence is not a parked entry
+     */
+    internal fun discard(store: SmartStore, sequences: List<Long>) {
+        if (sequences.isEmpty()) return
+        inTransaction(store, QUEUE_SOUP) {
+            if (!store.hasSoup(QUEUE_SOUP)) throw MobileSyncException("No queue entry with sequence ${sequences.first()}")
+            val removed = parkedClosure(store, sequences.toSet())
+            val removedIds = removed.map { it.getLong(SmartStore.SOUP_ENTRY_ID) }.toSet()
+            for (entryId in removedIds) store.delete(QUEUE_SOUP, arrayOf(entryId), false)
+            val records = LinkedHashMap<Pair<String, String>, Boolean>() // (soup, id) to "its CREATE was removed"
+            for (entry in removed) {
+                val record = entry.optString(SOUP_NAME) to entry.optString(RECORD_ID)
+                records[record] = records[record] == true || entry.optString(KIND) == Kind.CREATE.name
+            }
+            for ((record, created) in records) {
+                val (soupName, id) = record
+                if (!store.hasSoup(soupName) || !store.hasIndexForPath(soupName, ID_FIELD)) continue
+                val rowId = store.lookupSoupEntryId(soupName, ID_FIELD, id)
+                if (rowId == -1L) continue
+                if (created) {
+                    store.delete(soupName, arrayOf(rowId), false)
+                } else if (entriesAfter(store, soupName, id, -1).isEmpty()) {
+                    val row = store.retrieve(soupName, rowId).optJSONObject(0) ?: continue
+                    row.put(SyncTarget.LOCAL, false)
+                    row.put(SyncTarget.LOCALLY_CREATED, false)
+                    row.put(SyncTarget.LOCALLY_UPDATED, false)
+                    row.put(SyncTarget.LOCALLY_DELETED, false)
+                    row.remove(SyncTarget.LAST_ERROR)
+                    store.update(soupName, row, rowId, false)
+                        ?: throw MobileSyncException("Failed to update record $id in $soupName")
+                }
+            }
+        }
     }
 
     /**
