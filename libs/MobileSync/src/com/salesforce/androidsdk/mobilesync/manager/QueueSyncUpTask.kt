@@ -120,6 +120,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     /** Snapshot-parked entries that the app retried during the run: their dependants wait (pending) for the next run */
     private val retriedBlockers = ArrayList<JSONObject>()
 
+    /** Snapshot-parked entries that were still parked when the replay loaded them (re-read before parking a dependant) */
+    private val loadedBlockers = ArrayList<JSONObject>()
+
     /** Ids of the blocked records (see [orderKey]), to also defer the entries that point to them */
     private val blockedIds = HashSet<String>()
 
@@ -173,12 +176,16 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                     // The app may have retried or discarded it since the snapshot
                     val current = SyncQueue.readEntry(store, blocker.getLong(SmartStore.SOUP_ENTRY_ID))
                     if (current == null) continue
-                    if (current.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name) retriedBlockers.add(blocker)
+                    if (current.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name) retriedBlockers.add(blocker) else loadedBlockers.add(blocker)
                     blockParked(target, blocker, remaining + 1)
                 }
                 if (isDeferred(target, entryId, entry)) {
                     // Behind a blocker retried during the run: wait for the next run, which sends the blocker first
-                    parkDependant(target, entryId, entry, park = !dependsOnRetried(target, entry))
+                    refreshRetriedBlockers()
+                    val wait = dependsOnRetried(target, entry)
+                    // A deferred entry blocks the ones that refer to it in turn
+                    if (wait) retriedBlockers.add(entry)
+                    parkDependant(target, entryId, entry, park = !wait)
                 } else {
                     replay(target, entryId, entry)
                 }
@@ -298,6 +305,19 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             SyncQueue.readEntry(store, entryId)?.let { fresh ->
                 fresh.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
                 updateOrThrow(SyncQueue.QUEUE_SOUP, fresh, entryId)
+            }
+        }
+    }
+
+    /** Moves the loaded blockers that the app retried since they were loaded to [retriedBlockers] */
+    private fun refreshRetriedBlockers() {
+        val it = loadedBlockers.iterator()
+        while (it.hasNext()) {
+            val blocker = it.next()
+            val current = SyncQueue.readEntry(store, blocker.getLong(SmartStore.SOUP_ENTRY_ID))
+            if (current == null || current.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name) {
+                it.remove()
+                if (current != null) retriedBlockers.add(blocker)
             }
         }
     }
@@ -525,22 +545,33 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val key = sobjectType to orderKey(recordId)
         val skip = entry.optBoolean(SyncQueue.SKIP_CONFLICT_CHECK)
         // Decided once for the record, whatever the outcome: the entries after it are never compared with its own send
-        if (!checkedRecords.add(key) || skip) return CheckDecision.SEND
+        if (key in checkedRecords) return CheckDecision.SEND
+        if (skip) {
+            checkedRecords.add(key)
+            return CheckDecision.SEND
+        }
         val isDelete = kind == SyncQueue.Kind.DELETE
         val record = store.retrieve(soupName, recordEntryId).optJSONObject(0)
         val localDate = record?.let { JSONObjectHelper.optString(it, target.modificationDateFieldName) }
         // No local date: nothing to compare with, the entry is sent (a DELETE relies on the 404 handling)
-        if (localDate.isNullOrEmpty()) return CheckDecision.SEND
+        if (localDate.isNullOrEmpty()) {
+            checkedRecords.add(key)
+            return CheckDecision.SEND
+        }
+        // The entry may be removed (a sync down in OVERWRITE) or parked while the request is in flight: it is
+        // revalidated before any outcome is handled, and the record is only marked checked for a surviving entry
+        fun alive() = SyncQueue.readEntry(store, entryId)?.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name
         val check = try {
             target.checkConflict(syncManager, sobjectType, recordId, localDate, isDelete)
         } catch (e: Exception) {
+            if (!alive()) return CheckDecision.HANDLED
             recordFailure(target, entryId, entry, e.message ?: e.toString())
             throw e
         }
         // The sync may have been stopped while the request was in flight: do not go on to the write it precedes
         checkIfStopRequested()
-        // The entry may have been removed (a sync down in OVERWRITE) or parked while the request was in flight
-        if (SyncQueue.readEntry(store, entryId)?.optString(SyncQueue.STATUS) != SyncQueue.Status.PENDING.name) return CheckDecision.HANDLED
+        if (!alive()) return CheckDecision.HANDLED
+        checkedRecords.add(key)
         return when (check.outcome) {
             Outcome.SUCCESS -> when {
                 check.conflict -> {

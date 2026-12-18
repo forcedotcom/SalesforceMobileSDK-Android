@@ -649,18 +649,33 @@ object SyncQueue {
      */
     private fun <T> queryBySequence(store: SmartStore, select: String, where: String?, mapRow: (org.json.JSONArray) -> T): List<T> {
         val result = mutableListOf<T>()
-        var last = Long.MIN_VALUE
-        while (true) {
-            val sql = "SELECT $select, {$QUEUE_SOUP:$SEQUENCE} FROM {$QUEUE_SOUP} WHERE " +
-                (if (where != null) "($where) AND " else "") + "{$QUEUE_SOUP:$SEQUENCE} > $last ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
-            val rows = store.query(QuerySpec.buildSmartQuerySpec(sql, queryPageSize), 0)
-            for (i in 0 until rows.length()) {
-                val row = rows.getJSONArray(i)
-                result.add(mapRow(row))
-                last = row.getLong(row.length() - 1)
+        // One transaction (other threads see the queue before or after the whole read, never in between) and an
+        // upper bound taken at the start (an entry appended by this thread between two pages is not read either):
+        // the read is a snapshot of the queue as it was when it started
+        synchronized(store.database) {
+            store.beginTransaction()
+            try {
+                val maxRow = store.query(QuerySpec.buildSmartQuerySpec("SELECT MAX({$QUEUE_SOUP:$SEQUENCE}) FROM {$QUEUE_SOUP}", 1), 0).optJSONArray(0)
+                // (a nested transaction that is not marked successful would roll back the enclosing one: no early return)
+                val upper = if (maxRow == null || maxRow.isNull(0)) Long.MIN_VALUE else maxRow.getLong(0)
+                var last = Long.MIN_VALUE
+                while (true) {
+                    val sql = "SELECT $select, {$QUEUE_SOUP:$SEQUENCE} FROM {$QUEUE_SOUP} WHERE " +
+                        (if (where != null) "($where) AND " else "") +
+                        "{$QUEUE_SOUP:$SEQUENCE} > $last AND {$QUEUE_SOUP:$SEQUENCE} <= $upper ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
+                    val rows = store.query(QuerySpec.buildSmartQuerySpec(sql, queryPageSize), 0)
+                    for (i in 0 until rows.length()) {
+                        val row = rows.getJSONArray(i)
+                        result.add(mapRow(row))
+                        last = row.getLong(row.length() - 1)
+                    }
+                    afterPageRead?.invoke()
+                    if (rows.length() < queryPageSize) break
+                }
+                store.setTransactionSuccessful()
+            } finally {
+                store.endTransaction()
             }
-            afterPageRead?.invoke()
-            if (rows.length() < queryPageSize) break
         }
         return result
     }

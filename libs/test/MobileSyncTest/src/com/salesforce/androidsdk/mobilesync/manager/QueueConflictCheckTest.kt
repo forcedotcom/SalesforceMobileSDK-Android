@@ -434,6 +434,42 @@ class QueueConflictCheckTest {
         assertEquals(0, queueEntries().length())
     }
 
+    @Test
+    fun test_givenEntryDroppedDuringFetch_whenLaterEditOfSameIdInOtherSoup_thenStillChecked() {
+        insertCleanRecord(ACCOUNTS, "001R", LOCAL_TS)
+        insertCleanRecord(CONTACTS, "001R", LOCAL_TS)
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        manager.updateLocal(CONTACTS, "001R", JSONObject().put("Name", "r2"))
+        client.responder = serverDate(NEWER_TS)
+        client.onRequest = { request ->
+            if (request.method == RestMethod.GET) {
+                client.onRequest = null
+                SyncQueue.dropEntries(store, ACCOUNTS, listOf("001R"))
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertTrue(client.requests.none { it.method == RestMethod.PATCH })
+        assertEquals(listOf("PARKED"), statuses())
+    }
+
+    @Test
+    fun test_givenEntryDroppedAndFetchThrows_whenSyncUp_thenRunNotFailed() {
+        insertCleanRecord(ACCOUNTS, "001R", LOCAL_TS)
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        client.responder = {
+            SyncQueue.dropEntries(store, ACCOUNTS, listOf("001R"))
+            throw IOException("offline")
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(0, queueEntries().length())
+    }
+
     // endregion
 
     // region Helpers
