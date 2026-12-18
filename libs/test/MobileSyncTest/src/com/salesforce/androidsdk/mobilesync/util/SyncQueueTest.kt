@@ -138,23 +138,6 @@ class SyncQueueTest {
     }
 
     @Test
-    fun test_givenEmptyQueue_whenNextSequence_thenReturnsOne() {
-        SyncQueue.setupQueueSoupIfNeeded(store)
-
-        assertEquals(1L, SyncQueue.nextSequence(store))
-    }
-
-    @Test
-    fun test_givenQueueWithEntries_whenNextSequence_thenReturnsMaxPlusOne() {
-        SyncQueue.setupQueueSoupIfNeeded(store)
-        store.create(SyncQueue.QUEUE_SOUP, JSONObject().put(SyncQueue.SEQUENCE, 3))
-        store.create(SyncQueue.QUEUE_SOUP, JSONObject().put(SyncQueue.SEQUENCE, 10))
-        store.create(SyncQueue.QUEUE_SOUP, JSONObject().put(SyncQueue.SEQUENCE, 9))
-
-        assertEquals(11L, SyncQueue.nextSequence(store))
-    }
-
-    @Test
     fun test_givenSeveralRecordSoups_whenWritingToEach_thenSequencesAreMonotonicInWriteOrder() {
         val manager = SyncManager.getInstance(null, null, store)
         registerRecordSoup("soupA")

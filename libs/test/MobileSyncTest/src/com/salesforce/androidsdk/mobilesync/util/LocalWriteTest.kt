@@ -495,7 +495,6 @@ class LocalWriteTest {
 
         assertEquals(0, count(SOUP))
         assertEquals(0, count(SyncQueue.QUEUE_SOUP))
-        assertEquals(1L, SyncQueue.nextSequence(store))
     }
 
     @Test

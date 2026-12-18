@@ -238,13 +238,14 @@ class QueueConflictCheckTest {
 
     @Test
     fun test_givenRecordCreatedInSameRun_whenUpdatedAfter_thenNoRetrieve() {
-        manager.createLocal(ACCOUNTS, account("local_1"))
+        manager.createLocal(ACCOUNTS, account("local_1").put("LastModifiedDate", OLDER_TS))
         manager.updateLocal(ACCOUNTS, "local_1", JSONObject().put("Phone", "p"))
         manager.deleteLocal(ACCOUNTS, "local_1")
-        manager.createLocal(ACCOUNTS, account("local_2"))
+        manager.createLocal(ACCOUNTS, account("local_2").put("LastModifiedDate", OLDER_TS))
         manager.updateLocal(ACCOUNTS, "local_2", JSONObject().put("Phone", "p"))
         client.nextIds.add("001N1")
         client.nextIds.add("001N2")
+        // The server date is newer than the local one: without the exemption these updates would conflict
         client.responder = serverDate(NEWER_TS)
 
         val sync = runQueueSync()
@@ -414,6 +415,23 @@ class QueueConflictCheckTest {
         assertEquals(listOf("PARKED"), statuses())
         assertEquals("Server record changed since the last sync down", queueEntries().getJSONObject(0).getString(SyncQueue.LAST_ERROR))
         assertEquals(1, client.requests.size)
+    }
+
+    @Test
+    fun test_givenEntryDroppedWhileConflictFetchInFlight_whenFetchPasses_thenNothingSent() {
+        insertCleanRecord(ACCOUNTS, "001R", LOCAL_TS)
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        client.responder = serverDate(OLDER_TS)
+        // A sync down in OVERWRITE saves the record and drops its entries while the fetch is in flight
+        client.onRequest = { request ->
+            if (request.method == RestMethod.GET) SyncQueue.dropEntries(store, ACCOUNTS, listOf("001R"))
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("GET Account/001R?fields=LastModifiedDate"), client.requestLines())
+        assertEquals(0, queueEntries().length())
     }
 
     // endregion

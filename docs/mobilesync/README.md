@@ -191,7 +191,7 @@ An entry is `{sequence, soupName, recordId, sobjectType, kind, changes, status: 
 
 | Field | Notes |
 |---|---|
-| `sequence` | Integer allocated in the write transaction (highest + 1, from 1): unique, increasing in write order across all record soups. Order entries by it |
+| `sequence` | Integer equal to the soup entry id of the entry (an AUTOINCREMENT column): unique, increasing in write order across all record soups, and never reused, even after the queue drains, so a sequence the app kept can not designate a newer entry. Order entries by it. (Entries written by older versions keep their sequence, which is lower than any new one) |
 | `status` | `PENDING` or `PARKED` |
 | `attempts`, `lastError` | Written by replay: the count and the error of the last failed attempt |
 | `base`, `parentRef` | Indexed. The write API does not write them yet; replay rewrites `parentRef` when present |
@@ -292,6 +292,7 @@ A parked entry has `status` `PARKED` and is never replayed or counted in `totalS
 | `retryParkedEntries(sequences: List<Long>)` | Sets the entries and their parked dependants back to `PENDING`, `attempts` = 0 (`lastError` is kept until the next replay). The given entries get `skipConflictCheck` = true, so the next run sends them without the conflict check; the marker goes away with the entry |
 | `discardParkedEntries(sequences: List<Long>)` | Removes the entries and all their dependants, sends nothing. The local record of a discarded `CREATE` is deleted; for the other kinds the record keeps its content and its flags and `__last_error__` are cleared once no entry of the record remains (a sync down brings the server version back) |
 
+- A retry that lands while a queue sync is running is safe: an entry waiting behind a retried entry stays `PENDING` and is not sent in that run, so the next run sends them in order. An entry removed while its conflict check was in flight (for example by an `OVERWRITE` sync down) is not sent.
 - Every sequence must be a parked entry: otherwise nothing is changed and a `MobileSyncException` is thrown. An empty list does nothing. Each call is one SmartStore transaction.
 - Retry and discard find the dependants of an entry from the queue alone: entries of the same record, entries pointing to it (`parentRef`, top-level `changes` values). The upsert external-id rule of the run (upserts on the same external id) is not applied, because there is no target at hand.
 - `QueueSyncUpTask` re-reads each entry just before sending it: an entry discarded after the run started is skipped.

@@ -117,6 +117,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     /** Number of entries after the one being replayed (a destination lookup is useless when 0) */
     private var remaining = 0
 
+    /** Snapshot-parked entries that the app retried during the run: their dependants wait (pending) for the next run */
+    private val retriedBlockers = ArrayList<JSONObject>()
+
     /** Ids of the blocked records (see [orderKey]), to also defer the entries that point to them */
     private val blockedIds = HashSet<String>()
 
@@ -166,10 +169,16 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 // Only parked entries queued before this one can block it
                 val sequence = entry.optLong(SyncQueue.SEQUENCE)
                 while (parkedIndex < parked.size && parked[parkedIndex].optLong(SyncQueue.SEQUENCE) < sequence) {
-                    blockParked(target, parked[parkedIndex++], remaining + 1)
+                    val blocker = parked[parkedIndex++]
+                    // The app may have retried or discarded it since the snapshot
+                    val current = SyncQueue.readEntry(store, blocker.getLong(SmartStore.SOUP_ENTRY_ID))
+                    if (current == null) continue
+                    if (current.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name) retriedBlockers.add(blocker)
+                    blockParked(target, blocker, remaining + 1)
                 }
                 if (isDeferred(target, entryId, entry)) {
-                    parkDependant(target, entryId, entry)
+                    // Behind a blocker retried during the run: wait for the next run, which sends the blocker first
+                    parkDependant(target, entryId, entry, park = !dependsOnRetried(target, entry))
                 } else {
                     replay(target, entryId, entry)
                 }
@@ -273,14 +282,15 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
      * too, so that later entries for it are parked (unless nothing follows).
      */
     @Throws(Exception::class)
-    private fun parkDependant(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject) {
+    private fun parkDependant(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject, park: Boolean = true) {
         val soupName = entry.optString(SyncQueue.SOUP_NAME)
         block(target, soupName, mapId(soupName, entry.optString(SyncQueue.RECORD_ID)), entry)
         val lookup = needsDestination(entry) // not for a local record that is deleted since: the delete needs no network
         if (lookup && entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name && target.entryUpsertExternalId(entry) != null) {
             deferredUpserts.add(entryId to entry)
         }
-        if (remaining > 0 && lookup) blockDestination(target, entryId, entry, counted = false)
+        if (remaining > 0) blockDestination(target, entryId, entry, counted = false)
+        if (!park) return // left pending: not sent in this run, the app has nothing to retry
         entry.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
         // Only the status is written, into the row as it is now: a sync down may have rewritten its references (remapped a
         // local id) since this snapshot was read, and it may have dropped the entry
@@ -289,6 +299,26 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 fresh.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
                 updateOrThrow(SyncQueue.QUEUE_SOUP, fresh, entryId)
             }
+        }
+    }
+
+    /** True if the entry waits for a blocker that the app retried after the snapshot of this run */
+    private fun dependsOnRetried(target: QueueSyncUpTarget, entry: JSONObject): Boolean {
+        if (retriedBlockers.isEmpty()) return false
+        val saved = Triple(HashSet(blockedTypedIds), HashSet(blockedRecords), HashSet(blockedIds))
+        val savedTypes = HashSet(blockedTypes)
+        val savedUpserts = HashSet(blockedUpserts)
+        try {
+            // Same rules as the dependency check, restricted to the retried blockers
+            blockedTypedIds.clear(); blockedRecords.clear(); blockedIds.clear(); blockedTypes.clear(); blockedUpserts.clear()
+            for (b in retriedBlockers) block(target, b.optString(SyncQueue.SOUP_NAME), mapId(b.optString(SyncQueue.SOUP_NAME), b.optString(SyncQueue.RECORD_ID)), b)
+            return dependsOnBlocked(target, entry)
+        } finally {
+            blockedTypedIds.clear(); blockedTypedIds.addAll(saved.first)
+            blockedRecords.clear(); blockedRecords.addAll(saved.second)
+            blockedIds.clear(); blockedIds.addAll(saved.third)
+            blockedTypes.clear(); blockedTypes.addAll(savedTypes)
+            blockedUpserts.clear(); blockedUpserts.addAll(savedUpserts)
         }
     }
 
@@ -509,6 +539,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         }
         // The sync may have been stopped while the request was in flight: do not go on to the write it precedes
         checkIfStopRequested()
+        // The entry may have been removed (a sync down in OVERWRITE) or parked while the request was in flight
+        if (SyncQueue.readEntry(store, entryId)?.optString(SyncQueue.STATUS) != SyncQueue.Status.PENDING.name) return CheckDecision.HANDLED
         return when (check.outcome) {
             Outcome.SUCCESS -> when {
                 check.conflict -> {

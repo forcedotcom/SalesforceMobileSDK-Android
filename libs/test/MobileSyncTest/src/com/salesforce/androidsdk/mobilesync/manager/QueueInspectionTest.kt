@@ -261,10 +261,75 @@ class QueueInspectionTest {
             val sync = runQueueSync()
 
             assertEquals(SyncState.Status.DONE, sync.status)
+            // The newer entry waits for this run (not parked: nothing is left for the app to retry)
             assertEquals(emptyList<String>(), client.requestLines())
-            assertEquals(listOf("PENDING", "PENDING", "PARKED"), statuses())
+            assertEquals(listOf("PENDING", "PENDING", "PENDING"), statuses())
         } finally {
             QueueSyncUpTask.afterQueueRead = null
+        }
+
+        // The next run sends them in order
+        val second = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertEquals(listOf("PATCH Account/001R", "PATCH Account/001R", "PATCH Account/001R"), client.requestLines())
+        assertEquals(listOf("old1", "old2", "newer"), client.requests.map { r -> r.getRequestBodyAsJson().let { j -> j.optString("Name").ifEmpty { j.optString("Phone") } } })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenStaleSequenceOfDrainedEntry_whenNewEntryParked_thenRetryAndDiscardRejectedAndNewEntryUntouched() {
+        insertCleanRecord(ACCOUNTS, "001R")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "first"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync()
+        val staleSequence = manager.listParkedEntries().single().getLong(SyncQueue.SEQUENCE)
+        manager.discardParkedEntries(listOf(staleSequence)) // the queue drains
+        assertEquals(0, queueEntries().length())
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "second"))
+        runQueueSync()
+        val newSequence = manager.listParkedEntries().single().getLong(SyncQueue.SEQUENCE)
+
+        assertTrue(newSequence > staleSequence)
+        try {
+            manager.retryParkedEntries(listOf(staleSequence))
+            fail("expected MobileSyncException")
+        } catch (e: SyncManager.MobileSyncException) {
+            // expected
+        }
+        try {
+            manager.discardParkedEntries(listOf(staleSequence))
+            fail("expected MobileSyncException")
+        } catch (e: SyncManager.MobileSyncException) {
+            // expected
+        }
+        assertEquals(listOf("PARKED"), statuses())
+        assertEquals(newSequence, manager.listParkedEntries().single().getLong(SyncQueue.SEQUENCE))
+    }
+
+    @Test
+    fun test_givenEntryRemovedAtPageBoundary_whenQueueRead_thenNoEntrySkipped() {
+        insertCleanRecord(ACCOUNTS, "001R")
+        for (i in 1..5) manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "n$i"))
+        val all = queueEntries()
+        val firstEntryId = all.getJSONObject(0).getLong(com.salesforce.androidsdk.smartstore.store.SmartStore.SOUP_ENTRY_ID)
+        val oldPageSize = SyncQueue.queryPageSize
+        SyncQueue.queryPageSize = 2
+        var removed = false
+        SyncQueue.afterPageRead = {
+            if (!removed) { // after the first page: an earlier row disappears (the app discards or a sync down drops it)
+                removed = true
+                store.delete(SyncQueue.QUEUE_SOUP, firstEntryId)
+            }
+        }
+        try {
+            val (pending, _) = SyncQueue.snapshot(store)
+
+            // Every entry present when the read started is returned (an offset-based second page would skip entry 3)
+            assertEquals((0 until all.length()).map { all.getJSONObject(it).getLong(com.salesforce.androidsdk.smartstore.store.SmartStore.SOUP_ENTRY_ID) }, pending)
+        } finally {
+            SyncQueue.queryPageSize = oldPageSize
+            SyncQueue.afterPageRead = null
         }
     }
 

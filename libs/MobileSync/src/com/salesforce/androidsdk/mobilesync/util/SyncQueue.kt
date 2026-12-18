@@ -155,26 +155,6 @@ object SyncQueue {
         store.getSoupIndexSpecs(QUEUE_SOUP).map { it.path to it.type }.toSet() ==
             INDEX_SPECS.map { it.path to it.type }.toSet()
 
-    /**
-     * Returns the sequence number for the next queue entry: the highest sequence + 1, or 1 if the
-     * queue is empty. Call it inside the write transaction so that the value is unique.
-     *
-     * Not public API: it does not reserve the value.
-     *
-     * @param store The store holding the queue soup
-     */
-    @Throws(JSONException::class)
-    internal fun nextSequence(store: SmartStore): Long {
-        val rows = store.query(
-            QuerySpec.buildSmartQuerySpec("SELECT MAX({$QUEUE_SOUP:$SEQUENCE}) FROM {$QUEUE_SOUP}", 1),
-            0
-        )
-        // MAX over no rows still returns one row holding SQL NULL
-        val row = rows.optJSONArray(0)
-        val max = if (row == null || row.isNull(0)) 0L else row.getLong(0)
-        return max + 1
-    }
-
     // region Local write API (called by SyncManager)
 
     /** Generates the local ids of records created without an id (replaceable by tests to force collisions) */
@@ -300,7 +280,11 @@ object SyncQueue {
     // region Replay support (used by QueueSyncUpTask)
 
     /** Page size of the queries reading the queue (the default page size of smart queries is capped) */
-    private const val QUERY_PAGE_SIZE = 2000
+    internal var queryPageSize = 2000
+
+    /** Test hook: called after each page of [queryBySequence] is read */
+    @Volatile
+    internal var afterPageRead: (() -> Unit)? = null
 
     /** Characters allowed in a local id for the LIKE pre-filter of [findPendingEntriesReferencing] */
     private val SIMPLE_ID = Regex("[A-Za-z0-9_-]+")
@@ -311,9 +295,7 @@ object SyncQueue {
      */
     @Throws(JSONException::class)
     internal fun pendingEntryIds(store: SmartStore): List<Long> {
-        val sql = "SELECT {$QUEUE_SOUP:${SmartStore.SOUP_ENTRY_ID}} FROM {$QUEUE_SOUP} " +
-            "WHERE {$QUEUE_SOUP:$STATUS} = '${Status.PENDING.name}' ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
-        return queryAll(store, sql) { row -> row.getLong(0) }
+        return queryBySequence(store, "{$QUEUE_SOUP:${SmartStore.SOUP_ENTRY_ID}}", "{$QUEUE_SOUP:$STATUS} = '${Status.PENDING.name}'") { row -> row.getLong(0) }
     }
 
     /** Returns the entry stored under [entryId], or null if it does not exist anymore */
@@ -338,11 +320,9 @@ object SyncQueue {
     /** Returns the entries (any status) for the record queued after [sequence], ordered by sequence */
     @Throws(JSONException::class)
     internal fun entriesAfter(store: SmartStore, soupName: String, recordId: String, sequence: Long): List<JSONObject> {
-        val sql = "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} " +
-            "WHERE {$QUEUE_SOUP:$SOUP_NAME} = '${sqlEscape(soupName)}' " +
-            "AND {$QUEUE_SOUP:$RECORD_ID} = '${sqlEscape(recordId)}' " +
-            "AND {$QUEUE_SOUP:$SEQUENCE} > $sequence ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
-        return queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }
+        val where = "{$QUEUE_SOUP:$SOUP_NAME} = '${sqlEscape(soupName)}' " +
+            "AND {$QUEUE_SOUP:$RECORD_ID} = '${sqlEscape(recordId)}' AND {$QUEUE_SOUP:$SEQUENCE} > $sequence"
+        return queryBySequence(store, SOUP_COLUMN, where, ::soupRow)
     }
 
     /** Points the entries (any status) of the record [fromId] of the soup to [toId]: only their `recordId` changes */
@@ -376,29 +356,21 @@ object SyncQueue {
     internal fun findEntriesReferencing(store: SmartStore, id: String): List<JSONObject> {
         // The raw JSON of an id made of simple characters appears verbatim in the entry, so a LIKE
         // narrows the scan (`_` in the pattern is a wildcard, which can only widen the result)
-        val sql = if (SIMPLE_ID.matches(id)) {
-            "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} WHERE {$QUEUE_SOUP:_soup} LIKE '%$id%'"
-        } else {
-            "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP}"
-        }
-        return queryAll(store, "$sql ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC") { row ->
-            row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) }
-        }
+        val where = if (SIMPLE_ID.matches(id)) "{$QUEUE_SOUP:_soup} LIKE '%$id%'" else null
+        return queryBySequence(store, SOUP_COLUMN, where, ::soupRow)
     }
 
     /** The record ids of all the queue entries (any soup, any status) */
     @Throws(JSONException::class)
     internal fun queuedRecordIds(store: SmartStore): Set<String> {
         if (!store.hasSoup(QUEUE_SOUP)) return emptySet()
-        return queryAll(store, "SELECT DISTINCT {$QUEUE_SOUP:$RECORD_ID} FROM {$QUEUE_SOUP}") { row -> row.getString(0) }.toSet()
+        return queryBySequence(store, "{$QUEUE_SOUP:$RECORD_ID}", null) { row -> row.getString(0) }.toSet()
     }
 
     /** Returns the entries with status [Status.PARKED], ordered by [SEQUENCE] */
     @Throws(JSONException::class)
     internal fun parkedEntries(store: SmartStore): List<JSONObject> {
-        val sql = "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} " +
-            "WHERE {$QUEUE_SOUP:$STATUS} = '${Status.PARKED.name}' ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
-        return queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }
+        return queryBySequence(store, SOUP_COLUMN, "{$QUEUE_SOUP:$STATUS} = '${Status.PARKED.name}'", ::soupRow)
     }
 
     /**
@@ -408,10 +380,9 @@ object SyncQueue {
      */
     @Throws(JSONException::class)
     internal fun snapshot(store: SmartStore): Pair<List<Long>, List<JSONObject>> {
-        val sql = "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
         val pending = ArrayList<Long>()
         val parked = ArrayList<JSONObject>()
-        for (entry in queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }) {
+        for (entry in queryBySequence(store, SOUP_COLUMN, null, ::soupRow)) {
             when (entry.optString(STATUS)) {
                 Status.PENDING.name -> pending.add(entry.getLong(SmartStore.SOUP_ENTRY_ID))
                 Status.PARKED.name -> parked.add(entry)
@@ -423,10 +394,8 @@ object SyncQueue {
     /** Returns the [Status.PENDING] entries with a sequence higher than [sequence], ordered by sequence */
     @Throws(JSONException::class)
     internal fun pendingEntriesAfter(store: SmartStore, sequence: Long): List<JSONObject> {
-        val sql = "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} " +
-            "WHERE {$QUEUE_SOUP:$STATUS} = '${Status.PENDING.name}' AND {$QUEUE_SOUP:$SEQUENCE} > $sequence " +
-            "ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
-        return queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }
+        val where = "{$QUEUE_SOUP:$STATUS} = '${Status.PENDING.name}' AND {$QUEUE_SOUP:$SEQUENCE} > $sequence"
+        return queryBySequence(store, SOUP_COLUMN, where, ::soupRow)
     }
 
     /**
@@ -494,8 +463,7 @@ object SyncQueue {
     /** Returns every entry of the queue, ordered by [SEQUENCE] */
     @Throws(JSONException::class)
     private fun allEntries(store: SmartStore): List<JSONObject> {
-        val sql = "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
-        return queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }
+        return queryBySequence(store, SOUP_COLUMN, null, ::soupRow)
     }
 
     /**
@@ -670,15 +638,42 @@ object SyncQueue {
         return modified
     }
 
+    private const val SOUP_COLUMN = "{$QUEUE_SOUP:_soup}"
+
+    private fun soupRow(row: org.json.JSONArray): JSONObject = row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) }
+
+    /**
+     * Reads the rows of [select] matching [where] in [SEQUENCE] order, page by page with a keyset (`sequence > last
+     * sequence read`) instead of offsets: an entry removed between two pages cannot shift the next page and make
+     * the read skip an entry.
+     */
+    private fun <T> queryBySequence(store: SmartStore, select: String, where: String?, mapRow: (org.json.JSONArray) -> T): List<T> {
+        val result = mutableListOf<T>()
+        var last = Long.MIN_VALUE
+        while (true) {
+            val sql = "SELECT $select, {$QUEUE_SOUP:$SEQUENCE} FROM {$QUEUE_SOUP} WHERE " +
+                (if (where != null) "($where) AND " else "") + "{$QUEUE_SOUP:$SEQUENCE} > $last ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
+            val rows = store.query(QuerySpec.buildSmartQuerySpec(sql, queryPageSize), 0)
+            for (i in 0 until rows.length()) {
+                val row = rows.getJSONArray(i)
+                result.add(mapRow(row))
+                last = row.getLong(row.length() - 1)
+            }
+            afterPageRead?.invoke()
+            if (rows.length() < queryPageSize) break
+        }
+        return result
+    }
+
     private fun <T> queryAll(store: SmartStore, sql: String, mapRow: (org.json.JSONArray) -> T): List<T> {
         val result = mutableListOf<T>()
         var page = 0
         while (true) {
-            val rows = store.query(QuerySpec.buildSmartQuerySpec(sql, QUERY_PAGE_SIZE), page)
+            val rows = store.query(QuerySpec.buildSmartQuerySpec(sql, queryPageSize), page)
             for (i in 0 until rows.length()) {
                 result.add(mapRow(rows.getJSONArray(i)))
             }
-            if (rows.length() < QUERY_PAGE_SIZE) break
+            if (rows.length() < queryPageSize) break
             page++
         }
         return result
@@ -778,7 +773,7 @@ object SyncQueue {
         imprecise: org.json.JSONArray? = null
     ) {
         val entry = JSONObject().apply {
-            put(SEQUENCE, nextSequence(store))
+            put(SEQUENCE, 0L) // replaced by the soup entry id below
             put(SOUP_NAME, soupName)
             put(RECORD_ID, recordId)
             sobjectType?.let { put(SOBJECT_TYPE, it) }
@@ -788,7 +783,13 @@ object SyncQueue {
             put(STATUS, Status.PENDING.name)
             put(ATTEMPTS, 0)
         }
-        store.create(QUEUE_SOUP, entry, false)
+        // The sequence is the soup entry id: it comes from an AUTOINCREMENT column, so it only grows and is never
+        // reused, even after the queue drains (a stale sequence of the app can not designate a newer entry).
+        // Entries of older queues have a sequence <= their entry id, so the new ones always sort after them.
+        val created = store.create(QUEUE_SOUP, entry, false)
+            ?: throw MobileSyncException("Failed to append entry to $QUEUE_SOUP")
+        created.put(SEQUENCE, created.getLong(SmartStore.SOUP_ENTRY_ID))
+        store.update(QUEUE_SOUP, created, created.getLong(SmartStore.SOUP_ENTRY_ID), false)
             ?: throw MobileSyncException("Failed to append entry to $QUEUE_SOUP")
     }
 
