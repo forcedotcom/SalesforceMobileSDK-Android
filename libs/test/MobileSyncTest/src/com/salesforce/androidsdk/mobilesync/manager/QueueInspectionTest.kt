@@ -448,6 +448,99 @@ class QueueInspectionTest {
     }
 
     @Test
+    fun test_givenDeferredUpsertWhoseBlockerIsRetriedDuringItsDestinationLookup_thenUpsertNotParkedAndSentAfterBlocker() {
+        insertCleanRecord(ACCOUNTS, "001X")
+        manager.updateLocal(ACCOUNTS, "001X", JSONObject().put("Name", "a"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync() // A parked
+        manager.createLocal(ACCOUNTS, account("local_b").put("ExtId__c", "ext-2")) // B: lands on 001X, behind A
+        client.requests.clear()
+        client.responder = { if (it.method == RestRequest.RestMethod.GET) Reply(200, """{"Id":"001X"}""") else null }
+        client.onRequest = { request ->
+            if (request.method == RestRequest.RestMethod.GET) {
+                client.onRequest = null
+                retryAllParked()
+            }
+        }
+
+        val first = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, first.status)
+        assertEquals(listOf("PENDING", "PENDING"), statuses())
+
+        client.requests.clear()
+        val second = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertEquals(listOf("PATCH Account/001X", "PATCH Account/ExtId__c/ext-2"), client.requestLines().filter { !it.startsWith("GET") })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenChainOfDependants_whenBlockerRetriedAndUnrelatedRequestRejected_thenWholeChainStaysPending() {
+        insertCleanRecord(ACCOUNTS, "001R")
+        insertCleanRecord(ACCOUNTS, "001W")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "a"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync() // A parked
+        manager.updateLocal(ACCOUNTS, "001W", JSONObject().put("Name", "u"))
+        manager.createLocal(CONTACTS, contact("local_b").put("AccountId", "001R")) // B refers to A
+        manager.createLocal(ACCOUNTS, account("local_c").put("Description", "local_b")) // C refers to B
+        client.requests.clear()
+        client.responder = { if (it.path.endsWith("001W")) Reply(400, REJECTED) else null }
+        client.onRequest = { request ->
+            if (request.path.endsWith("001W")) {
+                client.onRequest = null
+                retryAllParked()
+            }
+        }
+
+        val first = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, first.status)
+        assertEquals(listOf("PATCH Account/001W"), client.requestLines())
+        assertEquals(listOf("PENDING", "PARKED", "PENDING", "PENDING"), statuses())
+
+        client.requests.clear()
+        client.nextIds.add("003B")
+        client.nextIds.add("001C")
+        client.responder = { null }
+        val second = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertEquals(listOf("PATCH Account/001R", "POST Contact", "POST Account"), client.requestLines())
+    }
+
+    @Test
+    fun test_givenBlockerRetriedBetweenParkDecisionAndParkWrite_thenDependantNotParkedAndSentAfterBlocker() {
+        insertCleanRecord(ACCOUNTS, "001R")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "a"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync() // A parked
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "b")) // B behind A
+        client.requests.clear()
+        client.responder = { null }
+        QueueSyncUpTask.beforeParkWrite = {
+            QueueSyncUpTask.beforeParkWrite = null
+            retryAllParked()
+        }
+        try {
+            val first = runQueueSync()
+
+            assertEquals(SyncState.Status.DONE, first.status)
+            assertEquals(emptyList<String>(), client.requestLines())
+            assertEquals(listOf("PENDING", "PENDING"), statuses())
+        } finally {
+            QueueSyncUpTask.beforeParkWrite = null
+        }
+
+        val second = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertEquals(listOf("a", "b"), client.requests.map { it.getRequestBodyAsJson().getString("Name") })
+    }
+
+    @Test
     fun test_givenEntryAppendedBetweenPages_whenSnapshotRead_thenNotInSnapshot() {
         insertCleanRecord(ACCOUNTS, "001R")
         for (i in 1..4) manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "n$i"))

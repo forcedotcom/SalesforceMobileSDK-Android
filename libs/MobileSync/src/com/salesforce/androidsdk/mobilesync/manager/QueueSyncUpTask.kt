@@ -321,13 +321,16 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         }
         if (remaining > 0) blockDestination(target, entryId, entry, counted = false)
         if (!park) return // left pending: not sent in this run, the app has nothing to retry
-        entry.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
-        // Only the status is written, into the row as it is now: a sync down may have rewritten its references (remapped a
-        // local id) since this snapshot was read, and it may have dropped the entry
-        SyncQueue.inTransaction(store, soupName) {
-            SyncQueue.readEntry(store, entryId)?.let { fresh ->
-                fresh.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
-                updateOrThrow(SyncQueue.QUEUE_SOUP, fresh, entryId)
+        beforeParkWrite?.invoke()
+        // The lookups are done (cached): the blockers and the entry are read again in the transaction that writes
+        // the status, since the app may have retried a blocker (or the entry) while the requests were in flight
+        SyncQueue.inTransaction(store, SyncQueue.QUEUE_SOUP) {
+            val current = SyncQueue.readEntry(store, entryId)
+            if (current != null && current.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name &&
+                liveDecision(target, entryId, entry)
+            ) {
+                entry.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
+                updateOrThrow(SyncQueue.QUEUE_SOUP, entry, entryId)
             }
         }
     }
@@ -1158,6 +1161,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         private const val NO_FIELDLIST_ERROR = "404 on update: no fieldlist to re-create the record"
         private const val CONFLICT_ERROR = "Server record changed since the last sync down"
         private const val DELETED_ERROR = "Server record was deleted"
+
+        /** Test hook: called when a dependant has been decided to be parked, right before the transaction that writes it */
+        @Volatile
+        internal var beforeParkWrite: (() -> Unit)? = null
 
         /** Test hook: called once the replay has read the queue (see [replayQueue]), before it replays anything */
         @Volatile
