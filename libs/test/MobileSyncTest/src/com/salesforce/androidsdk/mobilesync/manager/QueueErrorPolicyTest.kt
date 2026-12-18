@@ -537,6 +537,50 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_givenRejectedUpsertAndRecreateGivingItsExternalId_whenLaterEditOfRecreatedRecord_thenEditWaitsAndWinsAfterRetry() {
+        insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Secret" to "no"))
+        // U: a local upsert that will be rejected, its destination lookup answers 404 (nothing there yet)
+        manager.createLocal(ACCOUNTS, account("local_u").put("Name", "older").put("ExtId__c", "X"))
+        // Only assigns the external id of U to B: sent, B is gone (404), re-created under OVERWRITE with the external id
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "X"))
+        // Newer edit of B: now remapped to the re-created record, which is U's destination
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "newer"))
+        client.nextIds.add("001NEW")
+        var recreated = false
+        client.responder = {
+            when {
+                it.method == RestMethod.POST -> { recreated = true; null }
+                it.method == RestMethod.GET -> if (recreated) Reply(200, """{"Id":"001NEW","attributes":{}}""") else Reply(404, NOT_FOUND)
+                it.path.endsWith("Account/001B") -> Reply(404, NOT_FOUND)
+                it.path.endsWith("Account/001NEW") -> null
+                else -> Reply(400, REJECTED) // the upsert of U
+            }
+        }
+        val options = SyncOptions.optionsForSyncUp(listOf("Name", "ExtId__c"), MergeMode.OVERWRITE)
+
+        val first = runQueueSync(QueueSyncUpTarget("ExtId__c"), options)
+
+        assertEquals(SyncState.Status.DONE, first.status)
+        // The newer edit must not be sent before U: it stays queued (parked) behind it
+        assertTrue(client.requestLines().toString(), client.requestLines().none { it == "PATCH Account/001NEW" })
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+
+        // U repaired and unparked: the older Name is sent first, then the newer one wins
+        client.requests.clear()
+        client.responder = null
+        unparkAll()
+        val second = runQueueSync(QueueSyncUpTarget("ExtId__c"), options)
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        val lines = client.requestLines()
+        assertEquals(2, lines.size)
+        assertTrue(lines[0].toString(), lines[0].contains("ExtId__c/X"))
+        assertEquals("PATCH Account/001NEW", lines[1])
+        assertEquals("newer", client.requests[1].getRequestBodyAsJson().getString("Name"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
     fun test_givenLookupFailureAndMaxAttemptsOne_whenSyncUp_thenUpsertParkedAndSyncFails() {
         insertCleanRecord(ACCOUNTS, "001R", "Account")
         manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))

@@ -357,10 +357,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         when (result.outcome) {
             Outcome.SUCCESS -> {
                 // Only a write the server accepted (2xx) can move an external id
-                if (result.serverChanged) {
-                    destinations.clear()
-                    for ((id, _) in deferredUpserts) staleUpserts.add(id)
-                }
+                if (result.serverChanged) serverWriteSucceeded()
                 onSuccess(target, entryId, entry, kind, soupName, recordId, recordEntryId, result.serverId)
             }
             Outcome.RECORD_ERROR ->
@@ -375,6 +372,16 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 throw MobileSyncException("Sync up of $kind $sobjectType $recordId failed: ${result.error}")
             }
         }
+    }
+
+    /**
+     * A write the server accepted may have moved an external id: the cached destinations are dropped and
+     * the deferred upserts are looked up again before an entry that could target them is considered
+     * (see [refreshDeferredDestinations]).
+     */
+    private fun serverWriteSucceeded() {
+        destinations.clear()
+        for ((id, _) in deferredUpserts) staleUpserts.add(id)
     }
 
     /**
@@ -425,7 +432,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         }
         when (result.outcome) {
             Outcome.SUCCESS -> {
-                destinations.clear()
+                // A re-create under OVERWRITE may give an external id to another record, like any accepted write
+                serverWriteSucceeded()
                 // The answer is handled like the one of a CREATE for the old id: the UPDATE entry goes, the record
                 // gets the new id, the entries that name the old id are rewritten
                 onSuccess(target, entryId, entry, SyncQueue.Kind.CREATE, soupName, recordId, recordEntryId, result.serverId)
