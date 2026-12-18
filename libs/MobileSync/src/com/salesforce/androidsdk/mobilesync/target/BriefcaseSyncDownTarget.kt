@@ -33,6 +33,8 @@ import com.salesforce.androidsdk.mobilesync.util.BriefcaseObjectInfo
 import com.salesforce.androidsdk.mobilesync.util.Constants
 import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
 import com.salesforce.androidsdk.mobilesync.util.SyncQueue
+import com.salesforce.androidsdk.mobilesync.util.SyncState.MergeMode
+import com.salesforce.androidsdk.smartstore.store.SmartStore
 import com.salesforce.androidsdk.rest.PrimingRecordsResponse
 import com.salesforce.androidsdk.rest.RestRequest
 import com.salesforce.androidsdk.util.JSONObjectHelper
@@ -158,6 +160,43 @@ open class BriefcaseSyncDownTarget internal constructor(
             countGhosts += localIdSize
         }
         return countGhosts
+    }
+
+    /**
+     * With [MergeMode.LEAVE_IF_CHANGED] each record is checked against the dirty rows of its own object's soup,
+     * by that object's id field: the same soup and id field the record is saved with. The check is read again inside
+     * the transaction that saves the page.
+     */
+    @Throws(JSONException::class)
+    override fun saveRecordsToLocalStore(
+        syncManager: SyncManager, soupName: String, records: JSONArray,
+        syncId: Long, mergeMode: MergeMode
+    ) {
+        if (mergeMode != MergeMode.LEAVE_IF_CHANGED) {
+            saveRecordsToLocalStore(syncManager, soupName, records, syncId)
+            return
+        }
+        val smartStore = syncManager.smartStore
+        synchronized(smartStore.database) {
+            try {
+                smartStore.beginTransaction()
+                val dirtyBySoup = HashMap<Pair<String, String>, Set<String>>()
+                val toSave = JSONArray()
+                for (i in 0 until records.length()) {
+                    val record = records.getJSONObject(i)
+                    val info = getMatchingBriefcaseInfo(record)
+                    val id = info?.let { SmartStore.project(record, it.idFieldName)?.toString() }
+                    val dirty = info?.let {
+                        dirtyBySoup.getOrPut(it.soupName to it.idFieldName) { getDirtyRecordIds(syncManager, it.soupName, it.idFieldName) }
+                    }
+                    if (id == null || dirty == null || !dirty.contains(id)) toSave.put(record)
+                }
+                saveRecordsToLocalStore(syncManager, soupName, toSave, syncId)
+                smartStore.setTransactionSuccessful()
+            } finally {
+                smartStore.endTransaction()
+            }
+        }
     }
 
     @Throws(JSONException::class)

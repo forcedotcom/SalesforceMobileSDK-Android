@@ -745,6 +745,23 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_givenLaterEntryParkedAsDependant_whenEarlierIndependentEditOfItsRecord_thenEarlierEditStillSent() {
+        insertCleanRecord(ACCOUNTS, "001A", "Account")
+        insertCleanRecord(ACCOUNTS, "001B", "Account")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "a1"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "b1"))
+        // Refers to A: parked with A's rejected edit, but only what comes after it must wait for it
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("AccountId", "001A"))
+        client.responder = { if (it.path.endsWith("Account/001A")) Reply(400, REJECTED) else null }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PATCH Account/001A", "PATCH Account/001B"), client.requestLines())
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+    }
+
+    @Test
     fun test_givenUnparkedCreateRoot_whenDependantsParked_thenRemappedOnSuccess() {
         manager.createLocal(ACCOUNTS, account("local_p"))
         manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_p"))

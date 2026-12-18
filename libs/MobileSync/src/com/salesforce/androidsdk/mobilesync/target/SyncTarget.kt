@@ -225,7 +225,9 @@ abstract class SyncTarget @JvmOverloads constructor(
     private fun queueIdBeforeSave(smartStore: SmartStore, soupName: String, record: JSONObject, idFieldName: String?): String? {
         if (idFieldName == null || idFieldName == Constants.ID) return record.optString(Constants.ID).takeIf { it.isNotEmpty() }
         val soupEntryId = if (record.has(SmartStore.SOUP_ENTRY_ID)) record.getLong(SmartStore.SOUP_ENTRY_ID)
-        else record.optString(idFieldName).takeIf { it.isNotEmpty() }?.let { smartStore.lookupSoupEntryId(soupName, idFieldName, it) } ?: -1L
+        // The value is found along the (dotted) path like SmartStore's upsert does
+        else SmartStore.project(record, idFieldName)?.toString()?.takeIf { it.isNotEmpty() }
+            ?.let { smartStore.lookupSoupEntryId(soupName, idFieldName, it) } ?: -1L
         if (soupEntryId == -1L) return null
         return smartStore.retrieve(soupName, soupEntryId).optJSONObject(0)?.optString(Constants.ID)?.takeIf { it.isNotEmpty() }
     }

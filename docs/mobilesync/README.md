@@ -257,7 +257,7 @@ The 15- and 18-character forms of a server id are one record. The `(soupName, lo
 
 #### Parked entries
 
-A parked entry has `status` `PARKED` and is never replayed or counted in `totalSize`. Its dependants (later entries of the same record, entries that refer to it, upserts on the same external id) are parked with it.
+A parked entry has `status` `PARKED` and is never replayed or counted in `totalSize`. Its dependants (later entries of the same record, entries that refer to it, upserts on the same external id) are parked with it. A parked dependant makes only the entries queued **after it** wait: an earlier independent entry of the same record is still sent.
 
 - There is no public inspection, unpark or discard API yet. Query the queue soup with SmartStore, for example:
 
@@ -285,7 +285,7 @@ Android-specific:
 - `QueueSyncUpTarget` rejects any `idFieldName` other than `Id`. The write API requires an indexed `Id` in the record soup. A custom `idFieldName` is supported only for records saved by sync down.
 - `mobilesync_queue` and `syncs_soup` are not reserved: setup alters the indexes of an existing soup with one of these names if its schema differs, so an app must not own a soup with either name. Marker-based ownership for both soups is tracked as W-25146001 (iOS) and W-25146003 (Android).
 - Lookup fields in the record-soup copies of later, still-unsent records keep the local id. Their queue entries are remapped (that is what is sent) and the copies heal on the next sync down. Tracked as W-25080581 (iOS) and W-25080584 (Android).
-- Queue entries are keyed by the record's `Id`. A sync down whose target uses another `idFieldName` drops the entries of the `Id` of the row the save replaced (read before the save, none for a new row), not the entries of the id field's value, which can belong to an unrelated row.
+- Queue entries are keyed by the record's `Id`. A sync down whose target uses another `idFieldName` drops the entries of the `Id` of the row the save replaced (read before the save, along the dotted path of `idFieldName` like SmartStore's upsert; none for a new row), not the entries of the id field's value, which can belong to an unrelated row.
 - A sync-down save whose SmartStore write returns `null` without an exception rolls back and fails the sync down (records and entries unchanged).
 
 Behavior shared with iOS:
@@ -473,7 +473,7 @@ BriefcaseSyncDownTarget(infos: List<BriefcaseObjectInfo>, countIdsPerRetrieve: I
 
 `BriefcaseObjectInfo` fields: `soupName`, `sobjectType`, `fieldlist`, `idFieldName`, `modificationDateFieldName`.
 
-Uses `/connect/briefcase/priming-records` with relay-token pagination, then Collection Retrieve for full records. Routes records to different soups based on `attributes.type`. Ghost cleanup paginates the priming API without a timestamp filter.
+Uses `/connect/briefcase/priming-records` with relay-token pagination, then Collection Retrieve for full records. Routes records to different soups based on `attributes.type`. Ghost cleanup paginates the priming API without a timestamp filter. Under `LEAVE_IF_CHANGED` each record is checked against the dirty rows of its own object's soup, by that object's `idFieldName` (read along the dotted path), the same soup and field it is saved with.
 
 ---
 

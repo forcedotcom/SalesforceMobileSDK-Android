@@ -141,6 +141,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             checkIfStopRequested()
             val entry = SyncQueue.readEntry(store, entryId)
             remaining = entryIds.size - i - 1
+            if (entry != null) applyLaterBlocks(target, entry.optLong(SyncQueue.SEQUENCE))
             if (entry != null && staleUpserts.isNotEmpty()) refreshDeferredDestinations(target, entry)
             if (entry != null && entryId in parkedUpserts && entry.optString(SyncQueue.STATUS) == SyncQueue.Status.PARKED.name) {
                 if (remaining > 0) {
@@ -291,16 +292,42 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
      */
     @Throws(JSONException::class)
     private fun parkDependants(target: QueueSyncUpTarget, root: JSONObject) {
+        // The candidates are decided in order, each one seeing what the previous ones block. What they block applies
+        // only to the entries queued after them, so it is added to the run's blocks when the replay gets past them
+        // ([applyLaterBlocks]), not now: an earlier independent entry of the same record must still be sent.
+        val saved = Quadruple(HashSet(blockedRecords), HashSet(blockedTypedIds), HashSet(blockedUpserts), HashSet(blockedIds))
         for (candidate in SyncQueue.pendingEntriesAfter(store, root.getLong(SyncQueue.SEQUENCE))) {
             if (isExempt(candidate) || !dependsOnBlocked(target, candidate)) continue
             val soupName = candidate.optString(SyncQueue.SOUP_NAME)
-            block(target, soupName, mapId(soupName, candidate.optString(SyncQueue.RECORD_ID)), candidate)
+            val recordId = mapId(soupName, candidate.optString(SyncQueue.RECORD_ID))
+            block(target, soupName, recordId, candidate)
+            laterBlocks.add(LaterBlock(candidate.optLong(SyncQueue.SEQUENCE), soupName, recordId, JSONObject(candidate.toString())))
             candidate.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
             updateOrThrow(SyncQueue.QUEUE_SOUP, candidate, candidate.getLong(SmartStore.SOUP_ENTRY_ID))
             // Its destination (an upsert may land on an existing record) is resolved when the replay reaches it
             if (target.entryUpsertExternalId(candidate) != null && candidate.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name) {
                 parkedUpserts.add(candidate.getLong(SmartStore.SOUP_ENTRY_ID))
             }
+        }
+        blockedRecords.clear(); blockedRecords.addAll(saved.first)
+        blockedTypedIds.clear(); blockedTypedIds.addAll(saved.second)
+        blockedUpserts.clear(); blockedUpserts.addAll(saved.third)
+        blockedIds.clear(); blockedIds.addAll(saved.fourth)
+    }
+
+    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    /** What a dependant parked ahead of the replay blocks, from its [sequence] on */
+    private class LaterBlock(val sequence: Long, val soupName: String, val recordId: String, val entry: JSONObject)
+
+    /** The dependants parked ahead of the replay (by [parkDependants]), in sequence order */
+    private val laterBlocks = ArrayList<LaterBlock>()
+
+    /** The replay is at [sequence]: the blocks of the dependants parked before it now apply */
+    private fun applyLaterBlocks(target: QueueSyncUpTarget, sequence: Long) {
+        while (laterBlocks.isNotEmpty() && laterBlocks.first().sequence < sequence) {
+            val later = laterBlocks.removeAt(0)
+            block(target, later.soupName, later.recordId, later.entry)
         }
     }
 

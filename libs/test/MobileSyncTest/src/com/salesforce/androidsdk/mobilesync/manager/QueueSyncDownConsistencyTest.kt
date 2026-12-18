@@ -299,6 +299,57 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenNestedIdPath_whenSaveRecords_thenEntriesOfReplacedRowDropped() {
+        store.registerSoup(
+            "nested",
+            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("Parent.Id", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+        )
+        store.create(
+            "nested",
+            JSONObject().put("Id", "A").put("Parent", JSONObject().put("Id", "P1")).put("attributes", JSONObject().put("type", "Thing"))
+                .put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_CREATED, false)
+                .put(SyncTarget.LOCALLY_UPDATED, false).put(SyncTarget.LOCALLY_DELETED, false)
+        )
+        manager.updateLocal("nested", "A", JSONObject().put("Name", "stale"))
+        assertEquals(1, queueEntries().length())
+        val target = SoqlSyncDownTarget("Parent.Id", "LastModifiedDate", "SELECT Parent.Id FROM Thing")
+
+        target.saveRecordsToLocalStore(
+            manager, "nested",
+            JSONArray().put(JSONObject().put("Id", "A").put("Parent", JSONObject().put("Id", "P1")).put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Thing"))),
+            1L
+        )
+
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenBriefcaseWithCustomIdField_whenSaveLeaveIfChanged_thenDirtyRowAndEntryKept() {
+        store.registerSoup(
+            "custom",
+            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("MyId", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+        )
+        store.create(
+            "custom",
+            JSONObject().put("Id", "A").put("MyId", "B").put("Name", "n").put("attributes", JSONObject().put("type", "Thing"))
+                .put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_CREATED, false)
+                .put(SyncTarget.LOCALLY_UPDATED, false).put(SyncTarget.LOCALLY_DELETED, false)
+        )
+        manager.updateLocal("custom", "A", JSONObject().put("Name", "local"))
+        val target = BriefcaseSyncDownTarget(listOf(BriefcaseObjectInfo("custom", "Thing", listOf("Id", "MyId", "Name"), "MyId")))
+        val page = JSONArray().put(
+            JSONObject().put("Id", "A").put("MyId", "B").put("Name", "server").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000")
+                .put("attributes", JSONObject().put("type", "Thing"))
+        )
+
+        target.saveRecordsToLocalStore(manager, "custom", page, 1L, MergeMode.LEAVE_IF_CHANGED)
+
+        val row = store.query(QuerySpec.buildExactQuerySpec("custom", "MyId", "B", null, null, 10), 0).getJSONObject(0)
+        assertEquals("local", row.getString("Name"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
     fun test_givenDirtyRecordWithEntry_whenCleanGhosts_thenRecordAndEntryKept() {
         insertCleanRecord(ACCOUNTS, "001A")
         insertCleanRecord(ACCOUNTS, "001B")
