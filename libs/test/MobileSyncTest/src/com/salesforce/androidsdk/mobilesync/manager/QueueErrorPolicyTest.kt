@@ -418,6 +418,22 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_given404OnUpdateWithOverwrite_whenFieldClearedOffline_thenRecreateSendsExplicitNull() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account", mapOf("Phone" to "123"))
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1").put("Phone", JSONObject.NULL))
+        client.nextIds.add("001NEW")
+        client.responder = { if (it.path.endsWith("Account/001U") && it.method.name == "PATCH" && client.requests.size == 1) Reply(404, NOT_FOUND) else null }
+
+        val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name", "Phone"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        val body = client.requests[1].getRequestBodyAsJson()
+        assertEquals("POST Account", client.requestLines()[1])
+        // The cleared field is sent as null (like a PATCH or a CREATE does): the server must not apply its default
+        assertTrue(body.toString(), body.has("Phone") && body.isNull("Phone"))
+    }
+
+    @Test
     fun test_given404OnUpdateWithOverwriteWithoutFieldlist_whenSyncUp_thenParkedWithExplicitError() {
         insertCleanRecord(ACCOUNTS, "001U", "Account")
         manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
@@ -785,6 +801,34 @@ class QueueErrorPolicyTest {
         // The newer edit must not go before the older one that waits for the rejected edit
         assertTrue(client.requestLines().toString(), client.requestLines().none { it == "PATCH Contact/003C" })
         assertEquals(listOf("PARKED", "PARKED", "PARKED"), statuses())
+    }
+
+    @Test
+    fun test_givenTwoRootsEachParkingADependant_whenUpsertLandsOnRecordOfSecondRootsDependant_thenUpsertWaits() {
+        insertCleanRecord(ACCOUNTS, "001A", "Account")
+        insertCleanRecord(ACCOUNTS, "001B", "Account")
+        insertCleanRecord(CONTACTS, "003C", "Contact")
+        insertCleanRecord(CONTACTS, "003D", "Contact")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "a1")) // root 1, rejected
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "b1")) // root 2, rejected
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("AccountId", "001B")) // parked by root 2
+        manager.createLocal(CONTACTS, contact("local_u").put("ExtId__c", "x1")) // upsert, lands on 003C
+        manager.updateLocal(CONTACTS, "003D", JSONObject().put("AccountId", "001A")) // parked by root 1, queued after the upsert
+        client.responder = {
+            when {
+                it.path.endsWith("Account/001A") || it.path.endsWith("Account/001B") -> Reply(400, REJECTED)
+                it.method == RestMethod.PATCH -> Reply(204, "")
+                it.method == RestMethod.GET -> Reply(200, """{"Id":"003C","attributes":{}}""")
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // The upsert (newer than the edit of 003C that waits for root 2) must not overtake it
+        assertTrue(client.requestLines().toString(), client.requestLines().none { it == "PATCH Contact/ExtId__c/x1" })
+        assertEquals(listOf("PARKED", "PARKED", "PARKED", "PARKED", "PARKED"), statuses())
     }
 
     @Test

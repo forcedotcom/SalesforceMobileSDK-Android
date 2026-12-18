@@ -266,7 +266,7 @@ SELECT {mobilesync_queue:_soup} FROM {mobilesync_queue}
 WHERE {mobilesync_queue:status} = 'PARKED' ORDER BY {mobilesync_queue:sequence}
 ```
 
-- Each entry carries `lastError`, `attempts`, `soupName`, `recordId` and `kind`.
+- Each entry carries `attempts`, `soupName`, `recordId` and `kind`. `lastError` is only there when a request failed for it: a dependant parked before any send (because the entry it depends on is parked) has none, so read it as optional (`optString`).
 - Putting entries back to `PENDING` is internal for now (`SyncQueue.unpark`, `internal`). The next run then sends them in `sequence` order.
 
 #### Tests
@@ -291,6 +291,7 @@ Android-specific:
 Behavior shared with iOS:
 
 - `createFieldlist` / `updateFieldlist` are ignored; `mergeMode` and `fieldlist` are read only by the 404 re-create; there is no conflict check yet.
+- The 404 re-create sends the fields of `fieldlist` present in the record, a cleared field (JSON null) as an explicit null like any `CREATE` or `PATCH`.
 - A plain `CREATE` or a 404 re-create is a `POST`: if the server commits it but the answer or the local commit is lost, a retry creates a second record. Set `externalIdFieldName` to a **Unique** External Id field with a stable value to make the CREATE an upsert.
 - **In-flight race:** if a sync down saves a record while the replay is already sending an entry of that record, the entry's row is dropped but the request may already be on the wire. The server then holds the local edit, and the next sync down brings it back.
 - **Interrupted `CREATE`:** a `CREATE` whose answer was lost is not dropped by sync down (its local id is never a server id) and is sent again on the next run.

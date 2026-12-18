@@ -39,6 +39,7 @@ import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget.QueryType.soql
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget.QueryType.sosl
 import com.salesforce.androidsdk.mobilesync.util.Constants
 import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
+import com.salesforce.androidsdk.smartstore.store.SmartStore
 import com.salesforce.androidsdk.util.JSONObjectHelper
 import org.json.JSONArray
 import org.json.JSONException
@@ -341,7 +342,7 @@ abstract class SyncDownTarget : SyncTarget {
         val arr = JSONArray()
         for (i in 0 until records.length()) {
             val record = records.getJSONObject(i)
-            val id = JSONObjectHelper.optString(record, idField)
+            val id = SmartStore.project(record, idField)?.toString()
             if (id == null || !idsToSkip.contains(id)) arr.put(record)
         }
         return arr

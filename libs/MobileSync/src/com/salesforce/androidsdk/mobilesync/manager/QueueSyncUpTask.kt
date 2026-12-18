@@ -301,7 +301,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             val soupName = candidate.optString(SyncQueue.SOUP_NAME)
             val recordId = mapId(soupName, candidate.optString(SyncQueue.RECORD_ID))
             block(target, soupName, recordId, candidate)
-            laterBlocks.add(LaterBlock(candidate.optLong(SyncQueue.SEQUENCE), candidate.getLong(SmartStore.SOUP_ENTRY_ID)))
+            addLaterBlock(LaterBlock(candidate.optLong(SyncQueue.SEQUENCE), candidate.getLong(SmartStore.SOUP_ENTRY_ID)))
             candidate.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
             updateOrThrow(SyncQueue.QUEUE_SOUP, candidate, candidate.getLong(SmartStore.SOUP_ENTRY_ID))
             // Its destination (an upsert may land on an existing record) is resolved when the replay reaches it
@@ -322,6 +322,12 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
     /** The dependants parked ahead of the replay (by [parkDependants]), in sequence order */
     private val laterBlocks = ArrayList<LaterBlock>()
+
+    /** Several roots parking in turn do not queue their dependants in sequence order: the list is kept sorted */
+    private fun addLaterBlock(later: LaterBlock) {
+        val index = laterBlocks.indexOfFirst { it.sequence > later.sequence }
+        if (index < 0) laterBlocks.add(later) else laterBlocks.add(index, later)
+    }
 
     /** The replay is at [sequence]: the blocks of the dependants parked before it now apply */
     private fun applyLaterBlocks(target: QueueSyncUpTarget, sequence: Long) {
@@ -452,8 +458,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         for (field in fieldlist) {
             // Never sent: the id, the attributes, the sync bookkeeping fields and the SmartStore fields
             if (field == target.idFieldName || field == Constants.ID || field == Constants.ATTRIBUTES ||
-                field.startsWith("__") || field.startsWith("_soup") || !record.has(field) || record.isNull(field)
+                field.startsWith("__") || field.startsWith("_soup") || !record.has(field)
             ) continue
+            // A cleared field (JSON null) is sent as null, like any CREATE or PATCH does: the server must not apply its default
             body[field] = record.get(field)
         }
         val result = try {

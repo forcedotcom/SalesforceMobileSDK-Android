@@ -226,7 +226,7 @@ abstract class SyncTarget @JvmOverloads constructor(
         if (idFieldName == null || idFieldName == Constants.ID) return record.optString(Constants.ID).takeIf { it.isNotEmpty() }
         val soupEntryId = if (record.has(SmartStore.SOUP_ENTRY_ID)) record.getLong(SmartStore.SOUP_ENTRY_ID)
         // The value is found along the (dotted) path like SmartStore's upsert does
-        else SmartStore.project(record, idFieldName)?.toString()?.takeIf { it.isNotEmpty() }
+        else SmartStore.project(record, idFieldName)?.toString()
             ?.let { smartStore.lookupSoupEntryId(soupName, idFieldName, it) } ?: -1L
         if (soupEntryId == -1L) return null
         return smartStore.retrieve(soupName, soupEntryId).optJSONObject(0)?.optString(Constants.ID)?.takeIf { it.isNotEmpty() }
