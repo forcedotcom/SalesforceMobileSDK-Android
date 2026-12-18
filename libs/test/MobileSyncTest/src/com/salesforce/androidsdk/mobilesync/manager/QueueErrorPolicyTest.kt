@@ -762,6 +762,32 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_givenDependantParkedUpfrontAndItsRecordRemappedByEarlierUpsert_whenEditOfServerRecordInOtherSoup_thenEditWaits() {
+        insertCleanRecord(ACCOUNTS, "001A", "Account")
+        // The server record the upsert will land on, with a row of its own in another soup
+        insertCleanRecord(ACCOUNTS, "003C", "Contact")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "a1")) // rejected
+        manager.createLocal(CONTACTS, contact("local_l").put("ExtId__c", "x1")) // independent upsert, lands on 003C
+        manager.updateLocal(CONTACTS, "local_l", JSONObject().put("AccountId", "001A")) // older edit: parked upfront
+        manager.updateLocal(ACCOUNTS, "003C", JSONObject().put("Name", "newer")) // newer edit of 003C, other soup
+        client.responder = {
+            when {
+                it.path.endsWith("Account/001A") -> Reply(400, REJECTED)
+                it.method == RestMethod.PATCH -> Reply(204, "")
+                it.method == RestMethod.GET -> Reply(200, """{"Id":"003C","attributes":{}}""")
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // The newer edit must not go before the older one that waits for the rejected edit
+        assertTrue(client.requestLines().toString(), client.requestLines().none { it == "PATCH Contact/003C" })
+        assertEquals(listOf("PARKED", "PARKED", "PARKED"), statuses())
+    }
+
+    @Test
     fun test_givenUnparkedCreateRoot_whenDependantsParked_thenRemappedOnSuccess() {
         manager.createLocal(ACCOUNTS, account("local_p"))
         manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_p"))

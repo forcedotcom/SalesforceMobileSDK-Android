@@ -164,8 +164,8 @@ open class BriefcaseSyncDownTarget internal constructor(
 
     /**
      * With [MergeMode.LEAVE_IF_CHANGED] each record is checked against the dirty rows of its own object's soup,
-     * by that object's id field: the same soup and id field the record is saved with. The check is read again inside
-     * the transaction that saves the page.
+     * by that object's id field (the same soup and id field the record is saved with), and against [getIdsToSkip]
+     * (so an override is honored), compared on that id field. Both are read again inside the transaction that saves the page.
      */
     @Throws(JSONException::class)
     override fun saveRecordsToLocalStore(
@@ -180,6 +180,8 @@ open class BriefcaseSyncDownTarget internal constructor(
         synchronized(smartStore.database) {
             try {
                 smartStore.beginTransaction()
+                // The overridable policy of the target (the dirty ids of all its soups by default), plus the per-object check
+                val idsToSkip = getIdsToSkip(syncManager, soupName)
                 val dirtyBySoup = HashMap<Pair<String, String>, Set<String>>()
                 val toSave = JSONArray()
                 for (i in 0 until records.length()) {
@@ -189,7 +191,7 @@ open class BriefcaseSyncDownTarget internal constructor(
                     val dirty = info?.let {
                         dirtyBySoup.getOrPut(it.soupName to it.idFieldName) { getDirtyRecordIds(syncManager, it.soupName, it.idFieldName) }
                     }
-                    if (id == null || dirty == null || !dirty.contains(id)) toSave.put(record)
+                    if (id == null || (dirty?.contains(id) != true && !idsToSkip.contains(id))) toSave.put(record)
                 }
                 saveRecordsToLocalStore(syncManager, soupName, toSave, syncId)
                 smartStore.setTransactionSuccessful()

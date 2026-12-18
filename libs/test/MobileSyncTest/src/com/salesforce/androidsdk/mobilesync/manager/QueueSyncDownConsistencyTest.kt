@@ -350,6 +350,23 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenBriefcaseSubclassSkippingExtraId_whenSaveLeaveIfChanged_thenExtraIdSkippedToo() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(ACCOUNTS, "001X")
+        val infos = listOf(BriefcaseObjectInfo(ACCOUNTS, "Account", listOf("Id", "Name")))
+        val target = object : BriefcaseSyncDownTarget(infos) {
+            override fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> =
+                super.getIdsToSkip(syncManager, soupName) + "001X" // a clean record the app wants left alone
+        }
+        val page = JSONArray().put(serverRecord("001A", "s")).put(serverRecord("001X", "sx"))
+
+        target.saveRecordsToLocalStore(manager, ACCOUNTS, page, 1L, MergeMode.LEAVE_IF_CHANGED)
+
+        assertEquals("s", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
+        assertEquals("name-001X", findRecord(ACCOUNTS, "001X")!!.getString("Name"))
+    }
+
+    @Test
     fun test_givenDirtyRecordWithEntry_whenCleanGhosts_thenRecordAndEntryKept() {
         insertCleanRecord(ACCOUNTS, "001A")
         insertCleanRecord(ACCOUNTS, "001B")

@@ -301,7 +301,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             val soupName = candidate.optString(SyncQueue.SOUP_NAME)
             val recordId = mapId(soupName, candidate.optString(SyncQueue.RECORD_ID))
             block(target, soupName, recordId, candidate)
-            laterBlocks.add(LaterBlock(candidate.optLong(SyncQueue.SEQUENCE), soupName, recordId, JSONObject(candidate.toString())))
+            laterBlocks.add(LaterBlock(candidate.optLong(SyncQueue.SEQUENCE), candidate.getLong(SmartStore.SOUP_ENTRY_ID)))
             candidate.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
             updateOrThrow(SyncQueue.QUEUE_SOUP, candidate, candidate.getLong(SmartStore.SOUP_ENTRY_ID))
             // Its destination (an upsert may land on an existing record) is resolved when the replay reaches it
@@ -318,7 +318,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     /** What a dependant parked ahead of the replay blocks, from its [sequence] on */
-    private class LaterBlock(val sequence: Long, val soupName: String, val recordId: String, val entry: JSONObject)
+    private class LaterBlock(val sequence: Long, val entryId: Long)
 
     /** The dependants parked ahead of the replay (by [parkDependants]), in sequence order */
     private val laterBlocks = ArrayList<LaterBlock>()
@@ -327,7 +327,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     private fun applyLaterBlocks(target: QueueSyncUpTarget, sequence: Long) {
         while (laterBlocks.isNotEmpty() && laterBlocks.first().sequence < sequence) {
             val later = laterBlocks.removeAt(0)
-            block(target, later.soupName, later.recordId, later.entry)
+            // The row as it is now: an earlier CREATE of the run may have remapped its record id (and the app may have removed it)
+            val current = SyncQueue.readEntry(store, later.entryId) ?: continue
+            val soupName = current.optString(SyncQueue.SOUP_NAME)
+            block(target, soupName, mapId(soupName, current.optString(SyncQueue.RECORD_ID)), current)
         }
     }
 
