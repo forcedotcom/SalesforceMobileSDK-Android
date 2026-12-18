@@ -363,7 +363,7 @@ object SyncQueue {
     internal fun findEntriesReferencing(store: SmartStore, id: String): List<JSONObject> {
         // The raw JSON of an id made of simple characters appears verbatim in the entry, so a LIKE
         // narrows the scan (`_` in the pattern is a wildcard, which can only widen the result)
-        val where = if (SIMPLE_ID.matches(id)) "{$QUEUE_SOUP:_soup} LIKE '%$id%'" else null
+        val where = if (SIMPLE_ID.matches(id)) "{$QUEUE_SOUP:_soup} LIKE '%${canonicalId(id)}%'" else null
         return queryBySequence(store, SOUP_COLUMN, where, ::soupRow)
     }
 
@@ -696,6 +696,12 @@ object SyncQueue {
         }
         return result
     }
+
+    /** A server id in its 15-character form (the 18-character form adds a checksum): both forms are the same record. Anything else is unchanged */
+    internal fun canonicalId(id: String): String =
+        if (id.length == 18 && !SyncTarget.isLocalId(id)) id.substring(0, 15) else id
+
+    private fun sameId(value: Any?, id: String): Boolean = value is String && canonicalId(value) == canonicalId(id)
 
     private fun <T> queryAll(store: SmartStore, sql: String, mapRow: (org.json.JSONArray) -> T): List<T> {
         val result = mutableListOf<T>()
