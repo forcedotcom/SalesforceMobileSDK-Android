@@ -498,6 +498,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val isDelete = kind == SyncQueue.Kind.DELETE
         val record = store.retrieve(soupName, recordEntryId).optJSONObject(0)
         val localDate = record?.let { JSONObjectHelper.optString(it, target.modificationDateFieldName) }
+        // No local date: nothing to compare with, the entry is sent (a DELETE relies on the 404 handling)
+        if (localDate.isNullOrEmpty()) return CheckDecision.SEND
         val check = try {
             target.checkConflict(syncManager, sobjectType, recordId, localDate, isDelete)
         } catch (e: Exception) {

@@ -515,7 +515,8 @@ open class QueueSyncUpTarget : SyncUpTarget {
                 null
             }
             if (date !is String || date.isBlank()) {
-                return ConflictResult(Outcome.TRANSPORT_ERROR, error = "No $modificationDateFieldName in the answer of the conflict check")
+                // Like the flag-based check: a server date that cannot be read is not newer than the local one
+                return ConflictResult(Outcome.SUCCESS, conflict = true)
             }
             RecordModDate(date, false)
         } else {

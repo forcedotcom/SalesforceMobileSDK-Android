@@ -228,13 +228,13 @@ syncManager.syncUp(target, SyncOptions.optionsForSyncUp(emptyList()), SyncQueue.
 
 #### Conflict check (`LEAVE_IF_CHANGED`)
 
-Under `mergeMode` `LEAVE_IF_CHANGED`, before an `UPDATE` or `DELETE` of a server record is sent, the replay retrieves its modification date (`GET sobjects/<type>/<id>?fields=<modificationDateFieldName>`) and compares it with the one in the record soup, with the comparison of flag-based sync up: the entry is sent if the local date is missing or is at least the server date (or both records are deleted); otherwise it is a conflict.
+Under `mergeMode` `LEAVE_IF_CHANGED`, before an `UPDATE` or `DELETE` of a server record is sent, the replay retrieves its modification date (`GET sobjects/<type>/<id>?fields=<modificationDateFieldName>`) and compares it with the one in the record soup, with the comparison of flag-based sync up: the entry is sent if the local date is at least the server date (or both records are deleted); otherwise it is a conflict. A record soup without a local modification date is not fetched: the entry is sent (a `DELETE` then relies on the usual 404 handling, which completes it locally).
 
 - The check is done once per record per run, at its first `UPDATE` / `DELETE` entry. Later entries of the record are not checked (the previous send moved the server date).
 - Not checked: `CREATE`, records of local ids, records created or re-created in the same run, and entries retried through `retryParkedEntries` (the app decided to send them). `OVERWRITE` never checks.
 - A conflict parks the entry and its dependants, even with `onPermanentError` = `STOP` (it is a decision for the app, not a failure), with `lastError` "Server record changed since the last sync down" (or "Server record was deleted" when the retrieve gets a 404 `NOT_FOUND` / `ENTITY_IS_DELETED`). `attempts` is incremented.
 - A `DELETE` whose record is already gone on the server succeeds without a request.
-- Other 4xx answers of the retrieve are record-level errors (handled by `onPermanentError`); 5xx, 401, 408, 429 or no answer fail the sync, the entry stays pending with `attempts` + 1. A 2xx answer without the date is treated like a transient failure.
+- Other 4xx answers of the retrieve are record-level errors (handled by `onPermanentError`); 5xx, 401, 408, 429 or no answer fail the sync, the entry stays pending with `attempts` + 1. A 2xx answer without the date is a conflict, like in the flag-based check.
 - Known limitation: a record edited again after a successful sync up, without a sync down in between, still holds the older server date locally, so its next `UPDATE` looks like a conflict. Run a sync down (which refreshes the date) before editing the record again.
 
 Constructor (`@JvmOverloads`):

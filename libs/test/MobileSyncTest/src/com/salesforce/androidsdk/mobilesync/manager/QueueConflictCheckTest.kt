@@ -154,7 +154,7 @@ class QueueConflictCheckTest {
     }
 
     @Test
-    fun test_givenMissingLocalDate_whenUpdateEntry_thenPassesAndSent() {
+    fun test_givenMissingLocalDate_whenUpdateEntry_thenNoFetchAndSent() {
         insertCleanRecord(ACCOUNTS, "001R", null)
         manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
         client.responder = serverDate(NEWER_TS)
@@ -162,8 +162,22 @@ class QueueConflictCheckTest {
         val sync = runQueueSync()
 
         assertEquals(SyncState.Status.DONE, sync.status)
-        assertEquals(listOf("GET Account/001R?fields=LastModifiedDate", "PATCH Account/001R"), client.requestLines())
+        assertEquals(listOf("PATCH Account/001R"), client.requestLines())
         assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenMissingLocalDate_whenDeleteEntryAnd404_thenCompletesLocally() {
+        insertCleanRecord(ACCOUNTS, "001D", null)
+        manager.deleteLocal(ACCOUNTS, "001D")
+        client.responder = { Reply(404, """[{"errorCode":"NOT_FOUND","message":"gone"}]""") }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("DELETE Account/001D"), client.requestLines())
+        assertEquals(0, queueEntries().length())
+        assertNull(findRecord(ACCOUNTS, "001D"))
     }
 
     @Test
@@ -389,15 +403,16 @@ class QueueConflictCheckTest {
     }
 
     @Test
-    fun test_givenSuccessfulAnswerWithoutDate_whenCheck_thenTreatedAsTransientFailure() {
+    fun test_givenSuccessfulAnswerWithoutDate_whenCheck_thenConflictParked() {
         insertCleanRecord(ACCOUNTS, "001R", LOCAL_TS)
         manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
         client.responder = { if (it.method == RestMethod.GET) Reply(200, "{}") else null }
 
         val sync = runQueueSync()
 
-        assertEquals(SyncState.Status.FAILED, sync.status)
-        assertEquals(listOf("PENDING"), statuses())
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PARKED"), statuses())
+        assertEquals("Server record changed since the last sync down", queueEntries().getJSONObject(0).getString(SyncQueue.LAST_ERROR))
         assertEquals(1, client.requests.size)
     }
 
