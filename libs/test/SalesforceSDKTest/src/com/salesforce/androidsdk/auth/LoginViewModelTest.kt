@@ -94,6 +94,13 @@ class LoginViewModelTest {
     private val bootConfig = BootConfig.getBootConfig(context)
     private lateinit var viewModel: LoginViewModel
     private var originalBrowserLoginEnabled = false
+
+    /**
+     * The force-browser preference restored after each URL-selection test.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private var originalForceAdvancedAuthentication = false
     private var originalUseDPoP = false
     private val pendingServerObserver = Observer<String> {
         // This completes the validation of the pending login server usually performed by the
@@ -103,16 +110,19 @@ class LoginViewModelTest {
     private val noOpObserver = Observer<String?> { }
 
     @Before
+    @Suppress("DEPRECATION") // Pins the legacy force-browser preference for URL tests.
     fun setup() {
         Dispatchers.setMain(testDispatcher)
 
-        // These tests assert on loginUrl, the WebView authorization URL.  In SDK 14.0 the shared
-        // singleton defaults forceAdvancedAuthentication (and therefore isBrowserLoginEnabled) to
-        // true, which routes login through a Custom Tab and blanks loginUrl.  Pin browser login off
-        // so the default VM exercises the WebView path these tests expect.  Tests that specifically
-        // exercise the Custom Tab / browser-login path set the flag themselves or use a mock manager.
+        /*
+         * Keep URL tests in the WebView unless a case selects browser login.
+         * Pin the force-browser preference too, so authentication configuration
+         * cannot re-enable browser routing after isBrowserLoginEnabled is set.
+         */
         val sdkManager = SalesforceSDKManager.getInstance()
         originalBrowserLoginEnabled = sdkManager.isBrowserLoginEnabled
+        originalForceAdvancedAuthentication = sdkManager.forceAdvancedAuthentication
+        sdkManager.forceAdvancedAuthentication = false
         sdkManager.isBrowserLoginEnabled = false
 
         // SDK 14.0 also defaults useDPoP to true, which appends a dpop_jkt param to the authorization
@@ -137,6 +147,7 @@ class LoginViewModelTest {
     }
 
     @After
+    @Suppress("DEPRECATION") // Restores the legacy force-browser preference.
     fun teardown() {
         viewModel.pendingServer.removeObserver(pendingServerObserver)
         viewModel.selectedServer.removeObserver(noOpObserver)
@@ -144,6 +155,7 @@ class LoginViewModelTest {
         viewModel.browserCustomTabUrl.removeObserver(noOpObserver)
         SalesforceSDKManager.getInstance().loginServerManager.reset()
         SalesforceSDKManager.getInstance().debugOverrideAppConfig = null
+        SalesforceSDKManager.getInstance().forceAdvancedAuthentication = originalForceAdvancedAuthentication
         SalesforceSDKManager.getInstance().isBrowserLoginEnabled = originalBrowserLoginEnabled
         SalesforceSDKManager.getInstance().useDPoP = originalUseDPoP
         Dispatchers.resetMain()
@@ -923,7 +935,10 @@ class LoginViewModelTest {
 
         // Verify the URL contains the boot config values
         val loginUrl = viewModel.loginUrl.value!!
-        assertTrue("URL should contain boot config consumer key",
+        assertTrue("Expected boot configuration in OAuth URL: " +
+            "blank=${loginUrl == ABOUT_BLANK}, " +
+            "browser=${SalesforceSDKManager.getInstance().isBrowserLoginEnabled}, " +
+            "selectedServer=${viewModel.selectedServer.value != null}",
             loginUrl.contains(bootConfig.remoteAccessConsumerKey))
         assertTrue("URL should contain boot config redirect URI",
             loginUrl.contains("redirect_uri=${bootConfig.oauthRedirectURI}"))
@@ -1526,6 +1541,40 @@ class LoginViewModelTest {
                 if (initialGate) "code" else "token",
                 freshViewModel.loginUrl.value?.toUri()?.getQueryParameter("response_type"),
             )
+        }
+    }
+
+    /**
+     * Verifies redirect and telemetry flow selection remains consistent with
+     * the generated authorization URL after App Attestation enablement changes.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    @Suppress("DEPRECATION") // Pins the independent legacy flow preference.
+    fun test_givenGateChangesAfterAuthorization_whenRoutingRedirect_thenCapturedFlowIsUsed() = runBlocking {
+        for (initialGate in listOf(true, false)) {
+            var gate = initialGate
+            val manager = mockk<SalesforceSDKManager>(relaxed = true)
+            every { manager.appAttestationEnabled } answers { gate }
+            every { manager.useWebServerAuthentication } returns false
+            every { manager.isBrowserLoginEnabled } returns false
+            every { manager.useDPoP } returns false
+            coEvery { manager.resolveOAuthConfigForLoginServer(any()) } returns OAuthConfig(
+                consumerKey = "synthetic-client",
+                redirectUri = "synthetic://callback",
+                scopes = listOf("api"),
+            )
+            val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+            model.generateAuthorizationUrl("https://token.example", manager, Unconfined)
+            assertEquals(
+                if (initialGate) "code" else "token",
+                model.loginUrl.value?.toUri()?.getQueryParameter("response_type"),
+            )
+            gate = !initialGate
+            assertEquals(initialGate, model.useWebServerFlow(manager))
+            model.generateAuthorizationUrl("https://token.example", manager, Unconfined)
+            assertEquals(!initialGate, model.useWebServerFlow(manager))
         }
     }
 

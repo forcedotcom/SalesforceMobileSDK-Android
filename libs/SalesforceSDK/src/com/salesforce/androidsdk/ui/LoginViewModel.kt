@@ -247,25 +247,24 @@ open class LoginViewModel(
         SalesforceSDKManager.getInstance().appContext.getString(oauth_display_type)
 
     /**
-     * Determines use of OAuth 2.0 Web Server Flow or User-Agent Flow.
+     * Returns the OAuth flow selected for the current authorization URL. Before
+     * URL generation, selects from [sdkManager]'s current settings. A
+     * front-door bridge uses its PKCE verifier to select the flow.
      *
-     * When a Salesforce Identity API UI Bridge Front-Door URL is in use for log
-     * in and it has a PKCE/Code verifier Web Server Flow will be Enabled.  For
-     * a Front-Door Bridge URL without a PKCE/Code Verifier User-Agent Flow will
-     * be enabled.
-     *
-     * When no Front-Door Bridge URL is in use, Web Server Flow is
-     * enabled when web server authentication or browser login are enabled,
-     * a single-server custom tab is selected, or [sdkManager]'s
-     * appAttestationEnabled is true.
-     * @param sdkManager The Salesforce SDK manager.  This parameter is intended
-     * for testing purposes only. Defaults to the shared instance
-     * @return True if Web Server Flow is enabled, false if User-Agent Flow is
-     * enabled.
+     * @param sdkManager The SDK authentication settings.
+     * @return True for Web Server Flow, false for User-Agent Flow.
      */
     internal fun useWebServerFlow(
         sdkManager: SalesforceSDKManager = SalesforceSDKManager.getInstance(),
-    ) = useWebServerFlow(sdkManager, sdkManager.appAttestationEnabled)
+    ) = if (isUsingFrontDoorBridge) frontdoorBridgeCodeVerifier != null
+    else authorizationUsesWebServerFlow
+        ?: useWebServerFlow(sdkManager, sdkManager.appAttestationEnabled)
+
+    /**
+     * The OAuth flow selected for the current authorization URL, or null before
+     * an authorization URL has been generated.
+     */
+    private var authorizationUsesWebServerFlow: Boolean? = null
 
     /**
      * Determines whether OAuth authorization requires Web Server Flow using
@@ -574,6 +573,7 @@ open class LoginViewModel(
         frontDoorBridgeUrl.postValue(null)
         frontdoorBridgeServer = null
         frontdoorBridgeCodeVerifier = null
+        authorizationUsesWebServerFlow = null
     }
 
     /**
@@ -617,6 +617,7 @@ open class LoginViewModel(
 
         val codeVerifier = getRandom128ByteKey().also { codeVerifier = it }
         appAttestationTransaction = captureAppAttestationTransaction(sdkManager)
+        authorizationUsesWebServerFlow = true
         val codeChallenge = getSHA256Hash(codeVerifier)
 
         val additionalParameters = mutableMapOf<String, String>()
@@ -666,6 +667,8 @@ open class LoginViewModel(
             val codeVerifier = getRandom128ByteKey().also { codeVerifier = it }
             val attestationTransaction = captureAppAttestationTransaction(sdkManager)
             appAttestationTransaction = attestationTransaction
+            val webServerFlow = useWebServerFlow(sdkManager, attestationTransaction.enabled)
+            authorizationUsesWebServerFlow = webServerFlow
             val codeChallenge = getSHA256Hash(codeVerifier)
 
             addDpopJktIfNeeded(server, sdkManager, additionalParameters)
@@ -685,7 +688,7 @@ open class LoginViewModel(
 
             val browserTabUrlValue = webServerAuthorizationUrl.toString()
 
-            val webViewUrlValue = if (useWebServerFlow(sdkManager, attestationTransaction.enabled)) {
+            val webViewUrlValue = if (webServerFlow) {
                 browserTabUrlValue
             } else {
                 val userAgentAuthorizationUrl = OAuth2.getAuthorizationUrl(
