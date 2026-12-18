@@ -325,7 +325,16 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         beforeParkWrite?.invoke()
         // Any lookup the decision needs is made here, outside the transaction (the blockers may have changed since
         // the first decision, and then it needs another one). The decision is false if the app made the entry wait.
-        if (!liveDecision(target, entryId, entry)) return
+        // (not even started if the app discarded the entry meanwhile; an error of the lookup of a discarded entry is dropped)
+        fun isPending() = SyncQueue.readEntry(store, entryId)?.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name
+        if (!isPending()) return
+        val decided = try {
+            liveDecision(target, entryId, entry)
+        } catch (e: Exception) {
+            if (SyncQueue.readEntry(store, entryId) == null) return
+            throw e
+        }
+        if (!decided || !isPending()) return
         // The blockers and the entry are read again in the transaction that writes the status, since the app may
         // have retried a blocker (or the entry) meanwhile. No request is made while it is open: a lookup that is
         // still missing then (a blocker changed after the check above) leaves the entry pending.
@@ -1128,7 +1137,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
      * fails the sync), unless [QueueSyncUpTarget.maxAttempts] is reached: then it is parked with its dependants.
      */
     @Throws(JSONException::class)
-    private fun recordFailure(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject, error: String): Boolean {
+    private fun recordFailure(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject, error: String) {
+        if (SyncQueue.readEntry(store, entryId) == null) return // discarded by the app meanwhile: nothing to count on it
         val attempts = entry.optInt(SyncQueue.ATTEMPTS) + 1
         if (target.maxAttempts > 0 && attempts >= target.maxAttempts) {
             val soupName = entry.optString(SyncQueue.SOUP_NAME)

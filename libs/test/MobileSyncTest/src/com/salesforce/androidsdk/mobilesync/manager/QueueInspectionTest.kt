@@ -573,6 +573,34 @@ class QueueInspectionTest {
     }
 
     @Test
+    fun test_givenBlockerAndUpsertDependantDiscardedBeforeParkWriteAndOtherBlockerParked_thenNoLookupAndSyncDone() {
+        insertCleanRecord(ACCOUNTS, "001R")
+        insertCleanRecord(ACCOUNTS, "001C")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "a"))
+        manager.updateLocal(ACCOUNTS, "001C", JSONObject().put("Name", "c"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync() // A (001R) and C (001C) parked
+        manager.createLocal(ACCOUNTS, account("local_b").put("ExtId__c", "ext-2").put("Description", "001R"))
+        client.requests.clear()
+        client.responder = { Reply(500, """[{"errorCode":"SERVER_ERROR","message":"down"}]""") }
+        QueueSyncUpTask.beforeParkWrite = {
+            QueueSyncUpTask.beforeParkWrite = null
+            // The app discards A together with its dependant B (both in the closure)
+            manager.discardParkedEntries(listOf(manager.listParkedEntries().first { it.getString(SyncQueue.RECORD_ID) == "001R" }.getLong(SyncQueue.SEQUENCE)))
+        }
+        try {
+            val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+            assertEquals(SyncState.Status.DONE, sync.status)
+        } finally {
+            QueueSyncUpTask.beforeParkWrite = null
+        }
+
+        assertEquals(emptyList<String>(), client.requestLines())
+        assertEquals(listOf("PARKED"), statuses())
+    }
+
+    @Test
     fun test_givenEntryAppendedBetweenPages_whenSnapshotRead_thenNotInSnapshot() {
         insertCleanRecord(ACCOUNTS, "001R")
         for (i in 1..4) manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "n$i"))
