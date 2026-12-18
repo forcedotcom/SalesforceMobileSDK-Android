@@ -1115,13 +1115,18 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         externalId: String,
         counted: Boolean = false
     ): QueueSyncUpTarget.Destination {
+        // The app may discard the entry at any time: whatever it was for, nothing is learned from a lookup for it
+        fun gone() = SyncQueue.readEntry(store, entryId) == null
+        if (gone()) return DESTINATION_OF_DISCARDED
         destinations[sobjectType to externalId]?.let { return it }
         val destination = try {
             target.lookupDestination(syncManager, sobjectType, externalId)
         } catch (e: Exception) {
+            if (gone()) return DESTINATION_OF_DISCARDED
             if (!counted) recordFailure(target, entryId, entry, e.message ?: e.toString())
             throw e
         }
+        if (gone()) return DESTINATION_OF_DISCARDED // whatever the outcome: success, inconclusive or error
         if (destination.kind == QueueSyncUpTarget.DestinationKind.TRANSPORT_ERROR) {
             if (!counted) recordFailure(target, entryId, entry, destination.error ?: "Unknown error")
             throw MobileSyncException("Lookup of the destination of $sobjectType $externalId failed: ${destination.error}")
@@ -1185,6 +1190,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         private const val NO_FIELDLIST_ERROR = "404 on update: no fieldlist to re-create the record"
         private const val CONFLICT_ERROR = "Server record changed since the last sync down"
         private const val DELETED_ERROR = "Server record was deleted"
+
+        /** Answer for the lookup of an upsert the app discarded meanwhile: it blocks nothing and is not cached */
+        private val DESTINATION_OF_DISCARDED = QueueSyncUpTarget.Destination(QueueSyncUpTarget.DestinationKind.NOT_FOUND)
 
         /** Test hook: called when a dependant has been decided to be parked, right before the transaction that writes it */
         @Volatile

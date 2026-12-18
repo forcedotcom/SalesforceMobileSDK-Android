@@ -601,6 +601,52 @@ class QueueInspectionTest {
     }
 
     @Test
+    fun test_givenParkedUpsertDiscardedDuringStartupLookup_whenLookupTransportError_thenSyncDoneAndLaterUpdateSent() {
+        insertCleanRecord(ACCOUNTS, "001W")
+        manager.createLocal(ACCOUNTS, account("local_p").put("ExtId__c", "ext-p"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync(QueueSyncUpTarget("ExtId__c")) // the upsert is parked
+        manager.updateLocal(ACCOUNTS, "001W", JSONObject().put("Name", "u")) // unrelated edit, queued after it
+        client.requests.clear()
+        client.responder = {
+            if (it.method == RestRequest.RestMethod.GET) {
+                // The app discards the parked upsert while its destination is being looked up
+                manager.discardParkedEntries(manager.listParkedEntries().map { e -> e.getLong(SyncQueue.SEQUENCE) })
+                Reply(500, """[{"errorCode":"SERVER_ERROR","message":"down"}]""")
+            } else null
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PATCH Account/001W"), client.requestLines().filter { !it.startsWith("GET") })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenParkedUpsertDiscardedDuringStartupLookup_whenLookupInconclusive_thenUnrelatedUpdateOfSameTypeSent() {
+        insertCleanRecord(ACCOUNTS, "001W")
+        manager.createLocal(ACCOUNTS, account("local_p").put("ExtId__c", "ext-p"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync(QueueSyncUpTarget("ExtId__c")) // the upsert is parked
+        manager.updateLocal(ACCOUNTS, "001W", JSONObject().put("Name", "u")) // unrelated edit, queued after it
+        client.requests.clear()
+        client.responder = {
+            if (it.method == RestRequest.RestMethod.GET) {
+                // The app discards the parked upsert while its destination is being looked up
+                manager.discardParkedEntries(manager.listParkedEntries().map { e -> e.getLong(SyncQueue.SEQUENCE) })
+                Reply(403, """[{"errorCode":"INSUFFICIENT_ACCESS","message":"no"}]""")
+            } else null
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PATCH Account/001W"), client.requestLines().filter { !it.startsWith("GET") })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
     fun test_givenEntryAppendedBetweenPages_whenSnapshotRead_thenNotInSnapshot() {
         insertCleanRecord(ACCOUNTS, "001R")
         for (i in 1..4) manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "n$i"))
