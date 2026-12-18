@@ -94,6 +94,7 @@ class ClientManagerMockTest {
             every { additionalOauthKeys } returns emptyList()
             every { useHybridAuthentication } returns true
             every { appAttestationClient } returns null
+            every { appAttestationEnabled } returns false
             every { appContext } returns mockAppContext
             every { isDevSupportEnabled() } returns true
             every { useDPoP } returns false
