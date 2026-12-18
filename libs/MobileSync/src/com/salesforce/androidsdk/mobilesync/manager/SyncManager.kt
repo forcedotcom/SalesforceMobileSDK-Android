@@ -667,6 +667,58 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
     }
 
     /**
+     * Returns the parked entries of the sync-up change queue (see [SyncQueue]), ordered by sequence. Each entry is a
+     * JSON object with `sequence`, `soupName`, `recordId`, `sobjectType`, `kind` (`CREATE`, `UPDATE` or `DELETE`),
+     * `changes`, `status` (always `PARKED`), `lastError` and `attempts`. The entries are copies: changing them does
+     * not change the queue; use [retryParkedEntries] and [discardParkedEntries] to act on it.
+     *
+     * @return The parked entries, empty when there are none (or no queue yet)
+     * @throws JSONException
+     */
+    @Throws(JSONException::class)
+    fun listParkedEntries(): List<JSONObject> {
+        if (!smartStore.hasSoup(SyncQueue.QUEUE_SOUP)) return emptyList()
+        return SyncQueue.parkedEntries(smartStore)
+    }
+
+    /**
+     * Puts parked entries of the sync-up change queue back to pending, so that the next queue sync up replays
+     * them: their status becomes pending, `attempts` 0 (`lastError` is kept until the entry is replayed). The
+     * parked dependants of the given entries (entries of the same record, or pointing to it) are retried with them.
+     * The given entries skip the conflict check of the next run (the app decided to send them anyway).
+     *
+     * All the sequences must be parked entries: otherwise nothing is changed and a [MobileSyncException] is thrown.
+     * An empty list does nothing. The change is done in one SmartStore transaction.
+     *
+     * @param sequences Sequences of the parked entries to retry (see [listParkedEntries])
+     * @throws MobileSyncException If a sequence is not the sequence of a parked entry
+     */
+    @Throws(JSONException::class)
+    fun retryParkedEntries(sequences: List<Long>) {
+        if (sequences.isEmpty()) return
+        SyncQueue.retry(smartStore, sequences)
+    }
+
+    /**
+     * Removes parked entries of the sync-up change queue, with all their dependants (entries of the same record,
+     * or pointing to it), without sending anything. The local change is abandoned: when a discarded entry is the
+     * CREATE of a record, the local record is deleted; otherwise the dirty flags and the error of the record are
+     * cleared once no entry of the record remains (the local record keeps its content: a sync down brings the
+     * server version back).
+     *
+     * All the sequences must be parked entries: otherwise nothing is changed and a [MobileSyncException] is thrown.
+     * An empty list does nothing. The change is done in one SmartStore transaction.
+     *
+     * @param sequences Sequences of the parked entries to discard (see [listParkedEntries])
+     * @throws MobileSyncException If a sequence is not the sequence of a parked entry
+     */
+    @Throws(JSONException::class)
+    fun discardParkedEntries(sequences: List<Long>) {
+        if (sequences.isEmpty()) return
+        SyncQueue.discard(smartStore, sequences)
+    }
+
+    /**
      * Throw excpetion if no sync found with name syncName
      * @param syncName Name of sync to look for.
      * @return sync if found.
