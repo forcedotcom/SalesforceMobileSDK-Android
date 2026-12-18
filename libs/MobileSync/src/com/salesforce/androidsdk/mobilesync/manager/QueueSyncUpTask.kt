@@ -221,7 +221,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             checkIfStopRequested()
             val entry = SyncQueue.readEntry(store, entryId)
             remaining = entryIds.size - i - 1
-            if (entry != null) applyLaterBlocks(target, entry.optLong(SyncQueue.SEQUENCE))
+            if (entry != null) applyLaterBlocks(entry.optLong(SyncQueue.SEQUENCE))
             if (entry != null && staleUpserts.isNotEmpty()) refreshDeferredDestinations(target, entry)
             if (entry != null && entryId in parkedUpserts && entry.optString(SyncQueue.STATUS) == SyncQueue.Status.PARKED.name) {
                 if (remaining > 0 && needsDestination(entry)) {
@@ -466,58 +466,52 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         for (candidate in SyncQueue.pendingEntriesAfter(store, root.getLong(SyncQueue.SEQUENCE))) {
             if (isExempt(candidate) || !withBlocks(live) { dependsOnBlocked(target, candidate) }) continue
             val soupName = candidate.optString(SyncQueue.SOUP_NAME)
-            block(target, soupName, mapId(soupName, candidate.optString(SyncQueue.RECORD_ID)), candidate)
-            sources[candidate.getLong(SmartStore.SOUP_ENTRY_ID)]?.let(live::addAll)
+            val candidateId = candidate.getLong(SmartStore.SOUP_ENTRY_ID)
+            // What the candidate blocks applies to the entries queued after it only: the candidates decide on
+            // each other through [live], the run's blocks get it when the replay gets past it ([applyLaterBlocks]),
+            // so that an earlier independent entry of the same record is still sent
+            val own = Blocks().also { it.addBlock(target, soupName, mapId(soupName, candidate.optString(SyncQueue.RECORD_ID)), candidate) }
+            laterBlocks.add(LaterBlock(candidate.optLong(SyncQueue.SEQUENCE), candidateId, own))
+            live.addAll(own)
+            sources[candidateId]?.let(live::addAll)
             candidate.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
-            updateOrThrow(SyncQueue.QUEUE_SOUP, candidate, candidate.getLong(SmartStore.SOUP_ENTRY_ID))
+            updateOrThrow(SyncQueue.QUEUE_SOUP, candidate, candidateId)
             // Its destination (an upsert may land on an existing record) is resolved when the replay reaches it
             if (target.entryUpsertExternalId(candidate) != null && candidate.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name) {
-                parkedUpserts.add(candidate.getLong(SmartStore.SOUP_ENTRY_ID))
+                parkedUpserts.add(candidateId)
             }
         }
-        blockedRecords.clear(); blockedRecords.addAll(saved.first)
-        blockedTypedIds.clear(); blockedTypedIds.addAll(saved.second)
-        blockedUpserts.clear(); blockedUpserts.addAll(saved.third)
-        blockedIds.clear(); blockedIds.addAll(saved.fourth)
     }
 
-    private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
-
     /** What a dependant parked ahead of the replay blocks, from its [sequence] on */
-    private class LaterBlock(val sequence: Long, val entryId: Long)
+    private class LaterBlock(val sequence: Long, val entryId: Long, val blocks: Blocks)
 
     /** The dependants parked ahead of the replay (by [parkDependants]), in sequence order */
     private val laterBlocks = ArrayList<LaterBlock>()
 
-    /** Several roots parking in turn do not queue their dependants in sequence order: the list is kept sorted */
-    private fun addLaterBlock(later: LaterBlock) {
-        val index = laterBlocks.indexOfFirst { it.sequence > later.sequence }
-        if (index < 0) laterBlocks.add(later) else laterBlocks.add(index, later)
-    }
-
-    /** The replay is at [sequence]: the blocks of the dependants parked before it now apply */
-    private fun applyLaterBlocks(target: QueueSyncUpTarget, sequence: Long) {
+    /** The replay is at [sequence]: the blocks of the dependants parked before it now apply (unless the app discarded them) */
+    private fun applyLaterBlocks(sequence: Long) {
         while (laterBlocks.isNotEmpty() && laterBlocks.first().sequence < sequence) {
             val later = laterBlocks.removeAt(0)
-            // The row as it is now: an earlier CREATE of the run may have remapped its record id (and the app may have removed it)
-            val current = SyncQueue.readEntry(store, later.entryId) ?: continue
-            val soupName = current.optString(SyncQueue.SOUP_NAME)
-            block(target, soupName, mapId(soupName, current.optString(SyncQueue.RECORD_ID)), current)
+            if (SyncQueue.readEntry(store, later.entryId) == null) continue
+            mark(later.entryId) { addAll(later.blocks) }
+        }
+    }
+
+    private fun Blocks.addBlock(target: QueueSyncUpTarget, soupName: String, recordId: String, entry: JSONObject) {
+        val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
+        if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name) {
+            target.entryUpsertExternalId(entry)?.let { upserts.add(sobjectType to it.lowercase()) }
+        }
+        if (recordId.isNotEmpty()) {
+            typedIds.add(sobjectType to orderKey(recordId))
+            records.add(soupName to recordId)
+            ids.add(orderKey(recordId))
         }
     }
 
     private fun block(target: QueueSyncUpTarget, soupName: String, recordId: String, entry: JSONObject) {
-        val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
-        mark(entry.optLong(SmartStore.SOUP_ENTRY_ID, -1L)) {
-            if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name) {
-                target.entryUpsertExternalId(entry)?.let { upserts.add(sobjectType to it.lowercase()) }
-            }
-            if (recordId.isNotEmpty()) {
-                typedIds.add(sobjectType to orderKey(recordId))
-                records.add(soupName to recordId)
-                ids.add(orderKey(recordId))
-            }
-        }
+        mark(entry.optLong(SmartStore.SOUP_ENTRY_ID, -1L)) { addBlock(target, soupName, recordId, entry) }
     }
 
     @Throws(Exception::class)
