@@ -81,24 +81,66 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     /** Local id to server id, for the references to records (any soup) found in `changes` */
     private val refMap = HashMap<String, String>()
 
-    /** Records (soup name, id) with an entry rejected during this run: their later entries wait for the next run */
-    private val blockedRecords = HashSet<Pair<String, String>>()
-
-    /** (object type, id) of the blocked records: what an upsert lookup is compared with */
-    private val blockedTypedIds = HashSet<Pair<String, String>>()
-
     /**
-     * (object type, lowercased external id value) of the blocked upsert CREATEs, which have no server id to
-     * compare. Lowercased since an external id field may match case-insensitively (`Acme` and `ACME` are one
-     * key): on a case-sensitive field this only defers a little more, never reorders writes.
+     * What the blockers of this run block, so that the entries that depend on them wait. Every blocker (a parked
+     * entry, a parked or deferred upsert and the destination it resolved to) records what it blocks under its own
+     * entry id in [sources], and [blocks] is the union. A park decision does not trust the union: it re-reads which
+     * sources are still parked (the app may have retried some of them meanwhile, see [liveDecision]).
      */
-    private val blockedUpserts = HashSet<Pair<String, String>>()
+    private class Blocks {
+        /** Records (soup name, id) with an entry rejected during this run: their later entries wait for the next run */
+        val records = HashSet<Pair<String, String>>()
 
-    /**
-     * Object types whose later entries for a server id wait: an upsert CREATE was rejected and the
-     * record it would land on could not be determined (inconclusive lookup)
-     */
-    private val blockedTypes = HashSet<String>()
+        /** (object type, id) of the blocked records: what an upsert lookup is compared with */
+        val typedIds = HashSet<Pair<String, String>>()
+
+        /**
+         * (object type, lowercased external id value) of the blocked upsert CREATEs, which have no server id to
+         * compare. Lowercased since an external id field may match case-insensitively (`Acme` and `ACME` are one
+         * key): on a case-sensitive field this only defers a little more, never reorders writes.
+         */
+        val upserts = HashSet<Pair<String, String>>()
+
+        /**
+         * Object types whose later entries for a server id wait: an upsert CREATE was rejected and the
+         * record it would land on could not be determined (inconclusive lookup)
+         */
+        val types = HashSet<String>()
+
+        /** Ids of the blocked records (see [orderKey]), to also defer the entries that point to them */
+        val ids = HashSet<String>()
+
+        fun addAll(other: Blocks) {
+            records.addAll(other.records)
+            typedIds.addAll(other.typedIds)
+            upserts.addAll(other.upserts)
+            types.addAll(other.types)
+            ids.addAll(other.ids)
+        }
+    }
+
+    /** The union of the [sources] (swapped for a subset by [withBlocks]) */
+    private var blocks = Blocks()
+
+    /** What each blocker blocks, by soup entry id of the blocker */
+    private val sources = LinkedHashMap<Long, Blocks>()
+
+    private fun mark(source: Long, add: Blocks.() -> Unit) {
+        blocks.add()
+        if (source != -1L) sources.getOrPut(source) { Blocks() }.add()
+    }
+
+    private fun union(sourceIds: Collection<Long>): Blocks = Blocks().also { u -> sourceIds.forEach { id -> sources[id]?.let(u::addAll) } }
+
+    private fun <T> withBlocks(subset: Blocks, block: () -> T): T {
+        val saved = blocks
+        blocks = subset
+        try {
+            return block()
+        } finally {
+            blocks = saved
+        }
+    }
 
     /** Destination lookups of this run, by (object type, external id value): each value is looked up once
      * as long as no write succeeded since (a write may move an external id, so the cache is cleared) */
@@ -116,15 +158,6 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
     /** Number of entries after the one being replayed (a destination lookup is useless when 0) */
     private var remaining = 0
-
-    /** Snapshot-parked entries that the app retried during the run: their dependants wait (pending) for the next run */
-    private val retriedBlockers = ArrayList<JSONObject>()
-
-    /** Snapshot-parked entries that were still parked when the replay loaded them (re-read before parking a dependant) */
-    private val loadedBlockers = ArrayList<JSONObject>()
-
-    /** Ids of the blocked records (see [orderKey]), to also defer the entries that point to them */
-    private val blockedIds = HashSet<String>()
 
     /** The deferred upsert CREATEs of this run (entry id to entry): their destination is looked up again after a write */
     private val deferredUpserts = ArrayList<Pair<Long, JSONObject>>()
@@ -176,16 +209,11 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                     // The app may have retried or discarded it since the snapshot
                     val current = SyncQueue.readEntry(store, blocker.getLong(SmartStore.SOUP_ENTRY_ID))
                     if (current == null) continue
-                    if (current.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name) retriedBlockers.add(blocker) else loadedBlockers.add(blocker)
                     blockParked(target, blocker, remaining + 1)
                 }
                 if (isDeferred(target, entryId, entry)) {
                     // Behind a blocker retried during the run: wait for the next run, which sends the blocker first
-                    refreshRetriedBlockers()
-                    val wait = dependsOnRetried(target, entry)
-                    // A deferred entry blocks the ones that refer to it in turn
-                    if (wait) retriedBlockers.add(entry)
-                    parkDependant(target, entryId, entry, park = !wait)
+                    parkDependant(target, entryId, entry, park = liveDecision(target, entryId, entry))
                 } else {
                     replay(target, entryId, entry)
                 }
@@ -208,7 +236,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
      */
     @Throws(Exception::class)
     private fun isDeferred(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject): Boolean {
-        if (blockedRecords.isEmpty() && blockedUpserts.isEmpty()) return false
+        if (blocks.records.isEmpty() && blocks.upserts.isEmpty()) return false
         if (isExempt(entry)) return false
         if (dependsOnBlocked(target, entry)) return true
         val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
@@ -217,27 +245,22 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         if (externalId != null) {
             val destination = resolveDestination(target, entryId, entry, sobjectType, externalId)
             return when (destination.kind) {
-                QueueSyncUpTarget.DestinationKind.FOUND -> (sobjectType to orderKey(destination.id!!)) in blockedTypedIds
+                QueueSyncUpTarget.DestinationKind.FOUND -> (sobjectType to orderKey(destination.id!!)) in blocks.typedIds
                 QueueSyncUpTarget.DestinationKind.NOT_FOUND -> false
                 else -> {
-                    blockedTypes.add(sobjectType)
+                    blocks.types.add(sobjectType)
                     true
                 }
             }
         }
-        return assignsBlockedUpsertKey(target, entry)
-    }
-
-    /**
-     * An UPDATE that gives a blocked upsert's external id to its record cannot be sent, alone or with other fields: the
-     * older upsert would land on that record at the next run and overwrite what was sent to it before (and the fields
-     * sent with the key). Needs no request, so also applies when the dependants are parked.
-     */
-    private fun assignsBlockedUpsertKey(target: QueueSyncUpTarget, entry: JSONObject): Boolean {
-        val changes = entry.optJSONObject(SyncQueue.CHANGES)
-        if (entry.optString(SyncQueue.KIND) != SyncQueue.Kind.UPDATE.name || changes == null) return false
-        val assigned = target.upsertExternalId(changes) ?: return false
-        return (entry.optString(SyncQueue.SOBJECT_TYPE) to assigned.lowercase()) in blockedUpserts
+        // An UPDATE that gives a blocked upsert's external id to its record, together with other fields, cannot be sent: the
+        // older upsert would land on that record at the next run and overwrite those newer fields. (Alone, the key is
+        // harmless: later entries of that record wait.)
+        if (kind == SyncQueue.Kind.UPDATE.name && changes != null && changes.length() > 1) {
+            val assigned = target.upsertExternalId(changes)
+            if (assigned != null && (sobjectType to assigned.lowercase()) in blocks.upserts) return true
+        }
+        return false
     }
 
     private fun hasAcceptedUnresolvedCreate(soupName: String, recordId: String): Boolean =
@@ -255,7 +278,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val recordId = mapId(soupName, entry.optString(SyncQueue.RECORD_ID))
         if (!SyncTarget.isLocalId(recordId)) return false
         // Unless the server accepted an upsert of it that could not be resolved: the record may exist there
-        return !((soupName to recordId) in blockedRecords && hasAcceptedUnresolvedCreate(soupName, recordId))
+        return !((soupName to recordId) in blocks.records && hasAcceptedUnresolvedCreate(soupName, recordId))
     }
 
     /** The rules of [isDeferred] that need no request: record, server id, references and upsert key */
@@ -266,19 +289,19 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val key = orderKey(recordId)
         if (SyncTarget.isLocalId(recordId)) {
             // Local ids are unique in the store: the soup tells nothing more
-            if ((soupName to recordId) in blockedRecords) return true
+            if ((soupName to recordId) in blocks.records) return true
         } else {
             // A server record is one record whatever the soup that holds a copy of it
-            if ((sobjectType to key) in blockedTypedIds || sobjectType in blockedTypes) return true
+            if ((sobjectType to key) in blocks.typedIds || sobjectType in blocks.types) return true
             // An entry without a usable type cannot be matched on it: the id and the soup are what is left
-            if ((soupName to recordId) in blockedRecords || (sobjectType.isEmpty() && key in blockedIds)) return true
+            if ((soupName to recordId) in blocks.records || (sobjectType.isEmpty() && key in blocks.ids)) return true
         }
-        if (orderKey(entry.optString(SyncQueue.PARENT_REF)) in blockedIds) return true
+        if (orderKey(entry.optString(SyncQueue.PARENT_REF)) in blocks.ids) return true
         val changes = entry.optJSONObject(SyncQueue.CHANGES)
-        if (changes != null && changes.keys().asSequence().any { (changes.opt(it) as? String)?.let(::orderKey) in blockedIds }) return true
+        if (changes != null && changes.keys().asSequence().any { (changes.opt(it) as? String)?.let(::orderKey) in blocks.ids }) return true
         if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name) {
             val externalId = target.entryUpsertExternalId(entry)
-            if (externalId != null && (sobjectType to externalId.lowercase()) in blockedUpserts) return true
+            if (externalId != null && (sobjectType to externalId.lowercase()) in blocks.upserts) return true
         }
         return false
     }
@@ -309,37 +332,17 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         }
     }
 
-    /** Moves the loaded blockers that the app retried since they were loaded to [retriedBlockers] */
-    private fun refreshRetriedBlockers() {
-        val it = loadedBlockers.iterator()
-        while (it.hasNext()) {
-            val blocker = it.next()
-            val current = SyncQueue.readEntry(store, blocker.getLong(SmartStore.SOUP_ENTRY_ID))
-            if (current == null || current.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name) {
-                it.remove()
-                if (current != null) retriedBlockers.add(blocker)
-            }
-        }
-    }
-
-    /** True if the entry waits for a blocker that the app retried after the snapshot of this run */
-    private fun dependsOnRetried(target: QueueSyncUpTarget, entry: JSONObject): Boolean {
-        if (retriedBlockers.isEmpty()) return false
-        val saved = Triple(HashSet(blockedTypedIds), HashSet(blockedRecords), HashSet(blockedIds))
-        val savedTypes = HashSet(blockedTypes)
-        val savedUpserts = HashSet(blockedUpserts)
-        try {
-            // Same rules as the dependency check, restricted to the retried blockers
-            blockedTypedIds.clear(); blockedRecords.clear(); blockedIds.clear(); blockedTypes.clear(); blockedUpserts.clear()
-            for (b in retriedBlockers) block(target, b.optString(SyncQueue.SOUP_NAME), mapId(b.optString(SyncQueue.SOUP_NAME), b.optString(SyncQueue.RECORD_ID)), b)
-            return dependsOnBlocked(target, entry)
-        } finally {
-            blockedTypedIds.clear(); blockedTypedIds.addAll(saved.first)
-            blockedRecords.clear(); blockedRecords.addAll(saved.second)
-            blockedIds.clear(); blockedIds.addAll(saved.third)
-            blockedTypes.clear(); blockedTypes.addAll(savedTypes)
-            blockedUpserts.clear(); blockedUpserts.addAll(savedUpserts)
-        }
+    /**
+     * Whether a deferred entry is parked (true) or left pending for the next run (false). The accumulated blockers
+     * may be stale: the app can retry a parked blocker (or its upsert) at any time. The sources that are still
+     * parked right now are re-read, and the entry is parked only if it depends on those; if it only depends on
+     * sources that were retried (or removed) since, it waits as a pending entry, which blocks its own dependants in turn.
+     */
+    @Throws(Exception::class)
+    private fun liveDecision(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject): Boolean {
+        val parkedNow = SyncQueue.parkedEntryIds(store)
+        val live = union(sources.keys.filter { it in parkedNow })
+        return withBlocks(live) { isDeferred(target, entryId, entry) }
     }
 
     /**
@@ -382,16 +385,13 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
      */
     @Throws(JSONException::class)
     private fun parkDependants(target: QueueSyncUpTarget, root: JSONObject) {
-        // The candidates are decided in order, each one seeing what the previous ones block. What they block applies
-        // only to the entries queued after them, so it is added to the run's blocks when the replay gets past them
-        // ([applyLaterBlocks]), not now: an earlier independent entry of the same record must still be sent.
-        val saved = Quadruple(HashSet(blockedRecords), HashSet(blockedTypedIds), HashSet(blockedUpserts), HashSet(blockedIds))
+        // Only the blockers still parked now count (read inside this transaction, the root included)
+        val live = union(SyncQueue.parkedEntryIds(store).filter { it in sources })
         for (candidate in SyncQueue.pendingEntriesAfter(store, root.getLong(SyncQueue.SEQUENCE))) {
-            if (isExempt(candidate) || !(dependsOnBlocked(target, candidate) || assignsBlockedUpsertKey(target, candidate))) continue
+            if (isExempt(candidate) || !withBlocks(live) { dependsOnBlocked(target, candidate) }) continue
             val soupName = candidate.optString(SyncQueue.SOUP_NAME)
-            val recordId = mapId(soupName, candidate.optString(SyncQueue.RECORD_ID))
-            block(target, soupName, recordId, candidate)
-            addLaterBlock(LaterBlock(candidate.optLong(SyncQueue.SEQUENCE), candidate.getLong(SmartStore.SOUP_ENTRY_ID)))
+            block(target, soupName, mapId(soupName, candidate.optString(SyncQueue.RECORD_ID)), candidate)
+            sources[candidate.getLong(SmartStore.SOUP_ENTRY_ID)]?.let(live::addAll)
             candidate.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
             updateOrThrow(SyncQueue.QUEUE_SOUP, candidate, candidate.getLong(SmartStore.SOUP_ENTRY_ID))
             // Its destination (an upsert may land on an existing record) is resolved when the replay reaches it
@@ -432,13 +432,15 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
     private fun block(target: QueueSyncUpTarget, soupName: String, recordId: String, entry: JSONObject) {
         val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
-        if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name) {
-            target.entryUpsertExternalId(entry)?.let { blockedUpserts.add(sobjectType to it.lowercase()) }
-        }
-        if (recordId.isNotEmpty()) {
-            blockedTypedIds.add(sobjectType to orderKey(recordId))
-            blockedRecords.add(soupName to recordId)
-            blockedIds.add(orderKey(recordId))
+        mark(entry.optLong(SmartStore.SOUP_ENTRY_ID, -1L)) {
+            if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name) {
+                target.entryUpsertExternalId(entry)?.let { upserts.add(sobjectType to it.lowercase()) }
+            }
+            if (recordId.isNotEmpty()) {
+                typedIds.add(sobjectType to orderKey(recordId))
+                records.add(soupName to recordId)
+                ids.add(orderKey(recordId))
+            }
         }
     }
 
@@ -1065,12 +1067,12 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
         val destination = resolveDestination(target, entryId, entry, sobjectType, externalId, counted)
         when (destination.kind) {
-            QueueSyncUpTarget.DestinationKind.FOUND -> {
-                blockedTypedIds.add(sobjectType to orderKey(destination.id!!))
-                blockedIds.add(orderKey(destination.id))
+            QueueSyncUpTarget.DestinationKind.FOUND -> mark(entryId) {
+                typedIds.add(sobjectType to orderKey(destination.id!!))
+                ids.add(orderKey(destination.id))
             }
             QueueSyncUpTarget.DestinationKind.NOT_FOUND -> {}
-            else -> blockedTypes.add(sobjectType)
+            else -> mark(entryId) { types.add(sobjectType) }
         }
     }
 

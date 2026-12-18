@@ -27,6 +27,7 @@
 package com.salesforce.androidsdk.mobilesync.manager
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.salesforce.androidsdk.rest.RestRequest
 import com.salesforce.androidsdk.mobilesync.app.MobileSyncSDKManager
 import com.salesforce.androidsdk.mobilesync.manager.QueueSyncUpTaskTest.FakeRestClient
 import com.salesforce.androidsdk.mobilesync.manager.QueueSyncUpTaskTest.Reply
@@ -344,6 +345,108 @@ class QueueInspectionTest {
         assertEquals(0, queueEntries().length())
     }
 
+    private fun retryAllParked() = manager.retryParkedEntries(manager.listParkedEntries().map { it.getLong(SyncQueue.SEQUENCE) })
+
+    @Test
+    fun test_givenResolvedUpsertDestination_whenUpsertRetriedDuringUnrelatedRequest_thenUpdateOfDestinationWaitsAndIsSentAfter() {
+        insertCleanRecord(CONTACTS, "001A")
+        insertCleanRecord(ACCOUNTS, "001B")
+        manager.createLocal(ACCOUNTS, account("local_n").put("Name", "older").put("ExtId__c", "ext-1"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "other"))
+        manager.updateLocal(CONTACTS, "001A", JSONObject().put("Name", "newer"))
+        var rejectOnce = true
+        client.responder = {
+            when {
+                it.method == RestRequest.RestMethod.GET -> Reply(200, """{"Id":"001A"}""")
+                it.path.endsWith("ExtId__c/ext-1") && rejectOnce -> { rejectOnce = false; Reply(400, REJECTED) }
+                else -> null
+            }
+        }
+        // The upsert is rejected and resolved to 001A; the app retries it while the unrelated 001B goes out
+        client.onRequest = { request ->
+            if (request.path.endsWith("001B")) {
+                client.onRequest = null
+                retryAllParked()
+            }
+        }
+
+        val first = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, first.status)
+        assertEquals(listOf("PATCH Account/ExtId__c/ext-1", "PATCH Account/001B"), client.requestLines().filter { !it.startsWith("GET") })
+        assertEquals(listOf("PENDING", "PENDING"), statuses())
+
+        client.requests.clear()
+        val second = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertEquals(listOf("PATCH Account/ExtId__c/ext-1", "PATCH Account/001A"), client.requestLines().filter { !it.startsWith("GET") })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenBlockerRetriedDuringUnrelatedRequest_whenThatRequestRejected_thenPendingDependantOfBlockerNotParked() {
+        insertCleanRecord(ACCOUNTS, "001R")
+        insertCleanRecord(ACCOUNTS, "001W")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "a"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync() // A parked
+        manager.updateLocal(ACCOUNTS, "001W", JSONObject().put("Name", "u"))
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "b"))
+        client.requests.clear()
+        client.responder = { if (it.path.endsWith("001W")) Reply(400, REJECTED) else null }
+        client.onRequest = { request ->
+            if (request.path.endsWith("001W")) {
+                client.onRequest = null
+                retryAllParked()
+            }
+        }
+
+        val first = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, first.status)
+        assertEquals(listOf("PATCH Account/001W"), client.requestLines())
+        assertEquals(listOf("PENDING", "PARKED", "PENDING"), statuses())
+
+        client.requests.clear()
+        client.responder = { null }
+        val second = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertEquals(listOf("PATCH Account/001R", "PATCH Account/001R"), client.requestLines())
+        assertEquals(listOf("a", "b"), client.requests.map { it.getRequestBodyAsJson().getString("Name") })
+    }
+
+    @Test
+    fun test_givenBlockerParkedDuringRun_whenRetriedDuringUnrelatedRequest_thenLaterEditNotParkedAndSentInOrder() {
+        insertCleanRecord(ACCOUNTS, "001R")
+        insertCleanRecord(ACCOUNTS, "001W")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "a"))
+        manager.updateLocal(ACCOUNTS, "001W", JSONObject().put("Name", "u"))
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "b"))
+        client.responder = { if (it.path.endsWith("001R")) Reply(400, REJECTED) else null }
+        client.onRequest = { request ->
+            if (request.path.endsWith("001W")) {
+                client.onRequest = null
+                retryAllParked() // A was parked by this very run
+            }
+        }
+
+        val first = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, first.status)
+        assertEquals(listOf("PATCH Account/001R", "PATCH Account/001W"), client.requestLines())
+        assertEquals(listOf("PENDING", "PENDING"), statuses())
+
+        client.requests.clear()
+        client.responder = { null }
+        val second = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertEquals(listOf("a", "b"), client.requests.map { it.getRequestBodyAsJson().getString("Name") })
+        assertEquals(0, queueEntries().length())
+    }
+
     @Test
     fun test_givenEntryAppendedBetweenPages_whenSnapshotRead_thenNotInSnapshot() {
         insertCleanRecord(ACCOUNTS, "001R")
@@ -522,8 +625,8 @@ class QueueInspectionTest {
 
     private fun statuses(): List<String> = queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it).getString(SyncQueue.STATUS) } }
 
-    private fun runQueueSync(): SyncState {
-        val sync = manager.createSyncUp(QueueSyncUpTarget() as SyncUpTarget, SyncOptions.optionsForSyncUp(emptyList()), SyncQueue.QUEUE_SOUP, null)
+    private fun runQueueSync(target: QueueSyncUpTarget = QueueSyncUpTarget()): SyncState {
+        val sync = manager.createSyncUp(target as SyncUpTarget, SyncOptions.optionsForSyncUp(emptyList()), SyncQueue.QUEUE_SOUP, null)
         val callbacks = SyncUpdateCallbackQueue(sync.id)
         manager.runSync(sync, callbacks)
         while (true) {
