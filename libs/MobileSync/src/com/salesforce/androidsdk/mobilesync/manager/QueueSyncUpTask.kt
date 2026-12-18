@@ -243,6 +243,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         // An upsert can land on an existing record that has a blocked entry
         val externalId = if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name) target.entryUpsertExternalId(entry) else null
         if (externalId != null) {
+            if (!lookupsAllowed && destinations[sobjectType to externalId] == null) return false
             val destination = resolveDestination(target, entryId, entry, sobjectType, externalId)
             return when (destination.kind) {
                 QueueSyncUpTarget.DestinationKind.FOUND -> (sobjectType to orderKey(destination.id!!)) in blocks.typedIds
@@ -322,12 +323,16 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         if (remaining > 0) blockDestination(target, entryId, entry, counted = false)
         if (!park) return // left pending: not sent in this run, the app has nothing to retry
         beforeParkWrite?.invoke()
-        // The lookups are done (cached): the blockers and the entry are read again in the transaction that writes
-        // the status, since the app may have retried a blocker (or the entry) while the requests were in flight
+        // Any lookup the decision needs is made here, outside the transaction (the blockers may have changed since
+        // the first decision, and then it needs another one). The decision is false if the app made the entry wait.
+        if (!liveDecision(target, entryId, entry)) return
+        // The blockers and the entry are read again in the transaction that writes the status, since the app may
+        // have retried a blocker (or the entry) meanwhile. No request is made while it is open: a lookup that is
+        // still missing then (a blocker changed after the check above) leaves the entry pending.
         SyncQueue.inTransaction(store, SyncQueue.QUEUE_SOUP) {
             val current = SyncQueue.readEntry(store, entryId)
             if (current != null && current.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name &&
-                liveDecision(target, entryId, entry)
+                liveDecision(target, entryId, entry, lookups = false)
             ) {
                 entry.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
                 updateOrThrow(SyncQueue.QUEUE_SOUP, entry, entryId)
@@ -342,11 +347,20 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
      * sources that were retried (or removed) since, it waits as a pending entry, which blocks its own dependants in turn.
      */
     @Throws(Exception::class)
-    private fun liveDecision(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject): Boolean {
+    private fun liveDecision(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject, lookups: Boolean = true): Boolean {
         val parkedNow = SyncQueue.parkedEntryIds(store)
         val live = union(sources.keys.filter { it in parkedNow })
-        return withBlocks(live) { isDeferred(target, entryId, entry) }
+        val saved = lookupsAllowed
+        lookupsAllowed = lookups
+        try {
+            return withBlocks(live) { isDeferred(target, entryId, entry) }
+        } finally {
+            lookupsAllowed = saved
+        }
     }
+
+    /** False while a decision is made inside a transaction: a destination that is not looked up yet is not a blocker */
+    private var lookupsAllowed = true
 
     /**
      * False for a parked upsert whose record was never created on the server and is deleted locally since: nothing

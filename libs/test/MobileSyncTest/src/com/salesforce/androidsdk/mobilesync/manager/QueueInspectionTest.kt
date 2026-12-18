@@ -541,6 +541,38 @@ class QueueInspectionTest {
     }
 
     @Test
+    fun test_givenBlockerRetriedBeforeParkWriteAndOtherBlockerParked_thenNoRequestInsideTransactionAndUpsertStaysPending() {
+        insertCleanRecord(ACCOUNTS, "001R")
+        insertCleanRecord(ACCOUNTS, "001C")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "a"))
+        manager.updateLocal(ACCOUNTS, "001C", JSONObject().put("Name", "c"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync() // A (001R) and C (001C) parked
+        val retryA = manager.listParkedEntries().first { it.getString(SyncQueue.RECORD_ID) == "001R" }.getLong(SyncQueue.SEQUENCE)
+        // The last entry is an upsert that refers to A: deferred without any lookup
+        manager.createLocal(ACCOUNTS, account("local_b").put("ExtId__c", "ext-2").put("Description", "001R"))
+        client.requests.clear()
+        val requestsInTransaction = mutableListOf<String>()
+        client.responder = { Reply(404, """[{"errorCode":"NOT_FOUND","message":"none"}]""") }
+        client.onRequest = { request ->
+            if (store.database.inTransaction()) requestsInTransaction.add(request.path)
+        }
+        QueueSyncUpTask.beforeParkWrite = {
+            QueueSyncUpTask.beforeParkWrite = null
+            manager.retryParkedEntries(listOf(retryA))
+        }
+        try {
+            runQueueSync(QueueSyncUpTarget("ExtId__c"))
+        } finally {
+            QueueSyncUpTask.beforeParkWrite = null
+            client.onRequest = null
+        }
+
+        assertEquals(emptyList<String>(), requestsInTransaction)
+        assertEquals(listOf("PENDING", "PARKED", "PENDING"), statuses())
+    }
+
+    @Test
     fun test_givenEntryAppendedBetweenPages_whenSnapshotRead_thenNotInSnapshot() {
         insertCleanRecord(ACCOUNTS, "001R")
         for (i in 1..4) manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "n$i"))
