@@ -278,6 +278,41 @@ class QueueConflictCheckTest {
     }
 
     @Test
+    fun test_givenCreateCarryingModificationDate_whenCreatedThenUpdatedNextRun_thenNoDateKeptAndNoRetrieve() {
+        manager.createLocal(ACCOUNTS, account("local_1").put("LastModifiedDate", FAR_FUTURE_TS))
+        client.nextIds.add("001N1")
+        runQueueSync()
+        assertFalse(findRecord(ACCOUNTS, "001N1")!!.has("LastModifiedDate"))
+        manager.updateLocal(ACCOUNTS, "001N1", JSONObject().put("Phone", "p"))
+        client.requests.clear()
+        client.responder = serverDate(NEWER_TS)
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PATCH Account/001N1"), client.requestLines())
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenUpsertCarryingModificationDateOnCachedRecord_whenUpdatedNextRun_thenCachedDateIsTheBaseline() {
+        insertCleanRecord(ACCOUNTS, "001E", LOCAL_TS, mapOf("ExtId__c" to "ext-1"))
+        manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1").put("LastModifiedDate", FAR_FUTURE_TS))
+        client.responder = { if (it.method == RestMethod.PATCH) Reply(201, """{"id":"001E","success":true}""") else null }
+        runQueueSync(QueueSyncUpTarget("ExtId__c"))
+        assertEquals(LOCAL_TS, findRecord(ACCOUNTS, "001E")!!.getString("LastModifiedDate"))
+        manager.updateLocal(ACCOUNTS, "001E", JSONObject().put("Phone", "p"))
+        client.requests.clear()
+        client.responder = serverDate(NEWER_TS)
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("GET Account/001E?fields=LastModifiedDate"), client.requestLines())
+        assertEquals("PARKED", queueEntries().getJSONObject(0).getString(SyncQueue.STATUS))
+    }
+
+    @Test
     fun test_givenRetriedEntry_whenSyncUp_thenSentWithoutRetrieveAndMarkerGoneWithEntry() {
         insertCleanRecord(ACCOUNTS, "001R", LOCAL_TS)
         manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
@@ -575,6 +610,7 @@ class QueueConflictCheckTest {
         private const val CONTACTS = "contacts"
         private const val OLDER_TS = "2024-01-01T10:00:00.000+0000"
         private const val LOCAL_TS = "2024-01-02T10:00:00.000+0000"
+        private const val FAR_FUTURE_TS = "2030-01-01T00:00:00.000+0000"
         private const val NEWER_TS = "2024-01-03T10:00:00.000+0000"
         private const val CONFLICT_ERROR = "Server record changed since the last sync down"
         private const val DELETED_ERROR = "Server record was deleted"

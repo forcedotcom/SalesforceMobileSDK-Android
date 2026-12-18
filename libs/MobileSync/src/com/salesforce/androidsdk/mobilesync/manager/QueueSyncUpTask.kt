@@ -854,6 +854,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                     // Rewrite the entries first: the check below must see them under the server id
                     rewritePendingEntries(target, soupName, recordId, serverId)
                     if (record != null) {
+                        var baseline: Any? = null // the last sync-down date of the record, if the soup already holds it
                         // The server record may already be in the soup (sync down, upsert that hit an existing record)
                         // The row may hold the same record under its other (15 / 18 chars) form of the id
                         val existing = equivalentIds(serverId)
@@ -863,6 +864,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                             val existingId = store.retrieve(soupName, existing).optJSONObject(0)?.optString(target.idFieldName) ?: serverId
                             // Fields the upsert did not carry stay as the existing row has them; the CREATE row's own win
                             store.retrieve(soupName, existing).optJSONObject(0)?.let { other ->
+                                baseline = other.opt(target.modificationDateFieldName)
                                 for (key in other.keys()) {
                                     if (!record.has(key) && key != SmartStore.SOUP_ENTRY_ID && key != SmartStore.SOUP_LAST_MODIFIED_DATE) {
                                         record.put(key, other.get(key))
@@ -877,6 +879,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                             // (only their recordId: the alias is a server id, not a temp id)
                             if (existingId != serverId) SyncQueue.renameRecordId(store, soupName, existingId, serverId)
                         }
+                        // The date in the created row came from the app: the conflict check must never use it. It is the
+                        // last sync-down date of the existing row if there is one, otherwise none (later checks skip)
+                        val dateField = target.modificationDateFieldName
+                        if (baseline != null && baseline != JSONObject.NULL) record.put(dateField, baseline) else record.remove(dateField)
                         record.put(target.idFieldName, serverId)
                         record.remove(SyncTarget.LAST_ERROR) // the CREATE went through
                         updateFlags(target, record, SyncQueue.otherEntryKinds(store, soupName, serverId, entryId), created = true)

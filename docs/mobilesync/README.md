@@ -178,7 +178,7 @@ fun deleteLocal(soupName: String, id: String): JSONObject
 Rules:
 
 - `changes` must not be empty and must not contain internal fields (`Id`, `attributes`, `_soup*`, the dirty flags, `__last_error__`, `__sync_id__`, `__display__`).
-- `updateLocal` also rejects `LastModifiedDate` in `changes` (`MobileSyncException`, nothing written): the modification date is owned by sync down and is what the `LEAVE_IF_CHANGED` conflict check compares with the server's. If a target uses another `modificationDateFieldName`, the app must not write that field either (it cannot be detected here). `createLocal` is not affected: a created record is never conflict-checked.
+- `updateLocal` also rejects `LastModifiedDate` in `changes` (`MobileSyncException` "changes must not contain LastModifiedDate: the modification date is set by sync down", nothing written, not even a soup registration): the modification date is owned by sync down and is what the `LEAVE_IF_CHANGED` conflict check compares with the server's. If a target uses another `modificationDateFieldName`, the app must not write that field either (it cannot be detected here). `createLocal` is not affected: a created record is never conflict-checked.
 - To clear a field pass `JSONObject.NULL` (`put(key, null)` removes the key from a `JSONObject` instead).
 - `updateLocal` and `deleteLocal` fail if the record is missing, already flagged deleted, or has no non-empty `attributes.type` (an entry without `sobjectType` could never be replayed). Nothing is written.
 - `deleteLocal` only flags the record and queues a DELETE. The record is removed when that DELETE is replayed.
@@ -233,6 +233,7 @@ Under `mergeMode` `LEAVE_IF_CHANGED`, before an `UPDATE` or `DELETE` of a server
 
 - The check is done once per record per run, at its first `UPDATE` / `DELETE` entry. Later entries of the record are not checked (the previous send moved the server date).
 - Not checked: `CREATE`, records of local ids, records created or re-created in the same run, and entries retried through `retryParkedEntries` (the app decided to send them). `OVERWRITE` never checks.
+- `CREATE` entries are exempt from the check, but later edits of the created record are checked. A date the app put in a created record (`createLocal` allows it) is never used: when the `CREATE` (or upsert) succeeds, the row's modification date is replaced by the last sync-down date of the existing row if the upsert hit one, otherwise removed (the next edit then finds no local date and is sent without a check, until a sync down sets one).
 - A conflict parks the entry and its dependants, even with `onPermanentError` = `STOP` (it is a decision for the app, not a failure), with `lastError` "Server record changed since the last sync down" (or "Server record was deleted" when the retrieve gets a 404 `NOT_FOUND` / `ENTITY_IS_DELETED`). `attempts` is incremented.
 - A `DELETE` whose record is already gone on the server succeeds without a request.
 - Other 4xx answers of the retrieve are record-level errors (handled by `onPermanentError`); 5xx, 401, 408, 429 or no answer fail the sync, the entry stays pending with `attempts` + 1. A 2xx answer without the date is a conflict, like in the flag-based check.

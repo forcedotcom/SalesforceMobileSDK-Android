@@ -352,12 +352,36 @@ class LocalWriteTest {
         insertCleanRecord("001A", name = "orig", phone = "111")
         val before = record("001A").toString()
 
-        assertWriteFails { manager.updateLocal(SOUP, "001A", JSONObject().put("Phone", "222").put("LastModifiedDate", "2030-01-01T00:00:00.000+0000")) }
+        for (value in listOf<Any>("2030-01-01T00:00:00.000+0000", JSONObject.NULL)) {
+            val e = assertWriteFails { manager.updateLocal(SOUP, "001A", JSONObject().put("Phone", "222").put("LastModifiedDate", value)) }
+            assertEquals(MODIFICATION_DATE_MESSAGE, e.message)
+        }
 
         assertEquals(before, record("001A").toString())
         assertEquals(0, count(SyncQueue.QUEUE_SOUP))
         manager.updateLocal(SOUP, "001A", JSONObject().put("Phone", "222").put("LastModifiedBy", "x"))
         assertEquals(1, count(SyncQueue.QUEUE_SOUP))
+    }
+
+    @Test
+    fun test_givenModificationDateInChanges_whenUpdateLocalOfLocalIdRecord_thenFailsWithNothingWritten() {
+        manager.createLocal(SOUP, JSONObject().put("Id", "local_1").put("Name", "n").put("attributes", JSONObject().put("type", "Account")))
+        val entries = count(SyncQueue.QUEUE_SOUP)
+
+        val e = assertWriteFails { manager.updateLocal(SOUP, "local_1", JSONObject().put("LastModifiedDate", "x")) }
+
+        assertEquals(MODIFICATION_DATE_MESSAGE, e.message)
+        assertEquals(entries, count(SyncQueue.QUEUE_SOUP))
+    }
+
+    @Test
+    fun test_givenModificationDateInChanges_whenUpdateLocalOnUnregisteredSoup_thenRejectedBeforeAnySoupIsRegistered() {
+        val before = store.allSoupNames.toSet()
+
+        val e = assertWriteFails { manager.updateLocal("neverRegistered", "001A", JSONObject().put("LastModifiedDate", "x")) }
+
+        assertEquals(MODIFICATION_DATE_MESSAGE, e.message)
+        assertEquals(before, store.allSoupNames.toSet())
     }
 
     @Test
@@ -560,13 +584,15 @@ class LocalWriteTest {
         }
     }
 
-    private fun assertWriteFails(write: () -> Unit) {
+    private fun assertWriteFails(write: () -> Unit): MobileSyncException {
         try {
             write()
-            fail("Expected MobileSyncException")
         } catch (e: MobileSyncException) {
             assertNotNull(e.message)
+            return e
         }
+        fail("Expected MobileSyncException")
+        throw IllegalStateException()
     }
 
     private fun assertNothingWritten() {
@@ -633,6 +659,7 @@ class LocalWriteTest {
 
     companion object {
         private const val DB_NAME = "localWriteTestDb"
+        private const val MODIFICATION_DATE_MESSAGE = "changes must not contain LastModifiedDate: the modification date is set by sync down"
         private const val SOUP = "accounts"
         private const val SOUP_ID_ONLY = "idOnlyAccounts"
     }

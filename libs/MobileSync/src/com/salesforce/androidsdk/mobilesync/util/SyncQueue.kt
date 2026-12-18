@@ -240,6 +240,10 @@ object SyncQueue {
     private const val MODIFICATION_DATE_FIELD = "LastModifiedDate"
 
     internal fun updateLocal(store: SmartStore, soupName: String, id: String, changes: JSONObject): JSONObject {
+        // First, before the soup is registered or reindexed: nothing is written for a rejected call
+        if (changes.has(MODIFICATION_DATE_FIELD)) {
+            throw MobileSyncException("changes must not contain LastModifiedDate: the modification date is set by sync down")
+        }
         checkRecordSoup(store, soupName)
         val imprecise = impreciseFields(changes)
         val changesCopy = deepCopy(changes, "Changes")
@@ -249,9 +253,6 @@ object SyncQueue {
         for (key in changesCopy.keys()) {
             if (key in INTERNAL_FIELDS || key.startsWith("_soup")) {
                 throw MobileSyncException("Changes cannot contain the internal field $key")
-            }
-            if (key == MODIFICATION_DATE_FIELD) {
-                throw MobileSyncException("Changes cannot contain $key: it is owned by sync down (the conflict check compares it with the server's)")
             }
         }
         return inTransaction(store, soupName) {
