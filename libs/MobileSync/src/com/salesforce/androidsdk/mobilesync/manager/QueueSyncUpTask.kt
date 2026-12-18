@@ -221,7 +221,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             checkIfStopRequested()
             val entry = SyncQueue.readEntry(store, entryId)
             remaining = entryIds.size - i - 1
-            if (entry != null) applyLaterBlocks(entry.optLong(SyncQueue.SEQUENCE))
+            if (entry != null) applyLaterBlocks(target, entry.optLong(SyncQueue.SEQUENCE))
             if (entry != null && staleUpserts.isNotEmpty()) refreshDeferredDestinations(target, entry)
             if (entry != null && entryId in parkedUpserts && entry.optString(SyncQueue.STATUS) == SyncQueue.Status.PARKED.name) {
                 if (remaining > 0 && needsDestination(entry)) {
@@ -471,7 +471,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             // each other through [live], the run's blocks get it when the replay gets past it ([applyLaterBlocks]),
             // so that an earlier independent entry of the same record is still sent
             val own = Blocks().also { it.addBlock(target, soupName, mapId(soupName, candidate.optString(SyncQueue.RECORD_ID)), candidate) }
-            laterBlocks.add(LaterBlock(candidate.optLong(SyncQueue.SEQUENCE), candidateId, own))
+            laterBlocks.add(LaterBlock(candidate.optLong(SyncQueue.SEQUENCE), candidateId))
             live.addAll(own)
             sources[candidateId]?.let(live::addAll)
             candidate.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
@@ -484,17 +484,20 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     }
 
     /** What a dependant parked ahead of the replay blocks, from its [sequence] on */
-    private class LaterBlock(val sequence: Long, val entryId: Long, val blocks: Blocks)
+    private class LaterBlock(val sequence: Long, val entryId: Long)
 
     /** The dependants parked ahead of the replay (by [parkDependants]), in sequence order */
     private val laterBlocks = ArrayList<LaterBlock>()
 
     /** The replay is at [sequence]: the blocks of the dependants parked before it now apply (unless the app discarded them) */
-    private fun applyLaterBlocks(sequence: Long) {
+    private fun applyLaterBlocks(target: QueueSyncUpTarget, sequence: Long) {
         while (laterBlocks.isNotEmpty() && laterBlocks.first().sequence < sequence) {
             val later = laterBlocks.removeAt(0)
-            if (SyncQueue.readEntry(store, later.entryId) == null) continue
-            mark(later.entryId) { addAll(later.blocks) }
+            // The row as it is now: an earlier CREATE of the run may have remapped its record id
+            val current = SyncQueue.readEntry(store, later.entryId) ?: continue
+            val soupName = current.optString(SyncQueue.SOUP_NAME)
+            val recordId = mapId(soupName, current.optString(SyncQueue.RECORD_ID))
+            mark(later.entryId) { addBlock(target, soupName, recordId, current) }
         }
     }
 
