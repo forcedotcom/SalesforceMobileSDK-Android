@@ -324,8 +324,7 @@ open class BriefcaseSyncDownTarget internal constructor(
                             info.soupName,
                             record,
                             info.idFieldName
-                        )
-                        record.optString(info.idFieldName).takeIf { it.isNotEmpty() }?.let {
+                        )?.let {
                             savedIds.getOrPut(info.soupName) { mutableListOf() }.add(it)
                         }
                     } else {

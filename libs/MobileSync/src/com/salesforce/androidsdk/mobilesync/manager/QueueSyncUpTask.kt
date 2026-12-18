@@ -322,7 +322,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val recordId = mapId(soupName, entry.optString(SyncQueue.RECORD_ID))
         val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
         val kind = SyncQueue.Kind.entries.firstOrNull { it.name == entry.optString(SyncQueue.KIND) }
-        val changes = entry.optJSONObject(SyncQueue.CHANGES)?.let { mapChanges(it) }
+        val changes = entry.optJSONObject(SyncQueue.CHANGES)?.let {
+            mapChanges(it, target.externalIdFieldName.takeIf { kind == SyncQueue.Kind.CREATE })
+        }
 
         // Problems with the entry or its record are record-level errors
         val recordEntryId = findRecordEntryId(target, soupName, recordId)
@@ -574,7 +576,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 pending.put(SyncQueue.PLAIN_CREATE, true)
                 updateOrThrow(SyncQueue.QUEUE_SOUP, pending, pending.getLong(SmartStore.SOUP_ENTRY_ID))
             }
-            if (SyncQueue.replaceId(pending, soupName, localId, serverId)) {
+            // The external id of a CREATE that holds the old server id of a re-created record stays on that value
+            val keepField = extField?.takeIf { !SyncTarget.isLocalId(localId) && pending.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name }
+            if (SyncQueue.replaceId(pending, soupName, localId, serverId, keepField)) {
                 updateOrThrow(SyncQueue.QUEUE_SOUP, pending, pending.getLong(SmartStore.SOUP_ENTRY_ID))
             }
         }
@@ -805,10 +809,12 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     private fun mapRef(id: String): String = refMap[id] ?: id
 
     @Throws(JSONException::class)
-    private fun mapChanges(changes: JSONObject): JSONObject {
+    private fun mapChanges(changes: JSONObject, externalIdField: String? = null): JSONObject {
         val mapped = JSONObject(changes.toString())
         for (key in mapped.keys().asSequence().toList()) {
             val value = mapped.opt(key)
+            // The external id of a CREATE that is the old server id of a re-created record stays on that value
+            if (key == externalIdField && value is String && !SyncTarget.isLocalId(value)) continue
             if (value is String) {
                 mapped.put(key, mapRef(value))
             }

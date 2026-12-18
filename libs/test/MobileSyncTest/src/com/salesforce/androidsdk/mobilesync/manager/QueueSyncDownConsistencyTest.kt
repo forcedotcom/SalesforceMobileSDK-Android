@@ -270,6 +270,35 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenCustomIdFieldDifferentFromId_whenSaveRecords_thenEntriesOfReplacedRowDroppedAndOtherRowKept() {
+        // Queue entries are keyed by Id; the target saves by MyId. Row 1: Id=A, MyId=B (replaced by the save).
+        // Row 2: Id=B, MyId=C (unrelated row whose Id happens to equal the MyId of row 1)
+        store.registerSoup(
+            "custom",
+            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("MyId", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+        )
+        fun clean(id: String, myId: String) = JSONObject().put("Id", id).put("MyId", myId).put("attributes", JSONObject().put("type", "Thing"))
+            .put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_CREATED, false)
+            .put(SyncTarget.LOCALLY_UPDATED, false).put(SyncTarget.LOCALLY_DELETED, false)
+        store.create("custom", clean("A", "B"))
+        store.create("custom", clean("B", "C"))
+        manager.updateLocal("custom", "A", JSONObject().put("Name", "stale-for-A"))
+        manager.updateLocal("custom", "B", JSONObject().put("Name", "edit-for-row-B"))
+        val target = SoqlSyncDownTarget("MyId", "LastModifiedDate", "SELECT MyId FROM Thing")
+
+        target.saveRecordsToLocalStore(
+            manager, "custom",
+            JSONArray().put(JSONObject().put("Id", "A").put("MyId", "B").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Thing"))),
+            1L
+        )
+
+        val entries = queueEntries()
+        assertEquals(1, entries.length())
+        assertEquals("B", entries.getJSONObject(0).getString(SyncQueue.RECORD_ID))
+        assertEquals("edit-for-row-B", entries.getJSONObject(0).getJSONObject(SyncQueue.CHANGES).getString("Name"))
+    }
+
+    @Test
     fun test_givenDirtyRecordWithEntry_whenCleanGhosts_thenRecordAndEntryKept() {
         insertCleanRecord(ACCOUNTS, "001A")
         insertCleanRecord(ACCOUNTS, "001B")

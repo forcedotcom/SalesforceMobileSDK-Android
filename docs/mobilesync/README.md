@@ -251,7 +251,7 @@ When a `CREATE` of local id `L` returns server id `S`, one transaction (together
 1. Rewrites the record in place by soup entry id (`Id` = `S`; the dirty flags are recomputed from the entries that remain for the record, so `__local__` and `__locally_updated__` stay true while a pending or parked entry, such as a queued `UPDATE`, is left for it, and are cleared only when none is). If a row with `Id` = `S` already exists (an upsert onto a stored record, or a sync down got there first), that duplicate row is removed: no second row is created.
 2. Replaces `recordId` = `L` by `S` in the entries of **the same soup** only (pending and parked).
 3. In entries of **any soup**, replaces `parentRef` and the **top-level** `changes` values that are exactly `L` (a lookup field to the new record). Nested values and substrings are not touched. Matching uses decoded values, so ids that need JSON escaping are remapped too.
-4. Sets `plainCreate` on a pending `CREATE` whose external id field held exactly `L`, so it stays a plain `POST` and is not turned into an upsert on `S`. After a 404 re-create the replaced id is an old server id, which stays a valid upsert key.
+4. Sets `plainCreate` on a pending `CREATE` whose external id field held exactly `L`, so it stays a plain `POST` and is not turned into an upsert on `S`. After a 404 re-create the replaced id is an old server id, which stays a valid upsert key: the external id field of a pending `CREATE` keeps that value (it is not rewritten in the entry nor mapped at send time), and the other fields holding the old id are rewritten.
 
 The 15- and 18-character forms of a server id are one record. The `(soupName, localId) -> serverId` map of the run is applied to later requests of the same run; it is not persisted, because the rewrite above already persisted every completed `CREATE`. Local ids are unique store-wide, because references are rewritten across soups: `createLocal` rejects a caller-supplied id already used by a record or an entry of another soup.
 
@@ -285,6 +285,7 @@ Android-specific:
 - `QueueSyncUpTarget` rejects any `idFieldName` other than `Id`. The write API requires an indexed `Id` in the record soup. A custom `idFieldName` is supported only for records saved by sync down.
 - `mobilesync_queue` and `syncs_soup` are not reserved: setup alters the indexes of an existing soup with one of these names if its schema differs, so an app must not own a soup with either name. Marker-based ownership for both soups is tracked as W-25146001 (iOS) and W-25146003 (Android).
 - Lookup fields in the record-soup copies of later, still-unsent records keep the local id. Their queue entries are remapped (that is what is sent) and the copies heal on the next sync down. Tracked as W-25080581 (iOS) and W-25080584 (Android).
+- Queue entries are keyed by the record's `Id`. A sync down whose target uses another `idFieldName` drops the entries of the `Id` of the row the save replaced (read before the save, none for a new row), not the entries of the id field's value, which can belong to an unrelated row.
 - A sync-down save whose SmartStore write returns `null` without an exception rolls back and fails the sync down (records and entries unchanged).
 
 Behavior shared with iOS:

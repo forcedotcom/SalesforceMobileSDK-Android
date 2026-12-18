@@ -78,8 +78,7 @@ object ParentChildrenSyncTargetHelper {
                         parentInfo.soupName,
                         parent,
                         parentInfo.idFieldName
-                    )
-                    parent.optString(parentInfo.idFieldName).takeIf { it.isNotEmpty() }?.let { savedParentIds.add(it) }
+                    )?.let { savedParentIds.add(it) }
 
                     // Put server id of parent in children
                     for (j in 0 until children.length()) {
@@ -97,8 +96,7 @@ object ParentChildrenSyncTargetHelper {
                             childrenInfo.soupName,
                             child,
                             childrenInfo.idFieldName
-                        )
-                        child.optString(childrenInfo.idFieldName).takeIf { it.isNotEmpty() }?.let { savedChildrenIds.add(it) }
+                        )?.let { savedChildrenIds.add(it) }
                     }
                 }
                 SyncQueue.dropEntries(smartStore, parentInfo.soupName, savedParentIds)

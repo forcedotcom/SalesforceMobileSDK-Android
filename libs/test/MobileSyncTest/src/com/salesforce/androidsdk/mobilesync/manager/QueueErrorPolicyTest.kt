@@ -534,6 +534,8 @@ class QueueErrorPolicyTest {
         assertEquals(SyncState.Status.DONE, sync.status)
         assertEquals(listOf(RestMethod.PATCH, RestMethod.POST, RestMethod.PATCH), client.requests.map { it.method })
         assertTrue(client.requests[2].path.contains("ExtId__c"))
+        // The upsert key stays the original value: the re-created record's id does not replace it
+        assertTrue(client.requests[2].path.endsWith("ExtId__c/001U"))
     }
 
     @Test

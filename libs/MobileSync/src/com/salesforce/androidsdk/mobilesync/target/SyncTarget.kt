@@ -202,6 +202,10 @@ abstract class SyncTarget @JvmOverloads constructor(
      * [cleanAndSaveInSmartStore], a write that SmartStore reports as not done (null result, no exception)
      * throws, so the transaction rolls back and the sync fails instead of committing with the old record
      * in place and its queued edits dropped.
+     *
+     * @return the queue key (`Id`) of the record the save replaced, whose queued edits the caller drops: queue entries
+     * are keyed by `Id` whatever the id field of the target, so with another id field it is the `Id` of the row
+     * that held the record before the save (null when there was none), not the value of the id field.
      */
     @Throws(JSONException::class)
     internal fun cleanAndSaveInSmartStoreStrict(
@@ -209,10 +213,21 @@ abstract class SyncTarget @JvmOverloads constructor(
         soupName: String,
         record: JSONObject,
         idFieldName: String?
-    ) {
+    ): String? {
+        val queueId = queueIdBeforeSave(smartStore, soupName, record, idFieldName)
         cleanRecord(record)
         writeToSmartStore(smartStore, soupName, record, idFieldName, false)
             ?: throw SmartStore.SmartStoreException("Failed to save record in soup $soupName")
+        return queueId
+    }
+
+    @Throws(JSONException::class)
+    private fun queueIdBeforeSave(smartStore: SmartStore, soupName: String, record: JSONObject, idFieldName: String?): String? {
+        if (idFieldName == null || idFieldName == Constants.ID) return record.optString(Constants.ID).takeIf { it.isNotEmpty() }
+        val soupEntryId = if (record.has(SmartStore.SOUP_ENTRY_ID)) record.getLong(SmartStore.SOUP_ENTRY_ID)
+        else record.optString(idFieldName).takeIf { it.isNotEmpty() }?.let { smartStore.lookupSoupEntryId(soupName, idFieldName, it) } ?: -1L
+        if (soupEntryId == -1L) return null
+        return smartStore.retrieve(soupName, soupEntryId).optJSONObject(0)?.optString(Constants.ID)?.takeIf { it.isNotEmpty() }
     }
 
     @Throws(JSONException::class)
@@ -264,8 +279,7 @@ abstract class SyncTarget @JvmOverloads constructor(
                 for (i in 0 until records.length()) {
                     val record = JSONObject(records.getJSONObject(i).toString())
                     addSyncId(record, syncId)
-                    cleanAndSaveInSmartStoreStrict(smartStore, soupName, record, idFieldName)
-                    record.optString(idFieldName).takeIf { it.isNotEmpty() }?.let { savedIds.add(it) }
+                    cleanAndSaveInSmartStoreStrict(smartStore, soupName, record, idFieldName)?.let { savedIds.add(it) }
                 }
                 // The server version wins over the queued edits of the records just saved
                 if (dropsQueueEntriesOnSave) SyncQueue.dropEntries(smartStore, soupName, savedIds)

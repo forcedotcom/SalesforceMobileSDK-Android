@@ -449,10 +449,13 @@ object SyncQueue {
      * [soupName], the soup of the record that was created), `parentRef`, and the top-level string
      * values of `changes` that are exactly [localId] (these are references to a record of any soup).
      *
+     * [keepField] names a `changes` field that is left as it is, whatever its value (the external id field of a CREATE
+     * when [localId] is the old server id of a re-created record: the upsert stays on the original value).
+     *
      * @return true if the entry was modified
      */
     @Throws(JSONException::class)
-    internal fun replaceId(entry: JSONObject, soupName: String, localId: String, serverId: String): Boolean {
+    internal fun replaceId(entry: JSONObject, soupName: String, localId: String, serverId: String, keepField: String? = null): Boolean {
         var modified = false
         val fields = if (entry.opt(SOUP_NAME) == soupName) listOf(RECORD_ID, PARENT_REF) else listOf(PARENT_REF)
         for (field in fields) {
@@ -464,7 +467,7 @@ object SyncQueue {
         val changes = entry.optJSONObject(CHANGES)
         if (changes != null) {
             for (key in changes.keys().asSequence().toList()) {
-                if (changes.opt(key) == localId) {
+                if (key != keepField && changes.opt(key) == localId) {
                     changes.put(key, serverId)
                     modified = true
                 }
