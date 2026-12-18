@@ -134,15 +134,30 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         if (source != -1L) sources.getOrPut(source) { Blocks() }.add()
     }
 
-    /** The app discarded a blocker: what it blocked (external id key, record, destination) no longer blocks anything */
+    /** Incremented each time blockers were dropped: a decision made over a swapped view of [blocks] is then stale */
+    private var dropCount = 0
+
+    /**
+     * The app discarded a blocker (and possibly others with it, a discard removes the dependants too): what the
+     * blockers that are gone blocked (external id key, record, destination) no longer blocks anything. Every cached
+     * source is checked against one read of the queue, not only [entryId].
+     */
     private fun dropSource(entryId: Long) {
-        if (sources.remove(entryId) == null) return
+        val present = HashSet<Long>().apply {
+            addAll(SyncQueue.pendingEntryIds(store))
+            addAll(SyncQueue.parkedEntryIds(store))
+        }
+        present.remove(entryId) // read just now by the caller: gone
+        val gone = sources.keys.filter { it !in present } + entryId
+        if (!sources.keys.removeAll(gone.toSet())) return
+        dropCount++
         val rebuilt = union(sources.keys)
         all.records.clear(); all.typedIds.clear(); all.upserts.clear(); all.types.clear(); all.ids.clear()
         all.addAll(rebuilt)
-        deferredUpserts.removeAll { it.first == entryId }
-        rejectedUpserts.remove(entryId)
-        staleUpserts.remove(entryId)
+        val goneSet = gone.toSet()
+        deferredUpserts.removeAll { it.first in goneSet }
+        rejectedUpserts.removeAll(goneSet)
+        staleUpserts.removeAll(goneSet)
     }
 
     private fun union(sourceIds: Collection<Long>): Blocks = Blocks().also { u -> sourceIds.forEach { id -> sources[id]?.let(u::addAll) } }
@@ -386,7 +401,20 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val saved = lookupsAllowed
         lookupsAllowed = lookups
         try {
-            return withBlocks(live) { isDeferred(target, entryId, entry) }
+            // A lookup may find its source (and others with it) discarded: the swapped set is then stale, decide again
+            // (the lookups made are cached or answered without a request)
+            var drops: Int
+            var result: Boolean
+            var view = live
+            do {
+                drops = dropCount
+                result = withBlocks(view) { isDeferred(target, entryId, entry) }
+                if (dropCount != drops) {
+                    val parkedAgain = SyncQueue.parkedEntryIds(store)
+                    view = union(sources.keys.filter { it in parkedAgain })
+                }
+            } while (dropCount != drops)
+            return result
         } finally {
             lookupsAllowed = saved
         }

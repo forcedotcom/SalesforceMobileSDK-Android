@@ -699,6 +699,39 @@ class QueueInspectionTest {
     }
 
     @Test
+    fun test_givenRootAndRetriedDependantUpsertDiscardedTogetherDuringLookup_thenUnrelatedUpsertSentWithoutExtraLookup() {
+        insertCleanRecord(ACCOUNTS, "001R")
+        insertCleanRecord(ACCOUNTS, "001W")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r")) // R
+        manager.createLocal(ACCOUNTS, account("local_a").put("ExtId__c", "ext-a").put("Description", "001R")) // A depends on R
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync(QueueSyncUpTarget("ExtId__c")) // R parked, A parked with it
+        val retryA = manager.listParkedEntries().first { it.getString(SyncQueue.RECORD_ID) == "local_a" }.getLong(SyncQueue.SEQUENCE)
+        val rootR = manager.listParkedEntries().first { it.getString(SyncQueue.RECORD_ID) == "001R" }.getLong(SyncQueue.SEQUENCE)
+        manager.retryParkedEntries(listOf(retryA)) // A pending again, R still parked
+        manager.createLocal(ACCOUNTS, account("local_b").put("ExtId__c", "ext-b")) // B, unrelated
+        manager.updateLocal(ACCOUNTS, "001W", JSONObject().put("Name", "u")) // something follows B
+        client.requests.clear()
+        var lookups = 0
+        client.responder = {
+            if (it.method == RestRequest.RestMethod.GET) {
+                lookups++
+                if (lookups == 1) {
+                    manager.discardParkedEntries(listOf(rootR)) // removes A with it
+                    Reply(404, """[{"errorCode":"NOT_FOUND","message":"none"}]""")
+                } else Reply(503, """[{"errorCode":"SERVICE_UNAVAILABLE","message":"down"}]""")
+            } else null
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(1, lookups)
+        assertEquals(listOf("PATCH Account/ExtId__c/ext-b", "PATCH Account/001W"), client.requestLines().filter { !it.startsWith("GET") })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
     fun test_givenEntryAppendedBetweenPages_whenSnapshotRead_thenNotInSnapshot() {
         insertCleanRecord(ACCOUNTS, "001R")
         for (i in 1..4) manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "n$i"))
