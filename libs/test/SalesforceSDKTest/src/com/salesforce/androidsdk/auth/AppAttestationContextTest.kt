@@ -84,6 +84,19 @@ class AppAttestationContextTest {
     @After fun tearDown() { replaceAppAttestationTestController(previousController) }
 
     /**
+     * Verifies SDK callbacks cannot receive or substitute OAuth HTTP messages.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenSdkStageCallbacks_whenInspectingContract_thenOAuthMessagesAreExcluded() {
+        val messageTypes = setOf("okhttp3.Request", "okhttp3.Response")
+        val exposedTypes = AppAttestationTestHooks.Operation::class.java.methods.flatMap {
+            it.parameterTypes.toList() + it.returnType
+        }
+        assertFalse(exposedTypes.any { it.name in messageTypes })
+    }
+
+    /**
      * Verifies that inactive hooks create no test reservation or operation.
      *
      * This is for test purposes only and not intended for production use.

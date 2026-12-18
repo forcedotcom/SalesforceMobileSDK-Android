@@ -935,7 +935,7 @@ public class OAuth2 {
              * generation exceptions propagate.
              */
             final String attestationValue = collectAppAttestationForTokenRequest(
-                    salesforceSdkManager, capturedAppAttestationEnabled, loginServer, clientId, testOperation);
+                    salesforceSdkManager, capturedAppAttestationEnabled, loginServer, clientId, testOperation, grant);
             if (attestationValue != null) {
 
                 // Note: The attestation value is appended to the token endpoint
@@ -999,14 +999,7 @@ public class OAuth2 {
 
             final Request request = requestBuilder.build();
 
-            /*
-             * Test support: use a supplied synthetic OAuth response; otherwise
-             * execute the HTTP request.
-             */
-            Response response = testOperation != null ? testOperation.tokenResponse(request) : null;
-            if (response == null) {
-                response = httpAccessor.getOkHttpClient().newCall(request).execute();
-            }
+            Response response = httpAccessor.getOkHttpClient().newCall(request).execute();
 
             // Harvest nonce from every response (proactive caching for next call).
             if (attachDPoP) {
@@ -1038,18 +1031,7 @@ public class OAuth2 {
                     }
                     throw new IOException("Failed to build DPoP proof for refresh nonce retry", e);
                 }
-                // Test support: reuse the OAuth response override.
-                // RestResponse.consume() closes the OAuth response.
-                @SuppressWarnings("resource")
-                Response retryResponse = testOperation != null ? testOperation.tokenResponse(retryRequest) : null;
-                if (retryResponse == null) {
-                    // RestResponse.consume() closes this OAuth response.
-                    //noinspection resource
-                    retryResponse = httpAccessor.getOkHttpClient().newCall(retryRequest).execute();
-                }
-
-                // Preserve the original response if the retry throws.
-                response = retryResponse;
+                response = httpAccessor.getOkHttpClient().newCall(retryRequest).execute();
             }
 
             if (response.isSuccessful()) {

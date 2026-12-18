@@ -65,8 +65,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import com.salesforce.androidsdk.app.SalesforceSDKManager
+import com.salesforce.androidsdk.auth.HttpAccess
 import com.salesforce.androidsdk.ui.LoginActivity
 import com.salesforce.androidsdk.ui.LoginViewModel
+import com.salesforce.androidsdk.util.SalesforceSDKLogger.w
 import com.salesforce.samples.authflowtester.AppAttestationControls.ARM_CODE
 import com.salesforce.samples.authflowtester.AppAttestationControls.ARM_REFRESH
 import com.salesforce.samples.authflowtester.AppAttestationControls.CODE_PHASE
@@ -108,12 +110,12 @@ import com.salesforce.samples.authflowtester.R.string.sf__aa_terminal
 import com.salesforce.samples.authflowtester.R.string.sf__aa_title
 import com.salesforce.samples.authflowtester.R.string.sf__aa_update_report
 import com.salesforce.samples.authflowtester.R.string.sf__aa_variant
-import java.io.FileNotFoundException
-import java.lang.Class.forName
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import org.json.JSONObject
+import java.io.FileNotFoundException
+import java.lang.Class.forName
 import android.widget.Button as AndroidButton
 import com.salesforce.androidsdk.accounts.UserAccountManager.getInstance as getAccountManager
 import com.salesforce.androidsdk.app.SalesforceSDKManager.Companion.getInstance as getSdkManager
@@ -344,6 +346,7 @@ internal object AppAttestationControls {
      * This is for test purposes only and not intended for production use.
      */
     fun install(application: Application) {
+        installTestHttpAccess()
         val controllerType = bridge.declaredClasses.single { it.simpleName == "Controller" }
         val operationType = bridge.declaredClasses.single { it.simpleName == "Operation" }
         val controller = createController(controllerType, operationType)
@@ -502,15 +505,39 @@ internal object AppAttestationControls {
     }
 
     /**
-     * Applies launch-time App Attestation test-fault selections without
-     * replacing the SDK's Google Cloud Project ID.
+     * Installs app-owned synthetic OAuth responses while retaining the current
+     * SDK HTTP client's configuration.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    fun installTestHttpAccess() {
+        if (HttpAccess.DEFAULT !is AppAttestationTestHttpAccess) {
+            HttpAccess.DEFAULT = AppAttestationTestHttpAccess(HttpAccess.DEFAULT)
+        }
+    }
+
+    /**
+     * Applies valid launch-time App Attestation test-fault selections in
+     * UI-test mode. Ignores unknown choices and refresh choices without a
+     * selected account. Does not replace the SDK's Google Cloud Project ID.
      *
      * This is for test purposes only and not intended for production use.
      */
     fun applyLaunch(intent: Intent) {
+        if (!getSdkManager().isUiTesting) return
         if (intent.getBooleanExtra(EXTRA_RESET, false)) reset()
-        intent.getStringExtra(EXTRA_CODE)?.let { arm("code_exchange", it) }
-        intent.getStringExtra(EXTRA_REFRESH)?.let { arm("refresh", it) }
+        for ((extra, phase) in listOf(EXTRA_CODE to "code_exchange", EXTRA_REFRESH to "refresh")) {
+            val choice = intent.getStringExtra(extra) ?: continue
+            if (choice !in choices) {
+                w("AppAttestationControls", "Ignoring unknown App Attestation launch choice for $phase")
+                continue
+            }
+            if (phase == "refresh" && selectedOwner() == null) {
+                w("AppAttestationControls", "Ignoring App Attestation refresh launch choice: no account is selected")
+                continue
+            }
+            arm(phase, choice)
+        }
     }
 }
 

@@ -113,8 +113,12 @@ class AppAttestationClient(
     internal var apiHostName: String? = null
 
     /** The Google Play Integrity API Token Provider */
+    @Volatile
     @VisibleForTesting
     internal var integrityTokenProvider: StandardIntegrityTokenProvider? = null
+
+    /** The latest Google Play Integrity Token Provider preparation task. */
+    private var integrityTokenProviderPreparation: Task<StandardIntegrityTokenProvider>? = null
 
     init {
         prepareIntegrityTokenProvider()
@@ -128,6 +132,7 @@ class AppAttestationClient(
      * Stores the Google Play Integrity Token Provider on success and logs
      * preparation failures.
      */
+    @Synchronized
     @VisibleForTesting
     internal fun prepareIntegrityTokenProvider(): Task<StandardIntegrityTokenProvider> {
         // Test support: observe Integrity Token Provider preparation.
@@ -143,7 +148,19 @@ class AppAttestationClient(
         }.addOnFailureListener { error ->
             testOperation?.onEvent(INTEGRITY_TASK_CALLBACK_RECEIVED)
             onPrepareIntegrityTokenProviderFailure(error)
-        }
+        }.also { integrityTokenProviderPreparation = it }
+    }
+
+    /**
+     * Returns pending or successful Google Play Integrity Token Provider
+     * preparation, starting another attempt when no task exists or it failed.
+     */
+    @Synchronized
+    private fun getOrStartIntegrityTokenProviderPreparation(): Task<StandardIntegrityTokenProvider> {
+        val preparation = integrityTokenProviderPreparation
+        return if (preparation != null && (!preparation.isComplete || preparation.isSuccessful)) {
+            preparation
+        } else prepareIntegrityTokenProvider()
     }
 
     /**
@@ -197,7 +214,7 @@ class AppAttestationClient(
         canRetryOnInvalidTokenProvider: Boolean = true,
     ): String? {
         // Guard to ensure the Google Play Integrity API Integrity Provider was asynchronously resolved or do so synchronously now.
-        val integrityTokenProviderResolved = integrityTokenProvider ?: prepareIntegrityTokenProvider().await()
+        val integrityTokenProviderResolved = integrityTokenProvider ?: getOrStartIntegrityTokenProviderPreparation().await()
 
         // Hash the Salesforce App Attestation ECA Plug-In challenge.
         val salesforceAppAttestationChallengeHashByteArray = MessageDigest.getInstance("SHA-256")
@@ -241,9 +258,10 @@ class AppAttestationClient(
             // If the Google Play Integrity API failed due to the Integrity Token Provider being expired, re-prepare it once for an inline retry.
             // The retry call passes canRetryOnInvalidTokenProvider = false to cap retries at one attempt and prevent unbounded recursion on the caller thread if the freshly prepared provider also reports INTEGRITY_TOKEN_PROVIDER_INVALID.
             if (canRetryOnInvalidTokenProvider && (e as? IntegrityServiceException)?.errorCode == INTEGRITY_TOKEN_PROVIDER_INVALID) {
+                val refreshedProvider = prepareIntegrityTokenProvider().await()
                 createAppAttestation(
                     appAttestationChallenge = appAttestationChallenge,
-                    integrityTokenProvider = null,
+                    integrityTokenProvider = refreshedProvider,
                     canRetryOnInvalidTokenProvider = false,
                 )
             } else {
@@ -301,6 +319,18 @@ class AppAttestationClient(
     internal fun fetchChallengeForTokenBlocking(server: URI, clientId: String?): String? {
         if (!isOAuthTokenServerEligibleForAppAttestation(server) || clientId.isNullOrBlank()) return null
         return AppAttestationChallengeApiClient(server.host, restClient).fetchChallenge(deviceId, clientId)
+    }
+
+    /**
+     * Fetches a Salesforce App Attestation ECA Plug-In challenge for [server]
+     * using its configured OAuth client ID. Returns null for an ineligible
+     * server or unavailable client ID. JWT-bearer token forms do not carry a
+     * client_id field.
+     */
+    internal fun fetchChallengeForJwtBearerBlocking(server: URI): String? = runBlocking {
+        if (!isOAuthTokenServerEligibleForAppAttestation(server)) return@runBlocking null
+        val clientId = remoteAccessConsumerKeyProvider.getRemoteConsumerKey(server.toString())
+        fetchChallengeForTokenBlocking(server, clientId)
     }
 
     /**

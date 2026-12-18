@@ -130,6 +130,7 @@ import com.salesforce.androidsdk.ui.theme.sfLightColors
 import com.salesforce.androidsdk.util.test.ExcludeFromJacocoGeneratedReport
 import com.salesforce.samples.authflowtester.AppAttestationControls.OPEN
 import com.salesforce.samples.authflowtester.AppAttestationControls.applyLaunch
+import com.salesforce.samples.authflowtester.AppAttestationControls.installTestHttpAccess
 import com.salesforce.samples.authflowtester.components.ConcurrentRequestBatchContext
 import com.salesforce.samples.authflowtester.components.ConcurrentRequestTestHooks
 import com.salesforce.samples.authflowtester.components.ConcurrentRestRequestsCard
@@ -199,6 +200,7 @@ class AuthFlowTesterActivity : SalesforceActivity() {
             HttpAccess.DEFAULT = TokenRequestCapturingHttpAccess(applicationContext)
         }
 
+        installTestHttpAccess()
         if (sdkManager.isUiTesting) applyNativeLoginLaunchExtras()
         applyLaunch(intent)
 

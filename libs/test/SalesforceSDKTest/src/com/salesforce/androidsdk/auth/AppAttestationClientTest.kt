@@ -29,6 +29,9 @@ package com.salesforce.androidsdk.auth
 import android.content.Context
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.android.gms.tasks.Task
+import com.google.android.gms.tasks.TaskCompletionSource
+import com.google.android.gms.tasks.Tasks.forException
+import com.google.android.gms.tasks.Tasks.forResult
 import com.google.android.play.core.integrity.IntegrityServiceException
 import com.google.android.play.core.integrity.StandardIntegrityManager
 import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityToken
@@ -44,12 +47,15 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import kotlinx.coroutines.CoroutineStart.UNDISPATCHED
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
@@ -59,6 +65,68 @@ import org.junit.runner.RunWith
 @Suppress("OPT_IN_USAGE")
 @RunWith(AndroidJUnit4::class)
 class AppAttestationClientTest {
+
+    /**
+     * Verifies Token generation awaits startup preparation without starting a
+     * second Google Play Integrity Token Provider preparation.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenPendingStartupPreparation_whenTokenRequested_thenPreparationIsReused() = runTest {
+        val preparation = TaskCompletionSource<StandardIntegrityTokenProvider>()
+        val integrity = mockk<StandardIntegrityManager> {
+            every { prepareIntegrityToken(any()) } returns preparation.task
+        }
+        val provider = createSuccessfulIntegrityTokenProvider()
+        val client = createAppAttestationClientForTest(integrityManager = integrity)
+        val attestation = async(start = UNDISPATCHED) {
+            client.createAppAttestation(TEST_CHALLENGE_VALUE)
+        }
+        assertFalse(attestation.isCompleted)
+        preparation.setResult(provider)
+        assertEquals(EXPECTED_ATTESTATION_RESULT, attestation.await())
+        verify(exactly = 1) { integrity.prepareIntegrityToken(any()) }
+    }
+
+    /**
+     * Verifies concurrent Token requests share pending startup preparation.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenConcurrentTokenRequests_whenStartupPending_thenOnePreparationIsUsed() = runTest {
+        val preparation = TaskCompletionSource<StandardIntegrityTokenProvider>()
+        val integrity = mockk<StandardIntegrityManager> {
+            every { prepareIntegrityToken(any()) } returns preparation.task
+        }
+        val provider = createSuccessfulIntegrityTokenProvider()
+        val client = createAppAttestationClientForTest(integrityManager = integrity)
+        val requests = List(2) {
+            async(start = UNDISPATCHED) { client.createAppAttestation(TEST_CHALLENGE_VALUE) }
+        }
+        requests.forEach { assertFalse(it.isCompleted) }
+        preparation.setResult(provider)
+        requests.forEach { assertEquals(EXPECTED_ATTESTATION_RESULT, it.await()) }
+        verify(exactly = 1) { integrity.prepareIntegrityToken(any()) }
+        verify(exactly = 2) { provider.request(any()) }
+    }
+
+    /**
+     * Verifies a failed startup preparation can be retried by Token generation.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenFailedStartupPreparation_whenTokenRequested_thenPreparationRetries() = runTest {
+        val provider = createSuccessfulIntegrityTokenProvider()
+        val integrity = mockk<StandardIntegrityManager> {
+            every { prepareIntegrityToken(any()) } returnsMany listOf(
+                forException(IllegalStateException("Synthetic preparation failure")),
+                forResult(provider),
+            )
+        }
+        val client = createAppAttestationClientForTest(integrityManager = integrity)
+        assertEquals(EXPECTED_ATTESTATION_RESULT, client.createAppAttestation(TEST_CHALLENGE_VALUE))
+        verify(exactly = 2) { integrity.prepareIntegrityToken(any()) }
+    }
 
     @Test
     fun appAttestationClient_prepareIntegrityTokenProvider_returnsSuccessfully() {
@@ -501,6 +569,7 @@ class AppAttestationClientTest {
             every { task.addOnSuccessListener(any()) } returns task
             every { task.addOnFailureListener(any()) } returns task
             every { task.isComplete } returns true
+            every { task.isSuccessful } returns true
             every { task.isCanceled } returns false
             every { task.exception } returns null
             every { task.result } returns provider

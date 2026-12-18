@@ -28,6 +28,7 @@ package com.salesforce.androidsdk.auth
 
 import android.content.Context
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry.getInstrumentation
 import com.google.android.gms.tasks.TaskCompletionSource
 import com.google.android.gms.tasks.Tasks.forException
 import com.google.android.gms.tasks.Tasks.forResult
@@ -54,6 +55,7 @@ import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTest
 import com.salesforce.androidsdk.auth.OAuth2.OAuthFailedException
 import com.salesforce.androidsdk.auth.OAuth2.TokenEndpointResponse
 import com.salesforce.androidsdk.auth.OAuth2.makeTokenEndpointRequest
+import com.salesforce.androidsdk.auth.OAuth2.swapJWTForTokens
 import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager
 import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager.aliasForCredentialsIdentifier
 import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager.generateOrLoadKeyPair
@@ -69,6 +71,7 @@ import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.runs
 import io.mockk.unmockkAll
+import io.mockk.unmockkObject
 import io.mockk.verify
 import okhttp3.FormBody
 import okhttp3.MediaType.Companion.toMediaType
@@ -187,7 +190,7 @@ class AppAttestationControlTokenTests {
         previousController = replaceAppAttestationTestController(controller)
         val token = mockk<StandardIntegrityToken> { every { token() } returns "synthetic-integrity-token" }
         provider = mockk { every { request(any()) } returns forResult(token) }
-        // Keep constructor warm-up from racing per-case provider state.
+        // Complete startup preparation before per-case provider changes.
         val warmup = TaskCompletionSource<StandardIntegrityTokenProvider>()
         integrity = mockk { every { prepareIntegrityToken(any()) } returns warmup.task }
         val challenge = mockk<RestResponse> {
@@ -197,8 +200,10 @@ class AppAttestationControlTokenTests {
         rest = mockk { every { sendSync(any()) } returns challenge }
         client = AppAttestationClient(
             mockk<Context>(), "synthetic-device", 123456L, integrity,
-            { "unused-ui-client" }, rest,
-        ).also { it.integrityTokenProvider = provider }
+            { "configured-client" }, rest,
+        )
+        warmup.setResult(provider)
+        getInstrumentation().waitForIdleSync()
         every { integrity.prepareIntegrityToken(any()) } returns forResult(provider)
         manager = mockk(relaxed = true) {
             every { appAttestationEnabled } returns true
@@ -212,7 +217,12 @@ class AppAttestationControlTokenTests {
                 every { newCall(any()) } answers {
                     val request = firstArg<Request>()
                     requests += request
-                    mockk { every { execute() } answers { responseForRequest(request) } }
+                    mockk {
+                        every { execute() } answers {
+                            controller.operations.lastOrNull()?.responseForRequest(request)
+                                ?: responseForRequest(request)
+                        }
+                    }
                 }
             }
         }
@@ -336,12 +346,12 @@ class AppAttestationControlTokenTests {
     }
 
     /**
-     * Verifies that optional synthetic responses pass through the SDK OAuth
+     * Verifies controlled HTTP responses pass through the SDK OAuth
      * error parser and finalization boundary.
      *
      * This is for test purposes only and not intended for production use.
      */
-    @Test fun test_givenControllerResponse_whenTokenRuns_thenProductionParserDeliversItsError() {
+    @Test fun test_givenControlledTransportResponse_whenTokenRuns_thenProductionParserDeliversItsError() {
         for (error in listOf("app_attest_failed", "app_attest_failed_retry")) {
             controller.configure = { operation ->
                 operation.response = { request ->
@@ -354,7 +364,42 @@ class AppAttestationControlTokenTests {
             assertEquals(error, failure.tokenErrorResponse.error)
             assertEquals(1, controller.operations.last().finishes)
         }
-        assertTrue(requests.isEmpty())
+        assertEquals(2, requests.size)
+    }
+
+    /**
+     * Verifies JWT-bearer exchange retains configured-client App Attestation
+     * without adding a client ID to the JWT token form.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenJwtBearerWithoutClientField_whenEnabled_thenConfiguredClientIsUsed() {
+        mockkObject(SalesforceSDKManager.Companion)
+        try {
+            every { SalesforceSDKManager.getInstance() } returns manager
+            client.apiHostName = "unrelated.example"
+            var enabled = false
+            every { manager.appAttestationEnabled } answers { enabled }
+            swapJWTForTokens(http, URI("https://token.example"), "synthetic-assertion")
+            assertNull(requests.single().url.queryParameter("attestation"))
+            verify(exactly = 0) { rest.sendSync(any()) }
+            enabled = true
+            swapJWTForTokens(http, URI("https://token.example"), "synthetic-assertion")
+            assertNotNull(requests.last().url.queryParameter("attestation"))
+            verify(exactly = 1) {
+                rest.sendSync(match {
+                    it.path.startsWith("https://token.example/mobile/attest/challenge?") &&
+                        it.path.contains("consumerKey=configured-client")
+                })
+            }
+            for (request in requests) {
+                val body = request.body as FormBody
+                assertEquals(listOf("grant_type", "assertion"), (0 until body.size).map(body::name))
+                assertEquals("synthetic-assertion", body.value(1))
+            }
+        } finally {
+            unmockkObject(SalesforceSDKManager.Companion)
+        }
     }
 
     /**
@@ -541,6 +586,7 @@ class AppAttestationControlTokenTests {
         val failure = IOException("synthetic-preparation-failure")
         client.integrityTokenProvider = null
         every { integrity.prepareIntegrityToken(any()) } returns forException(failure)
+        client.prepareIntegrityTokenProvider()
         val outer = RecordingAppAttestationOperation(null, "outer", null, true, null)
         val previousOperation = appAttestationTestBindOperation(outer)
         try {

@@ -55,12 +55,10 @@ import com.salesforce.androidsdk.ui.LoginActivity
 import com.salesforce.androidsdk.ui.LoginViewModel
 import com.salesforce.samples.authflowtester.AppAttestationControls.applyLaunch
 import com.salesforce.samples.authflowtester.AppAttestationControls.install
+import com.salesforce.samples.authflowtester.AppAttestationControls.installTestHttpAccess
 import com.salesforce.samples.authflowtester.AppAttestationControls.report
 import com.salesforce.samples.authflowtester.AppAttestationControls.reset
 import com.salesforce.samples.authflowtester.pageObjects.AppAttestationControlsPageObject
-import java.net.URI
-import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import kotlinx.coroutines.Dispatchers.Unconfined
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
@@ -77,6 +75,9 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import java.net.URI
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.intrinsics.suspendCoroutineUninterceptedOrReturn
 import com.salesforce.androidsdk.accounts.UserAccountBuilder.Companion.getInstance as accountBuilder
 
 /**
@@ -280,19 +281,64 @@ class AppAttestationControlIntegrationTest {
      * This is for test purposes only and not intended for production use.
      */
     @Test fun test_givenLaunchFaults_whenResetExtraApplied_thenBothPhasesAreDisarmed() {
-        withControlledAccounts { _, accounts ->
+        withControlledAccounts { manager, accounts ->
             val selected = accounts.selected
             val credential = selected?.credentialsIdentifier
             applyLaunch(Intent().putExtra(AppAttestationControls.EXTRA_RESET, true)
                 .putExtra(AppAttestationControls.EXTRA_CODE, "app_attest_failed")
                 .putExtra(AppAttestationControls.EXTRA_REFRESH, "app_attest_failed_retry"))
-            assertEquals(2, JSONObject(report()).getJSONArray("armed").length())
+            assertEquals(if (manager.isUiTesting) 2 else 0, JSONObject(report()).getJSONArray("armed").length())
             applyLaunch(Intent().putExtra(AppAttestationControls.EXTRA_RESET, true))
             val result = JSONObject(report())
             assertEquals(0, result.getJSONArray("armed").length())
             assertEquals(0, result.getJSONArray("operations").length())
             assertSame(selected, accounts.currentUser)
             assertEquals(credential, accounts.currentUser?.credentialsIdentifier)
+        }
+    }
+
+    /**
+     * Verifies unknown launch choices are ignored without arming a fault.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenUnknownLaunchChoice_whenApplied_thenNoFaultIsArmed() {
+        withControlledAccounts { _, _ ->
+            applyLaunch(Intent().putExtra(AppAttestationControls.EXTRA_CODE, "unknown-choice"))
+            assertEquals(0, JSONObject(report()).getJSONArray("armed").length())
+        }
+    }
+
+    /**
+     * Verifies missing refresh accounts do not prevent a valid code-exchange
+     * launch choice from being applied.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenLaunchRefreshWithoutAccount_whenApplied_thenOnlyCodeFaultIsArmed() {
+        withControlledAccounts { manager, accounts ->
+            accounts.selected = null
+            applyLaunch(Intent().putExtra(AppAttestationControls.EXTRA_CODE, "app_attest_failed")
+                .putExtra(AppAttestationControls.EXTRA_REFRESH, "app_attest_failed_retry"))
+            val armed = JSONObject(report()).getJSONArray("armed")
+            assertEquals(if (manager.isUiTesting) 1 else 0, armed.length())
+            if (manager.isUiTesting) {
+                assertEquals("code_exchange", armed.getJSONObject(0).getString("phase"))
+            }
+            assertEquals(null, accounts.currentUser)
+        }
+    }
+
+    /**
+     * Verifies ordinary launches do not apply App Attestation test extras.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenOrdinaryLaunch_whenFaultExtrasPresent_thenExtrasAreIgnored() {
+        withControlledAccounts { manager, _ ->
+            manager.isUiTesting = false
+            applyLaunch(Intent().putExtra(AppAttestationControls.EXTRA_CODE, "app_attest_failed"))
+            assertEquals(0, JSONObject(report()).getJSONArray("armed").length())
         }
     }
 
@@ -305,6 +351,7 @@ class AppAttestationControlIntegrationTest {
     private fun withControlledAccounts(block: (SalesforceSDKManager, SelectedAccounts) -> Unit) {
         val manager = getInstance()
         val previousGate = manager.appAttestationEnabled
+        val previousUiTesting = manager.isUiTesting
         val previousBrowser = manager.isBrowserLoginEnabled
         val previousDpop = manager.useDPoP
         val previousHybrid = manager.useHybridAuthentication
@@ -329,6 +376,7 @@ class AppAttestationControlIntegrationTest {
         try {
             reset()
             manager.appAttestationEnabled = false
+            manager.isUiTesting = true
             manager.isBrowserLoginEnabled = false
             manager.useDPoP = false
             field.set(null, accounts)
@@ -342,6 +390,7 @@ class AppAttestationControlIntegrationTest {
                  */
                 override fun getOkHttpClient() = client
             }
+            installTestHttpAccess()
             block(manager, accounts)
         } finally {
             reset()
@@ -352,6 +401,7 @@ class AppAttestationControlIntegrationTest {
             manager.useDPoP = previousDpop
             manager.isBrowserLoginEnabled = previousBrowser
             manager.appAttestationEnabled = previousGate
+            manager.isUiTesting = previousUiTesting
         }
     }
 

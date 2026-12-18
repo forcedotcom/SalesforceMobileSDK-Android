@@ -75,6 +75,21 @@ internal object AppAttestationTestOperations {
     )
 
     /**
+     * The current thread's app-owned OAuth token test operation.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private val currentTokenOperation = ThreadLocal<AppAttestationTestOperation?>()
+
+    /**
+     * Returns the current token operation's synthetic response, or null for
+     * ordinary OAuth transport.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    fun appAttestationTestTokenResponse(request: Request) = currentTokenOperation.get()?.tokenResponse(request)
+
+    /**
      * Unconsumed App Attestation test faults matched by OAuth grant phase and
      * credentials identifier or legacy account identity.
      *
@@ -219,6 +234,7 @@ internal object AppAttestationTestOperations {
      */
     @Synchronized
     fun reset() {
+        currentTokenOperation.remove()
         generation++
         armed.clear()
         reports.clear()
@@ -279,10 +295,15 @@ internal object AppAttestationTestOperations {
         proxy(controllerType) { method, arguments ->
             when (method) {
                 "reserveLogin" -> reserveLogin(arguments[0] as Boolean)
-                "beginOperation" -> operationProxy(operationType, beginOperation(
-                    arguments[0] as String?, arguments[1] as String?,
-                    arguments[2] as UserAccount?, arguments[3] as Boolean, arguments[4],
-                ))
+                "beginOperation" -> {
+                    val operation = beginOperation(
+                        arguments[0] as String?, arguments[1] as String?,
+                        arguments[2] as UserAccount?, arguments[3] as Boolean, arguments[4],
+                    )
+                    val callbacks = operationProxy(operationType, operation, currentTokenOperation.get())
+                    currentTokenOperation.set(operation)
+                    callbacks
+                }
                 else -> error("Unknown App Attestation controller method: $method")
             }
         }
@@ -292,16 +313,25 @@ internal object AppAttestationTestOperations {
      *
      * This is for test purposes only and not intended for production use.
      */
-    private fun operationProxy(type: Class<*>, operation: AppAttestationTestOperation) =
+    private fun operationProxy(
+        type: Class<*>, operation: AppAttestationTestOperation,
+        previousOperation: AppAttestationTestOperation?,
+    ) =
         proxy(type) { method, arguments ->
             when (method) {
                 "beforeChallenge" -> operation.beforeChallenge()
                 "challengeInput" -> operation.challengeInput(arguments[0] as String)
                 "attestationParameter" -> operation.attestationParameter(arguments[0] as String?)
-                "tokenResponse" -> operation.tokenResponse(arguments[0] as Request)
                 "onEvent" -> operation.onEvent((arguments[0] as Enum<*>).name)
                 "onTokenResult" -> operation.tokenResult(arguments[0] as String)
-                "onFinished" -> operation.finish()
+                "onFinished" -> try {
+                    operation.finish()
+                } finally {
+                    if (currentTokenOperation.get() === operation) {
+                        if (previousOperation == null) currentTokenOperation.remove()
+                        else currentTokenOperation.set(previousOperation)
+                    }
+                }
                 else -> error("Unknown App Attestation operation method: $method")
             }
         }

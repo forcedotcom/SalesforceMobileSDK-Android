@@ -125,7 +125,7 @@ internal class RecordingAppAttestationOperation(
     var eventReceived: (Event) -> Unit = {}
 
     /**
-     * OAuth requests presented to the optional synthetic-response callback.
+     * OAuth requests observed by the controlled test HTTP transport.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -205,7 +205,7 @@ internal class RecordingAppAttestationOperation(
      *
      * This is for test purposes only and not intended for production use.
      */
-    override fun tokenResponse(request: Request): Response? {
+    fun responseForRequest(request: Request): Response? {
         requests.add(request)
         return response(request)
     }

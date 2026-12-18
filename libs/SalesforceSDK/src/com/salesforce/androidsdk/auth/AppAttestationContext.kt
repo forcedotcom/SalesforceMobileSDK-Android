@@ -97,7 +97,8 @@ internal object AppAttestationContext {
     }
 
     /**
-     * Generates App Attestation using [enabled], [server] and [clientId].
+     * Generates App Attestation using [enabled], [server] and [clientId]. A
+     * JWT-bearer [grant] without a client ID uses [server]'s configured client.
      * Returns null when App Attestation is disabled, the server or client ID is
      * ineligible, or Salesforce App Attestation ECA Plug-In challenge
      * acquisition or App Attestation generation returns null. Propagates
@@ -118,6 +119,7 @@ internal object AppAttestationContext {
         server: URI,
         clientId: String?,
         testOperation: Operation?,
+        grant: String? = null,
     ): String? {
         if (!enabled) {
             testOperation?.onEvent(DISABLED)
@@ -145,7 +147,10 @@ internal object AppAttestationContext {
              */
             if (testOperation?.beforeChallenge() == false) return null
             testOperation?.onEvent(GENERATION_STARTED)
-            val challenge = client.fetchChallengeForTokenBlocking(server, clientId) ?: run {
+            val challenge = if (clientId == null && grant == "urn:ietf:params:oauth:grant-type:jwt-bearer") {
+                client.fetchChallengeForJwtBearerBlocking(server)
+            } else client.fetchChallengeForTokenBlocking(server, clientId)
+            if (challenge == null) {
                 testOperation?.onEvent(CHALLENGE_UNAVAILABLE)
                 return null
             }

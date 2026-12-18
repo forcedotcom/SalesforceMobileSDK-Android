@@ -485,6 +485,83 @@ class AppAttestationTestOperationsTest {
     }
 
     /**
+     * Verifies HTTP wrapping preserves network state, user-agent metadata and
+     * custom client builders from the original HTTP accessor.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenHttpWrapper_whenReadingAccessors_thenDelegateBehaviorIsPreserved() {
+        var connected = false
+        val builder = OkHttpClient.Builder().readTimeout(7, SECONDS)
+        val delegate = object : HttpAccess(null, "synthetic-user-agent") {
+
+            /**
+             * Returns the controlled connectivity state.
+             *
+             * This is for test purposes only and not intended for production
+             * use.
+             */
+            override fun hasNetwork() = connected
+
+            /**
+             * Returns the custom HTTP-client builder.
+             *
+             * This is for test purposes only and not intended for production
+             * use.
+             */
+            override fun createNewClientBuilder() = builder
+        }
+        val wrapper = AppAttestationTestHttpAccess(delegate)
+        assertFalse(wrapper.hasNetwork())
+        connected = true
+        assertTrue(wrapper.hasNetwork())
+        assertEquals("synthetic-user-agent", wrapper.userAgent)
+        assertSame(builder, wrapper.createNewClientBuilder())
+    }
+
+    /**
+     * Verifies synthetic responses apply only to OAuth token requests, preserve
+     * existing interceptors, and end with their SDK token operation.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenAppResponseInterceptor_whenOperationEnds_thenOrdinaryTransportIsRestored() {
+        var ordinaryRequests = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            ordinaryRequests++
+            Builder().request(chain.request()).protocol(HTTP_1_1).code(200)
+                .message("Synthetic ordinary transport").body("ordinary".toResponseBody()).build()
+        }.build()
+        val http = object : HttpAccess(null, null) {
+
+            /**
+             * Returns socket-free ordinary HTTP transport.
+             *
+             * This is for test purposes only and not intended for production
+             * use.
+             */
+            override fun getOkHttpClient() = client
+        }
+        val transport = AppAttestationTestHttpAccess(http).okHttpClient
+        withInstalledAdapter {
+            arm("refresh", "synthetic-owner", "app_attest_failed")
+            val operation = sdkBegin("refresh_token", "synthetic-owner", null, false, null)
+            val challenge = Request.Builder().url("https://token.example/mobile/attest/challenge").build()
+            transport.newCall(challenge).execute().use { assertEquals("ordinary", it.body?.string()) }
+            assertEquals(1, ordinaryRequests)
+            val token = Request.Builder().url("https://token.example/services/oauth2/token").build()
+            transport.newCall(token).execute().use {
+                assertEquals("app_attest_failed", JSONObject(requireNotNull(it.body).string()).getString("error"))
+            }
+            assertEquals(1, ordinaryRequests)
+            assertEquals(1, latestReport().getInt("simulatedResponses"))
+            callback(operation, "onFinished")
+            transport.newCall(token).execute().use { assertEquals("ordinary", it.body?.string()) }
+            assertEquals(2, ordinaryRequests)
+        }
+    }
+
+    /**
      * Verifies every retained callback's parameter order and JVM return type.
      *
      * This is for test purposes only and not intended for production use.
@@ -500,7 +577,6 @@ class AppAttestationTestOperationsTest {
                 Triple("beforeChallenge", emptyList(), TYPE),
                 Triple("challengeInput", listOf(String::class.java), String::class.java),
                 Triple("attestationParameter", listOf(String::class.java), String::class.java),
-                Triple("tokenResponse", listOf(Request::class.java), Response::class.java),
                 Triple("onEvent", listOf(eventType), VOID),
                 Triple("onTokenResult", listOf(String::class.java), VOID),
                 Triple("onFinished", emptyList(), VOID),
@@ -545,7 +621,7 @@ class AppAttestationTestOperationsTest {
                     assertNull(callback(operation, "attestationParameter", null))
                     assertEquals(if (choice == "omit_parameter") null else "synthetic-attestation",
                         callback(operation, "attestationParameter", "synthetic-attestation"))
-                    val response = callback(operation, "tokenResponse", request) as Response?
+                    val response = AppAttestationTestOperations.appAttestationTestTokenResponse(request)
                     if (choice.startsWith("app_attest_failed")) {
                         requireNotNull(response).use {
                             assertEquals(request, it.request)
@@ -634,7 +710,7 @@ class AppAttestationTestOperationsTest {
             withInstalledAdapter {
                 for (grant in listOf("authorization_code", "refresh_token")) {
                     assertSame(failure, assertThrows(IOException::class.java) {
-                        makeTokenEndpointRequest(http, URI("https://token.example"),
+                        makeTokenEndpointRequest(AppAttestationTestHttpAccess(http), URI("https://token.example"),
                             FormBody.Builder().add("grant_type", grant),
                             manager, "synthetic-owner", "Bearer")
                     })
@@ -683,7 +759,7 @@ class AppAttestationTestOperationsTest {
                         override fun getOkHttpClient() = client
                     }
                     val request = {
-                        makeTokenEndpointRequest(http, URI("https://token.example"),
+                        makeTokenEndpointRequest(AppAttestationTestHttpAccess(http), URI("https://token.example"),
                             FormBody.Builder().add("grant_type", "refresh_token"),
                             manager, "synthetic-owner", "Bearer")
                     }
@@ -704,7 +780,7 @@ class AppAttestationTestOperationsTest {
 
     /**
      * Verifies actual SDK OAuth error parsing and app-adapter finalization for
-     * disabled App Attestation, with transport access prohibited.
+     * disabled App Attestation, with ordinary HTTP execution prohibited.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -714,12 +790,14 @@ class AppAttestationTestOperationsTest {
         val http = object : HttpAccess(null, null) {
 
             /**
-             * Rejects real HTTP transport access.
+             * Rejects ordinary HTTP execution.
              *
              * This is for test purposes only and not intended for production
              * use.
              */
-            override fun getOkHttpClient(): OkHttpClient = error("Synthetic OAuth response must bypass transport")
+            override fun getOkHttpClient() = OkHttpClient.Builder().addInterceptor {
+                error("Synthetic OAuth response must bypass ordinary transport")
+            }.build()
         }
         try {
             manager.appAttestationEnabled = false
@@ -728,7 +806,7 @@ class AppAttestationTestOperationsTest {
                     val phase = if (grant == "refresh_token") "refresh" else "code_exchange"
                     arm(phase, "synthetic-owner", "app_attest_failed")
                     val failure = assertThrows(OAuthFailedException::class.java) {
-                        makeTokenEndpointRequest(http, URI("https://token.example"),
+                        makeTokenEndpointRequest(AppAttestationTestHttpAccess(http), URI("https://token.example"),
                             FormBody.Builder().add("grant_type", grant).add("client_id", "synthetic-client"),
                             manager, "synthetic-owner", "Bearer")
                     }

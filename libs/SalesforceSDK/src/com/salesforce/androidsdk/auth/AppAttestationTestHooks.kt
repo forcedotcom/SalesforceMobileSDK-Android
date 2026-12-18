@@ -29,8 +29,6 @@ package com.salesforce.androidsdk.auth
 import androidx.annotation.Keep
 import com.salesforce.androidsdk.accounts.UserAccount
 import com.salesforce.androidsdk.app.SalesforceSDKManager
-import okhttp3.Request
-import okhttp3.Response
 
 /**
  * Optional App Attestation stage callbacks and their installation boundary.
@@ -280,13 +278,6 @@ internal object AppAttestationTestHooks {
          * This is for test purposes only and not intended for production use.
          */
         fun attestationParameter(attestation: String?): String?
-
-        /**
-         * Returns a synthetic response, or null to send the real OAuth request.
-         *
-         * This is for test purposes only and not intended for production use.
-         */
-        fun tokenResponse(request: Request): Response?
 
         /**
          * Receives a retained App Attestation stage from [Event].
