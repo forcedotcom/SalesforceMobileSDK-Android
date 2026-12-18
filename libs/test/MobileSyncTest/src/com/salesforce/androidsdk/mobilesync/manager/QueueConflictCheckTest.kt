@@ -259,22 +259,36 @@ class QueueConflictCheckTest {
     }
 
     @Test
-    fun test_givenRecordCreatedInSameRun_whenUpdatedAfter_thenNoRetrieve() {
-        manager.createLocal(ACCOUNTS, account("local_1").put("LastModifiedDate", OLDER_TS))
+    fun test_givenUpsertOntoCachedRowInSameRun_whenUpdatedAfter_thenNoRetrieve() {
+        // The cached row has a baseline older than the server date: without the "created in this run" exemption the
+        // second edit would be fetched and conflict
+        insertCleanRecord(ACCOUNTS, "001E", LOCAL_TS, mapOf("ExtId__c" to "ext-1"))
+        manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
         manager.updateLocal(ACCOUNTS, "local_1", JSONObject().put("Phone", "p"))
-        manager.deleteLocal(ACCOUNTS, "local_1")
-        manager.createLocal(ACCOUNTS, account("local_2").put("LastModifiedDate", OLDER_TS))
-        manager.updateLocal(ACCOUNTS, "local_2", JSONObject().put("Phone", "p"))
-        client.nextIds.add("001N1")
-        client.nextIds.add("001N2")
-        // The server date is newer than the local one: without the exemption these updates would conflict
-        client.responder = serverDate(NEWER_TS)
+        client.responder = { if (it.method == RestMethod.PATCH && it.path.endsWith("ExtId__c/ext-1")) Reply(201, """{"id":"001E","success":true}""") else serverDate(NEWER_TS)(it) }
 
-        val sync = runQueueSync()
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
 
         assertEquals(SyncState.Status.DONE, sync.status)
         assertTrue(client.requests.none { it.method == RestMethod.GET })
         assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenLegacyUpdateOnTempIdCarryingModificationDate_whenUpsertOntoCachedRowReplayed_thenCachedDateRestored() {
+        insertCleanRecord(ACCOUNTS, "001E", LOCAL_TS, mapOf("ExtId__c" to "ext-1"))
+        manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
+        manager.updateLocal(ACCOUNTS, "local_1", JSONObject().put("Phone", "p"))
+        // A queue written before the rejection existed: the queued edit carries a date
+        val legacy = queueEntries().getJSONObject(1)
+        legacy.getJSONObject(SyncQueue.CHANGES).put("LastModifiedDate", FAR_FUTURE_TS)
+        store.update(SyncQueue.QUEUE_SOUP, legacy, legacy.getLong(SmartStore.SOUP_ENTRY_ID), false)
+        client.responder = { if (it.method == RestMethod.PATCH && it.path.endsWith("ExtId__c/ext-1")) Reply(201, """{"id":"001E","success":true}""") else null }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(LOCAL_TS, findRecord(ACCOUNTS, "001E")!!.getString("LastModifiedDate"))
     }
 
     @Test
