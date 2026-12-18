@@ -25,9 +25,15 @@ clients and installs it process-wide:
   `HttpAccess.init` runs or the first client builder is created, so other libraries in the process get ML-KEM
   too. See [Process-wide mode](#process-wide-mode) to turn this off.
 - Certificate validation still uses the platform's default `X509TrustManager`, so system and user CAs and the
-  app's network security configuration apply as before.
-- If the bundled provider cannot be initialized, the SDK logs a warning and the client uses the device's TLS
-  provider.
+  app's network security configuration apply as before. The trust manager factory is looked up skipping the
+  SDK's own bundled provider instance, so installing it at position 1 does not change trust. A provider named
+  "Conscrypt" that the app installed itself is not skipped: it is the app's choice. Custom CAs and network
+  security configuration with the bundled provider have not been verified yet (no test in the test app).
+- If the bundled provider cannot be initialized, the SDK logs a warning and configures the client explicitly
+  with an `SSLContext` from a TLS provider other than its own bundled one, trying each in turn. The fallback does
+  not rely on provider order, so it does not pick the bundled provider even if it was already installed
+  process-wide. If no other provider can be configured, the SDK removes the bundled provider it installed.
+- The bundled provider is installed process-wide only after a trial `SSLContext` built from it succeeded.
 - A server that does not support ML-KEM (or TLS 1.3) still works: the handshake falls back to classical key
   exchange or TLS 1.2.
 - Cost: about 3 to 3.5 MB per ABI of native library and classes added to the app.
@@ -37,22 +43,10 @@ clients and installs it process-wide:
 All settings are static on `HttpAccess` and apply to clients created afterwards, so set them early, for
 example in `Application.onCreate`, before `SalesforceSDKManager` is initialized.
 
-### Calling the settings late
-
-The SDK creates `HttpAccess.DEFAULT` and its first client builder while `SalesforceSDKManager` initializes, and
-`RestClient` caches clients per user. A setting changed after that point is only partly effective:
-
-- `setBundledConscryptEnabled(false)` affects only builders created afterwards. `RestClient` clients that
-  already exist keep the bundled `SSLContext` until `RestClient.clearCaches()` runs (at logout).
-- `setBundledConscryptProcessWide(false)` removes the provider from `Security`, but sockets, factories and
-  `SSLContext` objects that were already obtained through it keep using Conscrypt.
-
-To be sure nothing uses the bundled provider, call the settings first thing in `Application.onCreate`.
-
 | API | Default | Effect |
 |---|---|---|
 | `HttpAccess.setBundledConscryptEnabled(boolean)` | `true` | `false` opts out completely: SDK clients use the device's TLS provider (no ML-KEM on current Android versions) and the provider is not installed process-wide. |
-| `HttpAccess.isBundledConscryptEnabled()` | | Current value. |
+| `HttpAccess.isBundledConscryptEnabled()` | | The configured setting, not the actual state: it can be `true` before the SDK is initialized or after the bundled provider failed to initialize, and `false` while clients that were cached earlier still use the bundled provider. |
 | `HttpAccess.setBundledConscryptProcessWide(boolean)` | `true` | `true` installs the bundled provider as the top security provider (`Security.insertProviderAt(provider, 1)`), so other libraries in the process that talk to Salesforce directly, without going through `RestClient`/`HttpAccess` (for example an AI SDK with its own networking), also get ML-KEM. `false` keeps the bundled provider limited to the SDK's own clients. Has no effect while the bundled provider is disabled. |
 | `HttpAccess.isBundledConscryptProcessWide()` | | Current value. |
 
@@ -70,6 +64,18 @@ class MyApp : Application() {
 }
 ```
 
+### Calling the settings late
+
+The SDK creates `HttpAccess.DEFAULT` and its first client builder while `SalesforceSDKManager` initializes, and
+`RestClient` caches clients per user. A setting changed after that point is only partly effective:
+
+- `setBundledConscryptEnabled(false)` affects only builders created afterwards. `RestClient` clients that
+  already exist keep the bundled `SSLContext` until `RestClient.clearCaches()` runs (at logout).
+- `setBundledConscryptProcessWide(false)` removes the provider from `Security`, but sockets, factories and
+  `SSLContext` objects that were already obtained through it keep using Conscrypt.
+
+To be sure nothing uses the bundled provider, call the settings first thing in `Application.onCreate`.
+
 ### Process-wide mode
 
 - It is on by default. It changes TLS for every library in the process that obtains its TLS implementation
@@ -82,7 +88,9 @@ class MyApp : Application() {
   that create their own `SSLContext` or OkHttp client after the call get the bundled provider.
 - If another provider named "Conscrypt" is already installed (for example by the app), the SDK leaves it in
   place and does not insert its own. Turning the option off (or opting out) removes only the provider
-  instance the SDK installed.
+  instance the SDK installed. The check and the removal are two steps (`Security` has no atomic
+  compare-and-remove), so a provider that another component swaps in between them could be removed too;
+  this window is not guarded against.
 - Apps that bundle their own Conscrypt artifact should check for duplicate classes; this has not been
   verified yet.
 
@@ -104,6 +112,6 @@ only after `SalesforceSDKManager` is initialized.
 
 `HttpAccessTlsTest` (TLS versions, handshakes with TLS 1.3-only and TLS 1.2-only servers) and
 `HttpAccessConscryptTest` (default-on, default process-wide install, opt-out, turning process-wide off, untrusted certificate
-rejected, the `CS`/`CP` feature flags, `cloudflare.com/cdn-cgi/trace` reporting `kex=X25519MLKEM768`) in `libs/test/SalesforceSDKTest`. Run
+rejected with a certificate error, the `CS`/`CP` feature flags, ownership of the process-wide provider (SDK-installed vs app-installed), the fallback when the bundled setup fails, `cloudflare.com/cdn-cgi/trace` reporting `kex=X25519MLKEM768`) in `libs/test/SalesforceSDKTest`. Run
 them on an emulator or device with
 `./gradlew :libs:SalesforceSDK:connectedAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.salesforce.androidsdk.auth.HttpAccessConscryptTest`.

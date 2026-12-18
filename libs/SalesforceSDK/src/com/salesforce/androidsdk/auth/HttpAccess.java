@@ -46,6 +46,8 @@ import java.security.KeyStore;
 import java.security.Provider;
 import java.security.Security;
 import java.util.Collections;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.TimeUnit;
 
 import javax.net.ssl.SSLContext;
@@ -90,7 +92,13 @@ public class HttpAccess {
     // Whether the bundled provider is also installed process-wide (see setBundledConscryptProcessWide).
     private static volatile boolean bundledConscryptProcessWide = true;
 
-    private static final String CONSCRYPT_PROVIDER_NAME = "Conscrypt";
+    // Socket factories created from the bundled provider, so tests can assert what a client was configured with.
+    private static final Set<SSLSocketFactory> BUNDLED_SOCKET_FACTORIES =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
+    // Test seam: makes the bundled TLS setup fail, to exercise the fallback to the device's provider.
+    @VisibleForTesting
+    static volatile boolean forceBundledSetupFailure = false;
 
     // Bundled Conscrypt provider; created lazily.
     private static Provider conscryptProvider;
@@ -180,6 +188,11 @@ public class HttpAccess {
     /**
      * Installs or removes the bundled provider in the process-wide provider list to match
      * the current settings. Only ever removes the provider instance MSDK installed.
+     * <p>
+     * The {@code java.security.Security} registry has no atomic compare-and-remove, so the
+     * ownership check and the removal are two steps: another writer that replaces the SDK's
+     * provider between them could have its replacement removed. This window is narrow and
+     * is not guarded against.
      */
     private static synchronized void updateProcessWideProvider() {
         try {
@@ -190,14 +203,33 @@ public class HttpAccess {
                     createConscryptSocketFactory(defaultTrustManager());
                     Security.insertProviderAt(provider, 1);
                 }
-            } else if (conscryptProvider != null
-                    && Security.getProvider(conscryptProvider.getName()) == conscryptProvider) {
-                Security.removeProvider(conscryptProvider.getName());
+            } else {
+                removeOwnedProvider();
             }
         } catch (Exception | LinkageError e) {
             SalesforceSDKLogger.w(TAG, "Could not update the process-wide Conscrypt provider", e);
         }
         updateFeatureFlags();
+    }
+
+    /** Removes the bundled provider from {@code Security} if (and only if) it is the instance MSDK installed. */
+    private static void removeOwnedProvider() {
+        if (conscryptProvider != null
+                && Security.getProvider(conscryptProvider.getName()) == conscryptProvider) {
+            Security.removeProvider(conscryptProvider.getName());
+        }
+    }
+
+    /** Re-publishes the feature flags from the current state. For tests that change providers directly. */
+    @VisibleForTesting
+    static void refreshFeatureFlags() {
+        updateFeatureFlags();
+    }
+
+    /** True if the socket factory was created from the bundled provider by the SDK. */
+    @VisibleForTesting
+    static boolean isBundledSocketFactory(SSLSocketFactory factory) {
+        return BUNDLED_SOCKET_FACTORIES.contains(factory);
     }
 
     /**
@@ -324,30 +356,38 @@ public class HttpAccess {
         } catch (Exception | LinkageError e) {
             bundledConscryptInUse = false;
             SalesforceSDKLogger.w(TAG, "Bundled Conscrypt unavailable, using the device TLS provider", e);
-            applyDeviceTls(builder);
+            if (!applyDeviceTls(builder)) {
+                // The builder would otherwise implicitly pick the promoted SDK provider that just failed.
+                removeOwnedProvider();
+            }
         }
         updateFeatureFlags();
     }
 
     /**
-     * Configures the builder explicitly with a TLS provider other than Conscrypt, so that the
-     * fallback does not depend on the process-wide provider order (the bundled provider may
-     * already be installed at position 1). Leaves the builder unchanged if that fails.
+     * Configures the builder explicitly with an SSL context from a TLS provider other than the
+     * SDK's bundled Conscrypt, so that the fallback does not depend on the process-wide provider
+     * order (the bundled provider may already be installed at position 1). Tries each eligible
+     * provider in turn.
+     *
+     * @return False if no provider could be configured, leaving the builder unchanged.
      */
-    private static void applyDeviceTls(OkHttpClient.Builder builder) {
-        try {
-            final X509TrustManager trustManager = defaultTrustManager();
-            for (final Provider provider : Security.getProviders("SSLContext.TLS")) {
-                if (!CONSCRYPT_PROVIDER_NAME.equals(provider.getName())) {
-                    final SSLContext sslContext = SSLContext.getInstance("TLS", provider);
-                    sslContext.init(null, new TrustManager[]{trustManager}, null);
-                    builder.sslSocketFactory(sslContext.getSocketFactory(), trustManager);
-                    return;
-                }
+    private static boolean applyDeviceTls(OkHttpClient.Builder builder) {
+        for (final Provider provider : Security.getProviders("SSLContext.TLS")) {
+            if (provider == conscryptProvider) {
+                continue;
             }
-        } catch (Exception e) {
-            SalesforceSDKLogger.w(TAG, "Could not configure the device TLS provider explicitly", e);
+            try {
+                final X509TrustManager trustManager = defaultTrustManager();
+                final SSLContext sslContext = SSLContext.getInstance("TLS", provider);
+                sslContext.init(null, new TrustManager[]{trustManager}, null);
+                builder.sslSocketFactory(sslContext.getSocketFactory(), trustManager);
+                return true;
+            } catch (Exception e) {
+                SalesforceSDKLogger.w(TAG, "Could not configure TLS provider " + provider.getName(), e);
+            }
         }
+        return false;
     }
 
     /**
@@ -356,9 +396,14 @@ public class HttpAccess {
      */
     @VisibleForTesting
     static SSLSocketFactory createConscryptSocketFactory(X509TrustManager trustManager) throws Exception {
+        if (forceBundledSetupFailure) {
+            throw new IllegalStateException("Bundled TLS setup failure forced by a test");
+        }
         final SSLContext sslContext = SSLContext.getInstance("TLS", getConscryptProvider());
         sslContext.init(null, new TrustManager[]{trustManager}, null);
-        return sslContext.getSocketFactory();
+        final SSLSocketFactory factory = sslContext.getSocketFactory();
+        BUNDLED_SOCKET_FACTORIES.add(factory);
+        return factory;
     }
 
     @VisibleForTesting
@@ -373,14 +418,15 @@ public class HttpAccess {
      * @return The platform's default trust manager (system and user CAs, network security configuration).
      */
     private static X509TrustManager defaultTrustManager() throws Exception {
-        // Looked up from the first provider that is not Conscrypt: the bundled provider may be at
-        // position 1 and its trust manager need not honor the app's network security configuration.
+        // Looked up while skipping the SDK's own bundled provider instance: it may be at position 1 and
+        // its trust manager need not honor the app's network security configuration. A provider of the
+        // same name that the app installed is the app's choice and is not skipped.
         final String algorithm = TrustManagerFactory.getDefaultAlgorithm();
         TrustManagerFactory factory = null;
         final Provider[] providers = Security.getProviders("TrustManagerFactory." + algorithm);
         if (providers != null) {
             for (final Provider provider : providers) {
-                if (!CONSCRYPT_PROVIDER_NAME.equals(provider.getName())) {
+                if (provider != conscryptProvider) {
                     factory = TrustManagerFactory.getInstance(algorithm, provider);
                     break;
                 }

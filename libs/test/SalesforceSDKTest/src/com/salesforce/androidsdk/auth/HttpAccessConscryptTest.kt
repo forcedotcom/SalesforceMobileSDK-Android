@@ -84,13 +84,17 @@ class HttpAccessConscryptTest {
 
     @After
     fun tearDown() {
-        // Restore the settings and the exact provider list from before the test.
+        HttpAccess.forceBundledSetupFailure = false
         HttpAccess.setBundledConscryptEnabled(originalEnabled)
         HttpAccess.setBundledConscryptProcessWide(originalProcessWide)
-        Security.getProviders().filter { it !in originalProviders }.forEach { Security.removeProvider(it.name) }
-        originalProviders.forEachIndexed { index, provider ->
-            if (Security.getProvider(provider.name) == null) Security.insertProviderAt(provider, index + 1)
+        // Restore the exact provider objects in their original order (identity, not names).
+        val current = Security.getProviders()
+        if (current.size != originalProviders.size || current.indices.any { current[it] !== originalProviders[it] }) {
+            current.forEach { Security.removeProvider(it.name) }
+            originalProviders.forEachIndexed { index, provider -> Security.insertProviderAt(provider, index + 1) }
         }
+        // The providers were changed directly: reconcile the feature flags (CP) with the restored state.
+        HttpAccess.refreshFeatureFlags()
     }
 
     @Test
@@ -108,6 +112,26 @@ class HttpAccessConscryptTest {
     fun test_givenAppInstalledSameNameProvider_whenBuilderCreated_thenStillConfiguredWithBundledConscrypt() {
         Security.insertProviderAt(Conscrypt.newProvider(), 1)
         assertTrue(usesBundledConscrypt())
+    }
+
+    @Test
+    fun test_givenBundledSetupFails_whenBuilderCreated_thenFallsBackAndProviderIsNotPromoted() {
+        HttpAccess.forceBundledSetupFailure = true
+        assertFalse(usesBundledConscrypt())
+        assertNull(Security.getProvider(CONSCRYPT))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+    }
+
+    @Test
+    fun test_givenProviderAlreadyPromoted_whenBundledSetupFails_thenClientUsesDeviceProviderExplicitly() {
+        httpAccess.createNewClientBuilder()
+        assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
+        HttpAccess.forceBundledSetupFailure = true
+        // Not the bundled factory, and not an implicit pick of the promoted provider: the builder
+        // got an SSLContext from a provider other than the SDK's Conscrypt.
+        assertFalse(usesBundledConscrypt())
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
     }
 
     @Test
@@ -253,11 +277,10 @@ class HttpAccessConscryptTest {
         assertTrue(trace, trace.contains("tls=TLSv1.3"))
     }
 
-    /** True if the SDK configured the last client builder with its bundled Conscrypt provider. */
-    private fun usesBundledConscrypt(): Boolean {
-        httpAccess.createNewClientBuilder()
-        return HttpAccess.isBundledConscryptInUse()
-    }
+    /** True if the client built from a new builder uses a socket factory the SDK created from its bundled provider. */
+    @Suppress("DEPRECATION")
+    private fun usesBundledConscrypt() =
+        HttpAccess.isBundledSocketFactory(httpAccess.createNewClientBuilder().build().sslSocketFactory)
 
     /** Separate from the TLS checks so that only a missing network skips a test, never a TLS failure. */
     private fun isCloudflareReachable() = try {
