@@ -647,6 +647,58 @@ class QueueInspectionTest {
     }
 
     @Test
+    fun test_givenBlockersAndPendingDependantDiscardedDuringStartupLookup_thenDependantNotSent() {
+        insertCleanRecord(ACCOUNTS, "001R")
+        manager.createLocal(ACCOUNTS, account("local_a").put("ExtId__c", "ext-a")) // A (upsert)
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r")) // R
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync(QueueSyncUpTarget("ExtId__c")) // R and A parked
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "b")) // B depends on R
+        client.requests.clear()
+        client.responder = {
+            if (it.method == RestRequest.RestMethod.GET) {
+                // While A's destination is looked up, the app discards A and R (and so B)
+                manager.discardParkedEntries(manager.listParkedEntries().map { e -> e.getLong(SyncQueue.SEQUENCE) })
+                Reply(404, """[{"errorCode":"NOT_FOUND","message":"none"}]""")
+            } else null
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(emptyList<String>(), client.requestLines().filter { !it.startsWith("GET") })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenParkedUpsertDiscardedDuringStartupLookup_whenLaterUpsertSameExternalId_thenSentWithoutExtraLookup() {
+        insertCleanRecord(ACCOUNTS, "001W")
+        manager.createLocal(ACCOUNTS, account("local_a").put("ExtId__c", "ext-x"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync(QueueSyncUpTarget("ExtId__c")) // A parked
+        manager.createLocal(ACCOUNTS, account("local_b").put("ExtId__c", "ext-x")) // B, same external id
+        manager.updateLocal(ACCOUNTS, "001W", JSONObject().put("Name", "u")) // something follows B
+        client.requests.clear()
+        var lookups = 0
+        client.responder = {
+            if (it.method == RestRequest.RestMethod.GET) {
+                lookups++
+                if (lookups == 1) {
+                    manager.discardParkedEntries(manager.listParkedEntries().map { e -> e.getLong(SyncQueue.SEQUENCE) })
+                    Reply(404, """[{"errorCode":"NOT_FOUND","message":"none"}]""")
+                } else Reply(500, """[{"errorCode":"SERVER_ERROR","message":"down"}]""")
+            } else null
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(1, lookups)
+        assertEquals(listOf("PATCH Account/ExtId__c/ext-x", "PATCH Account/001W"), client.requestLines().filter { !it.startsWith("GET") })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
     fun test_givenEntryAppendedBetweenPages_whenSnapshotRead_thenNotInSnapshot() {
         insertCleanRecord(ACCOUNTS, "001R")
         for (i in 1..4) manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "n$i"))

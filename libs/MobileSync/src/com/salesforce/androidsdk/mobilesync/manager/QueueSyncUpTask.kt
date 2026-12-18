@@ -125,9 +125,24 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     /** What each blocker blocks, by soup entry id of the blocker */
     private val sources = LinkedHashMap<Long, Blocks>()
 
+    /** Everything blocked in this run, whatever view [blocks] is swapped to: rebuilt from [sources] when one is dropped */
+    private var all = blocks
+
     private fun mark(source: Long, add: Blocks.() -> Unit) {
-        blocks.add()
+        all.add()
+        if (blocks !== all) blocks.add()
         if (source != -1L) sources.getOrPut(source) { Blocks() }.add()
+    }
+
+    /** The app discarded a blocker: what it blocked (external id key, record, destination) no longer blocks anything */
+    private fun dropSource(entryId: Long) {
+        if (sources.remove(entryId) == null) return
+        val rebuilt = union(sources.keys)
+        all.records.clear(); all.typedIds.clear(); all.upserts.clear(); all.types.clear(); all.ids.clear()
+        all.addAll(rebuilt)
+        deferredUpserts.removeAll { it.first == entryId }
+        rejectedUpserts.remove(entryId)
+        staleUpserts.remove(entryId)
     }
 
     private fun union(sourceIds: Collection<Long>): Blocks = Blocks().also { u -> sourceIds.forEach { id -> sources[id]?.let(u::addAll) } }
@@ -211,11 +226,20 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                     if (current == null) continue
                     blockParked(target, blocker, remaining + 1)
                 }
-                if (isDeferred(target, entryId, entry)) {
-                    // Behind a blocker retried during the run: wait for the next run, which sends the blocker first
-                    parkDependant(target, entryId, entry, park = liveDecision(target, entryId, entry))
-                } else {
-                    replay(target, entryId, entry)
+                // The lookups above took time: the app may have discarded this entry (with a blocker it depended on)
+                fun reread() = SyncQueue.readEntry(store, entryId)?.takeIf { it.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name }
+                val fresh = reread()
+                if (fresh != null) {
+                    val deferred = isDeferred(target, entryId, fresh)
+                    val latest = reread()
+                    if (latest != null) {
+                        if (deferred) {
+                            // Behind a blocker retried during the run: wait for the next run, which sends the blocker first
+                            parkDependant(target, entryId, latest, park = liveDecision(target, entryId, latest))
+                        } else {
+                            replay(target, entryId, latest)
+                        }
+                    }
                 }
             }
             val progress = (i + 1) * 100 / entryIds.size
@@ -1116,7 +1140,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         counted: Boolean = false
     ): QueueSyncUpTarget.Destination {
         // The app may discard the entry at any time: whatever it was for, nothing is learned from a lookup for it
-        fun gone() = SyncQueue.readEntry(store, entryId) == null
+        fun gone() = (SyncQueue.readEntry(store, entryId) == null).also { if (it) dropSource(entryId) }
         if (gone()) return DESTINATION_OF_DISCARDED
         destinations[sobjectType to externalId]?.let { return it }
         val destination = try {
