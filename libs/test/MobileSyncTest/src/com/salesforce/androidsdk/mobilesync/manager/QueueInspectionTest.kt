@@ -241,6 +241,33 @@ class QueueInspectionTest {
         assertEquals(listOf("PARKED"), statuses())
     }
 
+    @Test
+    fun test_givenRetryRightAfterTheReplayReadTheQueue_whenNewerEntryPending_thenNewerNotSentBeforeOlder() {
+        insertCleanRecord(ACCOUNTS, "001R")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "old1"))
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Phone", "old2"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync()
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Phone", "newer"))
+        client.requests.clear()
+        client.responder = { null }
+        // The app retries the older entries while the replay starts: the newer one must still wait for them
+        QueueSyncUpTask.afterQueueRead = {
+            QueueSyncUpTask.afterQueueRead = null
+            manager.retryParkedEntries(manager.listParkedEntries().map { it.getLong(SyncQueue.SEQUENCE) })
+        }
+        try {
+            val sync = runQueueSync()
+
+            assertEquals(SyncState.Status.DONE, sync.status)
+            assertEquals(emptyList<String>(), client.requestLines())
+            assertEquals(listOf("PENDING", "PENDING", "PARKED"), statuses())
+        } finally {
+            QueueSyncUpTask.afterQueueRead = null
+        }
+    }
+
     // endregion
 
     // region discardParkedEntries (criteria 22, 23, 24, 25, 26)

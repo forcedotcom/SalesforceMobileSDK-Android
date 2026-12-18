@@ -401,6 +401,25 @@ object SyncQueue {
         return queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }
     }
 
+    /**
+     * The pending entry ids and the parked entries (both in sequence order), from ONE query: two reads could
+     * miss an entry that the inspection API retries between them (in neither list, so a newer entry of its
+     * record would be sent first).
+     */
+    @Throws(JSONException::class)
+    internal fun snapshot(store: SmartStore): Pair<List<Long>, List<JSONObject>> {
+        val sql = "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
+        val pending = ArrayList<Long>()
+        val parked = ArrayList<JSONObject>()
+        for (entry in queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }) {
+            when (entry.optString(STATUS)) {
+                Status.PENDING.name -> pending.add(entry.getLong(SmartStore.SOUP_ENTRY_ID))
+                Status.PARKED.name -> parked.add(entry)
+            }
+        }
+        return pending to parked
+    }
+
     /** Returns the [Status.PENDING] entries with a sequence higher than [sequence], ordered by sequence */
     @Throws(JSONException::class)
     internal fun pendingEntriesAfter(store: SmartStore, sequence: Long): List<JSONObject> {

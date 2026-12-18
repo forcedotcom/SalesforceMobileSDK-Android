@@ -143,11 +143,12 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     private fun replayQueue(target: QueueSyncUpTarget) {
         // Entries are read once; each one is read again right before it is replayed since replaying
         // a CREATE rewrites the entries that follow
-        val entryIds = SyncQueue.pendingEntryIds(store)
+        // Pending and parked entries come from one query: a retry of the app between two reads would hide an entry
+        val (entryIds, parked) = SyncQueue.snapshot(store)
+        afterQueueRead?.invoke()
         sync.totalSize = entryIds.size
         updateSync(sync, SyncState.Status.RUNNING, 0, callback)
         // Entries parked by an earlier run block what comes after them, like the ones parked in this run
-        val parked = SyncQueue.parkedEntries(store)
         var parkedIndex = 0
         for ((i, entryId) in entryIds.withIndex()) {
             checkIfStopRequested()
@@ -1092,6 +1093,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         private const val NO_FIELDLIST_ERROR = "404 on update: no fieldlist to re-create the record"
         private const val CONFLICT_ERROR = "Server record changed since the last sync down"
         private const val DELETED_ERROR = "Server record was deleted"
+
+        /** Test hook: called once the replay has read the queue (see [replayQueue]), before it replays anything */
+        @Volatile
+        internal var afterQueueRead: (() -> Unit)? = null
 
         private val locks = ConcurrentHashMap<String, ReentrantLock>()
 
