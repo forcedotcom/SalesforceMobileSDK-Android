@@ -52,8 +52,9 @@ import java.net.URLEncoder
  * - UPDATE: `PATCH /sobjects/<type>/<id>` with the `changes` of the entry
  * - DELETE: `DELETE /sobjects/<type>/<id>`
  *
- * The `createFieldlist` and `updateFieldlist` options are ignored. `fieldlist` and the merge mode are
- * read only by the 404-on-update recovery (there is no conflict detection for queue syncs yet). The replay itself is done by
+ * The `createFieldlist` and `updateFieldlist` options are ignored. `fieldlist` is read only by the
+ * 404-on-update recovery. With merge mode `LEAVE_IF_CHANGED`, an UPDATE or DELETE entry of a server record is first
+ * compared with the server record (see [checkConflict]); a conflict parks the entry. The replay itself is done by
  * [com.salesforce.androidsdk.mobilesync.manager.QueueSyncUpTask].
  *
  * Error policy: transport errors (no response, 5xx, 401, 408, 429, `REQUEST_LIMIT_EXCEEDED`) fail the
@@ -465,6 +466,68 @@ open class QueueSyncUpTarget : SyncUpTarget {
             // A 2xx answer that does not tell the record is as unusable as a failed request
             Destination(DestinationKind.TRANSPORT_ERROR, error = "No valid id in the lookup answer")
         }
+    }
+
+    /**
+     * Result of [checkConflict]
+     *
+     * @property outcome [Outcome.SUCCESS] when the comparison was done, [Outcome.RECORD_ERROR] when the server rejected the
+     * retrieve for that record, [Outcome.TRANSPORT_ERROR] when the retrieve failed like any transient failure
+     * @property conflict With [Outcome.SUCCESS]: true if the server record changed after the last sync down (or was deleted)
+     * @property remoteDeleted With a conflict: the server record does not exist anymore
+     * @property error For a failure, the error body returned by the server (or a description)
+     */
+    internal class ConflictResult(
+        val outcome: Outcome,
+        val conflict: Boolean = false,
+        val remoteDeleted: Boolean = false,
+        val error: String? = null
+    )
+
+    /**
+     * Per-record conflict check of an UPDATE or DELETE entry (merge mode `LEAVE_IF_CHANGED`): one retrieve of
+     * [modificationDateFieldName], then the comparison of the flag-based sync up ([isNewerThanServer]) with the
+     * date of the record soup. Unlike the flag-based check, a failed retrieve is not read as "not newer": it is
+     * classified like any other request (404 = deleted on the server, 4xx = record-level error, 5xx / transport
+     * = transient). IOException (no response) propagates.
+     *
+     * @param syncManager The sync manager
+     * @param sobjectType Type of the record
+     * @param recordId Server id of the record
+     * @param localModDate Value of the modification date field in the record soup, null if unknown (passes)
+     * @param isDelete True for a DELETE entry (a record already gone on the server is not a conflict)
+     */
+    @Throws(JSONException::class, IOException::class)
+    internal fun checkConflict(
+        syncManager: SyncManager,
+        sobjectType: String,
+        recordId: String,
+        localModDate: String?,
+        isDelete: Boolean
+    ): ConflictResult {
+        lastError = null
+        val request = RestRequest.getRequestForRetrieve(syncManager.apiVersion, sobjectType, recordId, listOf(modificationDateFieldName))
+        val response = syncManager.sendSyncWithMobileSyncUserAgent(request)
+        val remote = if (response.isSuccess) {
+            val date = try {
+                response.asJSONObject().opt(modificationDateFieldName)
+            } catch (e: JSONException) {
+                null
+            }
+            if (date !is String || date.isBlank()) {
+                return ConflictResult(Outcome.TRANSPORT_ERROR, error = "No $modificationDateFieldName in the answer of the conflict check")
+            }
+            RecordModDate(date, false)
+        } else {
+            lastError = response.asString()
+            val failure = result(response.statusCode)
+            if (!failure.isRecordGone) {
+                return ConflictResult(failure.outcome, error = failure.error)
+            }
+            RecordModDate(null, true)
+        }
+        val newer = isNewerThanServer(RecordModDate(localModDate, isDelete), remote)
+        return ConflictResult(Outcome.SUCCESS, conflict = !newer, remoteDeleted = remote.isDeleted)
     }
 
     /** A success must come with a nonblank string id: anything else is treated like an unusable answer */

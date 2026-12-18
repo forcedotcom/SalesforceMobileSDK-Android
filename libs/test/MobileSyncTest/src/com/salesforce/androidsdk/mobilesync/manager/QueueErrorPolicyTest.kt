@@ -386,7 +386,8 @@ class QueueErrorPolicyTest {
         val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name"), MergeMode.LEAVE_IF_CHANGED))
 
         assertEquals(SyncState.Status.DONE, sync.status)
-        assertEquals(1, client.requests.size)
+        // The record has no local modification date: the conflict check (GET, 404) passes, then the PATCH gets the 404
+        assertEquals(listOf("GET", "PATCH"), client.requests.map { it.method.name })
         assertEquals(listOf("PARKED", "PARKED"), statuses())
         assertTrue(queueEntries().getJSONObject(0).getString(SyncQueue.LAST_ERROR).contains("NOT_FOUND"))
     }

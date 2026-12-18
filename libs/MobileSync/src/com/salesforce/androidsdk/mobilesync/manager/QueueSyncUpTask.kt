@@ -37,6 +37,7 @@ import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
 import com.salesforce.androidsdk.mobilesync.util.SyncQueue
 import com.salesforce.androidsdk.mobilesync.util.SyncState
 import com.salesforce.androidsdk.smartstore.store.SmartStore
+import com.salesforce.androidsdk.util.JSONObjectHelper
 import com.salesforce.androidsdk.mobilesync.util.SyncState.MergeMode
 import org.json.JSONException
 import org.json.JSONObject
@@ -60,6 +61,10 @@ import kotlin.concurrent.withLock
  *     read nor sent, so a stale edit is never sent after a newer one. The entries of a parked record
  *     that are added later are parked when the replay reaches them.
  *   - `STOP`: `lastError`, `attempts` + 1, and the sync fails at that entry, which stays first in line.
+ * - Conflict check (merge mode `LEAVE_IF_CHANGED`): before an UPDATE or DELETE of a server record is sent, the server
+ *   modification date is compared with the one of the record soup (once per record per run; not for records created in
+ *   the run, nor for entries retried through the inspection API). If the server record changed (or was deleted)
+ *   since the last sync down, the entry is parked with its dependants, even under `STOP`.
  * - 404 (`NOT_FOUND`, `ENTITY_IS_DELETED`) on an UPDATE: under `OVERWRITE` the record is re-created from
  *   the record soup (fields of `fieldlist`), under `LEAVE_IF_CHANGED` it is a permanent error.
  * - Transport error (no response, 5xx, `REQUEST_LIMIT_EXCEEDED`): `attempts` + 1 on the entry, which
@@ -101,6 +106,13 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
     /** Soup entry ids of the upsert CREATEs parked as dependants in this run, whose destination is still to resolve */
     private val parkedUpserts = HashSet<Long>()
+
+    /**
+     * (object type, id) of the server records whose conflict check is decided for this run: checked (or skipped by
+     * a retry) at their first UPDATE / DELETE entry, or created / re-created by this run. Later entries of the record
+     * skip the check: the send of the previous entry moved the server modification date.
+     */
+    private val checkedRecords = HashSet<Pair<String, String>>()
 
     /** Number of entries after the one being replayed (a destination lookup is useless when 0) */
     private var remaining = 0
@@ -409,8 +421,14 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             return
         }
 
+        val decision = conflictCheck(target, entryId, entry, kind, soupName, recordId, sobjectType, recordEntryId)
+        if (decision == CheckDecision.HANDLED) return
+
         // A record that was never sent cannot exist on the server: nothing to delete there
         val result = if (kind == SyncQueue.Kind.DELETE && SyncTarget.isLocalId(recordId)) {
+            QueueSyncUpTarget.ReplayResult(Outcome.SUCCESS, serverChanged = false)
+        } else if (decision == CheckDecision.ALREADY_DELETED) {
+            // The check found the record already gone: the DELETE is done
             QueueSyncUpTarget.ReplayResult(Outcome.SUCCESS, serverChanged = false)
         } else try {
             target.replay(syncManager, kind, sobjectType, recordId, changes, target.isPlainCreate(entry))
@@ -435,6 +453,78 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 if (result.accepted) entry.put(SyncQueue.ACCEPTED_UNRESOLVED, true) // persisted by recordFailure
                 recordFailure(target, entryId, entry, result.error ?: "Unknown error")
                 throw MobileSyncException("Sync up of $kind $sobjectType $recordId failed: ${result.error}")
+            }
+        }
+    }
+
+    /** What the conflict check decided for an entry */
+    private enum class CheckDecision {
+        /** Send the entry (no check, or it passed) */
+        SEND,
+
+        /** The check passed and the server record of a DELETE is already gone: nothing to send */
+        ALREADY_DELETED,
+
+        /** The check parked the entry (conflict, record-level error): nothing more to do with it */
+        HANDLED
+    }
+
+    /**
+     * Per-record conflict check, for an UPDATE or DELETE of a server record under `LEAVE_IF_CHANGED` (see
+     * [QueueSyncUpTarget.checkConflict]). Done once per record per run, at the first entry of the record that is
+     * reached, unless the entry was retried (`skipConflictCheck`, which also decides the record for the run) or
+     * the record was created by this run. A conflict parks the entry with its dependants even under `STOP`: it is
+     * a decision, not a failure. A record-level error of the retrieve is a permanent error of the entry; a
+     * transient one fails the sync with the entry still pending.
+     */
+    @Throws(Exception::class)
+    private fun conflictCheck(
+        target: QueueSyncUpTarget,
+        entryId: Long,
+        entry: JSONObject,
+        kind: SyncQueue.Kind,
+        soupName: String,
+        recordId: String,
+        sobjectType: String,
+        recordEntryId: Long
+    ): CheckDecision {
+        if (kind == SyncQueue.Kind.CREATE || SyncTarget.isLocalId(recordId) || sync.mergeMode != MergeMode.LEAVE_IF_CHANGED) {
+            return CheckDecision.SEND
+        }
+        val key = sobjectType to orderKey(recordId)
+        val skip = entry.optBoolean(SyncQueue.SKIP_CONFLICT_CHECK)
+        // Decided once for the record, whatever the outcome: the entries after it are never compared with its own send
+        if (!checkedRecords.add(key) || skip) return CheckDecision.SEND
+        val isDelete = kind == SyncQueue.Kind.DELETE
+        val record = store.retrieve(soupName, recordEntryId).optJSONObject(0)
+        val localDate = record?.let { JSONObjectHelper.optString(it, target.modificationDateFieldName) }
+        val check = try {
+            target.checkConflict(syncManager, sobjectType, recordId, localDate, isDelete)
+        } catch (e: Exception) {
+            recordFailure(target, entryId, entry, e.message ?: e.toString())
+            throw e
+        }
+        // The sync may have been stopped while the request was in flight: do not go on to the write it precedes
+        checkIfStopRequested()
+        return when (check.outcome) {
+            Outcome.SUCCESS -> when {
+                check.conflict -> {
+                    permanentError(
+                        target, entryId, entry, soupName, recordId, recordEntryId,
+                        if (check.remoteDeleted) DELETED_ERROR else CONFLICT_ERROR, forcePark = true
+                    )
+                    CheckDecision.HANDLED
+                }
+                isDelete && check.remoteDeleted -> CheckDecision.ALREADY_DELETED
+                else -> CheckDecision.SEND
+            }
+            Outcome.RECORD_ERROR -> {
+                permanentError(target, entryId, entry, soupName, recordId, recordEntryId, check.error ?: "Unknown error")
+                CheckDecision.HANDLED
+            }
+            Outcome.TRANSPORT_ERROR -> {
+                recordFailure(target, entryId, entry, check.error ?: "Unknown error")
+                throw MobileSyncException("Conflict check of $kind $sobjectType $recordId failed: ${check.error}")
             }
         }
     }
@@ -615,6 +705,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                     if (serverId.isNullOrBlank()) throw MobileSyncException("No id returned for $recordId")
                     idMap[soupName to recordId] = serverId
                     refMap[recordId] = serverId
+                    // The server record was just written: its later entries in this run are not compared with it
+                    checkedRecords.add(entry.optString(SyncQueue.SOBJECT_TYPE) to orderKey(serverId))
                     // Rewrite the entries first: the check below must see them under the server id
                     rewritePendingEntries(target, soupName, recordId, serverId)
                     if (record != null) {
@@ -996,6 +1088,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         private const val TAG = "QueueSyncUpTask"
         private const val NOT_RECREATED_ERROR = "404 on update: not re-created, the record has other queue entries, has an external id, or references a queued or unsent record"
         private const val NO_FIELDLIST_ERROR = "404 on update: no fieldlist to re-create the record"
+        private const val CONFLICT_ERROR = "Server record changed since the last sync down"
+        private const val DELETED_ERROR = "Server record was deleted"
 
         private val locks = ConcurrentHashMap<String, ReentrantLock>()
 
