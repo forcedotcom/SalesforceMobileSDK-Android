@@ -178,6 +178,7 @@ fun deleteLocal(soupName: String, id: String): JSONObject
 Rules:
 
 - `changes` must not be empty and must not contain internal fields (`Id`, `attributes`, `_soup*`, the dirty flags, `__last_error__`, `__sync_id__`, `__display__`).
+- `updateLocal` also rejects `LastModifiedDate` in `changes` (`MobileSyncException`, nothing written): the modification date is owned by sync down and is what the `LEAVE_IF_CHANGED` conflict check compares with the server's. If a target uses another `modificationDateFieldName`, the app must not write that field either (it cannot be detected here). `createLocal` is not affected: a created record is never conflict-checked.
 - To clear a field pass `JSONObject.NULL` (`put(key, null)` removes the key from a `JSONObject` instead).
 - `updateLocal` and `deleteLocal` fail if the record is missing, already flagged deleted, or has no non-empty `attributes.type` (an entry without `sobjectType` could never be replayed). Nothing is written.
 - `deleteLocal` only flags the record and queues a DELETE. The record is removed when that DELETE is replayed.

@@ -44,6 +44,8 @@ import com.salesforce.androidsdk.smartstore.store.IndexSpec
 import com.salesforce.androidsdk.smartstore.store.QuerySpec
 import com.salesforce.androidsdk.smartstore.store.SmartStore
 import org.json.JSONArray
+import com.salesforce.androidsdk.mobilesync.manager.SyncManager.MobileSyncException
+import org.junit.Assert.fail
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -105,6 +107,26 @@ class QueueConflictCheckTest {
         assertTrue(record.getBoolean(SyncTarget.LOCALLY_UPDATED))
         assertTrue(record.getBoolean(SyncTarget.LOCAL))
         assertEquals(CONFLICT_ERROR, record.getString(SyncTarget.LAST_ERROR))
+    }
+
+    @Test
+    fun test_givenRejectedModificationDateInChanges_whenUpdateEntry_thenConflictCheckStillUsesLastSyncDownValue() {
+        insertCleanRecord(ACCOUNTS, "001R", LOCAL_TS)
+        try {
+            manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1").put("LastModifiedDate", NEWER_TS))
+            fail("updateLocal must reject the modification date")
+        } catch (e: MobileSyncException) {
+            // expected
+        }
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r1"))
+        assertEquals(LOCAL_TS, findRecord(ACCOUNTS, "001R")!!.getString("LastModifiedDate"))
+        client.responder = serverDate(NEWER_TS)
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("GET Account/001R?fields=LastModifiedDate"), client.requestLines())
+        assertEquals("PARKED", queueEntries().getJSONObject(0).getString(SyncQueue.STATUS))
     }
 
     @Test

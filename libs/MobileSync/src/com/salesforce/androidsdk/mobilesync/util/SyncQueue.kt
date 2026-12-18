@@ -236,6 +236,9 @@ object SyncQueue {
         return result.toList()
     }
 
+    /** Default modification date field, written by sync down only: the baseline of the conflict check */
+    private const val MODIFICATION_DATE_FIELD = "LastModifiedDate"
+
     internal fun updateLocal(store: SmartStore, soupName: String, id: String, changes: JSONObject): JSONObject {
         checkRecordSoup(store, soupName)
         val imprecise = impreciseFields(changes)
@@ -246,6 +249,9 @@ object SyncQueue {
         for (key in changesCopy.keys()) {
             if (key in INTERNAL_FIELDS || key.startsWith("_soup")) {
                 throw MobileSyncException("Changes cannot contain the internal field $key")
+            }
+            if (key == MODIFICATION_DATE_FIELD) {
+                throw MobileSyncException("Changes cannot contain $key: it is owned by sync down (the conflict check compares it with the server's)")
             }
         }
         return inTransaction(store, soupName) {

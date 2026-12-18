@@ -773,10 +773,14 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      * @param soupName Name of the record soup
      * @param id Id of the record (local or server id)
      * @param changes The fields to change. Must not be empty nor contain internal fields
-     * (`Id`, `attributes`, `_soup*`, dirty flags, `__last_error__`, `__sync_id__`, `__display__`).
+     * (`Id`, `attributes`, `_soup*`, dirty flags, `__last_error__`, `__sync_id__`, `__display__`) nor the
+     * modification date field `LastModifiedDate`: it is owned by sync down, and the conflict check of
+     * `LEAVE_IF_CHANGED` compares it with the server's. (A target with another `modificationDateFieldName`
+     * cannot be detected here: the app must not write that field either.)
      * @return The saved (merged) record
      * @throws MobileSyncException if the soup is missing or has no `Id` index, the record is
-     * missing or already flagged deleted, the changes are empty or invalid, or a write fails.
+     * missing or already flagged deleted, the changes are empty or invalid (internal fields,
+     * `LastModifiedDate`), or a write fails.
      * Nothing is written in that case.
      */
     @Throws(MobileSyncException::class)

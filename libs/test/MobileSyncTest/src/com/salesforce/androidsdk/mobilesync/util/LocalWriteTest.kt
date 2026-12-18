@@ -348,6 +348,19 @@ class LocalWriteTest {
     }
 
     @Test
+    fun test_givenModificationDateInChanges_whenUpdateLocal_thenFailsWithNothingWrittenAndOtherFieldsStillAccepted() {
+        insertCleanRecord("001A", name = "orig", phone = "111")
+        val before = record("001A").toString()
+
+        assertWriteFails { manager.updateLocal(SOUP, "001A", JSONObject().put("Phone", "222").put("LastModifiedDate", "2030-01-01T00:00:00.000+0000")) }
+
+        assertEquals(before, record("001A").toString())
+        assertEquals(0, count(SyncQueue.QUEUE_SOUP))
+        manager.updateLocal(SOUP, "001A", JSONObject().put("Phone", "222").put("LastModifiedBy", "x"))
+        assertEquals(1, count(SyncQueue.QUEUE_SOUP))
+    }
+
+    @Test
     fun test_givenMissingRecord_whenUpdateLocal_thenFailsWithNothingWritten() {
         assertWriteFails { manager.updateLocal(SOUP, "001Z", JSONObject().put("Name", "x")) }
         assertNothingWritten()
