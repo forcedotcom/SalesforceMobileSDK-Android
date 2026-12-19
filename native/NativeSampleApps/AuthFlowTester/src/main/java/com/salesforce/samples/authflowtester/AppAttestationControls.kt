@@ -519,7 +519,9 @@ internal object AppAttestationControls {
     /**
      * Applies valid launch-time App Attestation test-fault selections in
      * UI-test mode. Ignores unknown choices and refresh choices without a
-     * selected account. Does not replace the SDK's Google Cloud Project ID.
+     * selected account. Captures the refresh account identity once for
+     * validation and fault reservation. Does not replace the SDK's Google
+     * Cloud Project ID.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -532,11 +534,12 @@ internal object AppAttestationControls {
                 w("AppAttestationControls", "Ignoring unknown App Attestation launch choice for $phase")
                 continue
             }
-            if (phase == "refresh" && selectedOwner() == null) {
+            val owner = if (phase == "code_exchange") "next_login" else selectedOwner()
+            if (owner == null) {
                 w("AppAttestationControls", "Ignoring App Attestation refresh launch choice: no account is selected")
                 continue
             }
-            arm(phase, choice)
+            armTestFault(phase, owner, choice)
         }
     }
 }
