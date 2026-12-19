@@ -27,6 +27,7 @@
 package com.salesforce.androidsdk.auth
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.salesforce.androidsdk.app.Features
 import com.salesforce.androidsdk.app.SalesforceSDKManager
 import okhttp3.ConnectionSpec
@@ -132,6 +133,23 @@ class HttpAccessConscryptTest {
         // got an SSLContext from a provider other than the SDK's Conscrypt.
         assertFalse(usesBundledConscrypt())
         assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+    }
+
+    @Test
+    fun test_givenPromotedProvider_whenBundledSetupFailsAndNoDeviceProvider_thenSdkProviderIsRemoved() {
+        httpAccess.createNewClientBuilder()
+        val sdkProvider = HttpAccess.getConscryptProvider()
+        assertSame(sdkProvider, Security.getProvider(CONSCRYPT))
+        HttpAccess.forceBundledSetupFailure = true
+        // Make every non-SDK TLS provider ineligible (tearDown restores them).
+        Security.getProviders("SSLContext.TLS").filter { it !== sdkProvider }
+            .forEach { Security.removeProvider(it.name) }
+        // Not built: with no TLS provider left, OkHttp itself could not create a default context.
+        httpAccess.createNewClientBuilder()
+        // The failed SDK provider must not stay installed, or the builder would pick it implicitly.
+        assertNull(Security.getProvider(CONSCRYPT))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
     }
 
     @Test
@@ -256,6 +274,50 @@ class HttpAccessConscryptTest {
                 .any { it is CertificateException || it is CertPathValidatorException })
         } finally {
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun test_givenServerCertTrustedByNetworkSecurityConfig_whenRequest_thenHandshakeSucceeds() {
+        val server = startLocalhostServer(loadNscServerCertificate())
+        try {
+            httpAccess.createNewClientBuilder().build()
+                .newCall(Request.Builder().url(server.url("/")).build()).execute().use {
+                    assertEquals(200, it.code)
+                }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun test_givenServerCertFromCaNotInNetworkSecurityConfig_whenRequest_thenHandshakeFails() {
+        val untrusted = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+        val server = startLocalhostServer(untrusted)
+        try {
+            httpAccess.createNewClientBuilder().build()
+                .newCall(Request.Builder().url(server.url("/")).build()).execute().close()
+            fail("Expected the handshake to fail")
+        } catch (e: SSLException) {
+            assertTrue("Unexpected failure: $e", generateSequence<Throwable>(e) { it.cause }
+                .any { it is CertificateException || it is CertPathValidatorException })
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    private fun loadNscServerCertificate(): HeldCertificate {
+        val pem = InstrumentationRegistry.getInstrumentation().context.assets
+            .open("test_nsc_server.pem").bufferedReader().use { it.readText() }
+        return HeldCertificate.decode(pem)
+    }
+
+    private fun startLocalhostServer(certificate: HeldCertificate): MockWebServer {
+        val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+        return MockWebServer().apply {
+            useHttps(serverCertificates.sslSocketFactory(), false)
+            enqueue(MockResponse().setBody("ok"))
+            start(InetAddress.getByName("localhost"), 0)
         }
     }
 

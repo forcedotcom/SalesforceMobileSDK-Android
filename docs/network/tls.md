@@ -27,8 +27,9 @@ clients and installs it process-wide:
 - Certificate validation still uses the platform's default `X509TrustManager`, so system and user CAs and the
   app's network security configuration apply as before. The trust manager factory is looked up skipping the
   SDK's own bundled provider instance, so installing it at position 1 does not change trust. A provider named
-  "Conscrypt" that the app installed itself is not skipped: it is the app's choice. Custom CAs and network
-  security configuration with the bundled provider have not been verified yet (no test in the test app).
+  "Conscrypt" that the app installed itself is not skipped: it is the app's choice. The test app's network
+  security configuration trusts a test CA for `localhost`; tests verify a server certificate signed by that CA is
+  accepted and one from another CA is rejected through the production client builder.
 - If the bundled provider cannot be initialized, the SDK logs a warning and configures the client explicitly
   with an `SSLContext` from a TLS provider other than its own bundled one, trying each in turn. The fallback does
   not rely on provider order, so it does not pick the bundled provider even if it was already installed
@@ -111,7 +112,7 @@ only after `SalesforceSDKManager` is initialized.
 ## Testing
 
 `HttpAccessTlsTest` (TLS versions, handshakes with TLS 1.3-only and TLS 1.2-only servers) and
-`HttpAccessConscryptTest` (default-on, default process-wide install, opt-out, turning process-wide off, untrusted certificate
+`HttpAccessConscryptTest` (network security configuration trust, no-device-provider fallback, default-on, default process-wide install, opt-out, turning process-wide off, untrusted certificate
 rejected with a certificate error, the `CS`/`CP` feature flags, ownership of the process-wide provider (SDK-installed vs app-installed), the fallback when the bundled setup fails, `cloudflare.com/cdn-cgi/trace` reporting `kex=X25519MLKEM768`) in `libs/test/SalesforceSDKTest`. Run
 them on an emulator or device with
 `./gradlew :libs:SalesforceSDK:connectedAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.salesforce.androidsdk.auth.HttpAccessConscryptTest`.
