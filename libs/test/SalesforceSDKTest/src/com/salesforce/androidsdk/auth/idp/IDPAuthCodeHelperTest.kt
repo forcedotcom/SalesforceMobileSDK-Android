@@ -39,6 +39,7 @@ import com.salesforce.androidsdk.accounts.UserAccount
 import com.salesforce.androidsdk.accounts.UserAccountBuilder
 import com.salesforce.androidsdk.app.SalesforceSDKManager
 import com.salesforce.androidsdk.auth.AppAttestationClient
+import com.salesforce.androidsdk.auth.GooglePlayAppIntegrityClient
 import com.salesforce.androidsdk.auth.HttpAccess
 import com.salesforce.androidsdk.auth.OAuth2
 import com.salesforce.androidsdk.rest.RestClient
@@ -119,7 +120,10 @@ class IDPAuthCodeHelperTest {
     @Test
     fun idpAuthCodeHelper_getAuthorizationPathForSP_whenAttestationClientReturnsAttestation_includesAttestationInQuery() = runTest {
 
-        val appAttestationClient = createMockAttestationClient(attestation = TEST_APP_ATTESTATION)
+        val appAttestationClient = createMockAttestationClient(
+            attestation = TEST_APP_ATTESTATION,
+            googlePlayAppIntegrityClientMock = mockk(relaxed = true),
+        )
         val idpAuthCodeHelper = createIdpAuthCodeHelper(appAttestationClient = appAttestationClient)
 
         val result = idpAuthCodeHelper.getAuthorizationPathForSP()
@@ -346,8 +350,31 @@ class IDPAuthCodeHelperTest {
         }
     }
 
-    private fun createMockAttestationClient(attestation: String?): AppAttestationClient =
+    /**
+     * Creates an App Attestation client mock returning a synthetic Salesforce
+     * App Attestation ECA Plug-In challenge and [attestation].
+     * [googlePlayAppIntegrityClientMock], when supplied, provides Google Play
+     * App Integrity Token Provider state for default arguments.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private fun createMockAttestationClient(
+        attestation: String?,
+        googlePlayAppIntegrityClientMock: GooglePlayAppIntegrityClient? = null,
+    ): AppAttestationClient =
         mockk<AppAttestationClient>(relaxed = true).apply {
+            if (googlePlayAppIntegrityClientMock != null) {
+                every { googlePlayAppIntegrityClient } returns googlePlayAppIntegrityClientMock
+
+                /*
+                 * Populate the Google Play App Integrity client field read by
+                 * createAppAttestation's default argument before interception.
+                 */
+                AppAttestationClient::class.java
+                    .getDeclaredField("googlePlayAppIntegrityClient")
+                    .apply { isAccessible = true }
+                    .set(this, googlePlayAppIntegrityClientMock)
+            }
             coEvery { fetchMobileAppAttestationChallenge() } returns TEST_CHALLENGE_VALUE
             coEvery {
                 createAppAttestation(appAttestationChallenge = TEST_CHALLENGE_VALUE)
