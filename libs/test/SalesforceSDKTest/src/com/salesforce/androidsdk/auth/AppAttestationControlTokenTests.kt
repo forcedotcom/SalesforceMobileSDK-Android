@@ -472,7 +472,7 @@ class AppAttestationControlTokenTests {
         original.eventReceived = { if (it == INTEGRITY_TASK_CALLBACK_RECEIVED) received.countDown() }
         val previousOperation = appAttestationTestBindOperation(original)
         try {
-            assertSame(delayed.task, client.prepareIntegrityTokenProvider())
+            assertSame(delayed.task, client.googlePlayAppIntegrityClient.prepareIntegrityTokenProvider())
         } finally {
             appAttestationTestRestoreOperation(original, previousOperation)
         }
@@ -584,9 +584,9 @@ class AppAttestationControlTokenTests {
      */
     @Test fun test_givenPreparationFailure_whenTokenAborts_thenOuterBindingIsRestored() {
         val failure = IOException("synthetic-preparation-failure")
-        client.integrityTokenProvider = null
+        client.googlePlayAppIntegrityClient.integrityTokenProvider = null
         every { integrity.prepareIntegrityToken(any()) } returns forException(failure)
-        client.prepareIntegrityTokenProvider()
+        client.googlePlayAppIntegrityClient.prepareIntegrityTokenProvider()
         val outer = RecordingAppAttestationOperation(null, "outer", null, true, null)
         val previousOperation = appAttestationTestBindOperation(outer)
         try {

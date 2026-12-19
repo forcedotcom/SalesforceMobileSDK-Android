@@ -52,7 +52,7 @@ import java.io.IOException
 import java.net.URI
 
 /** Coordinates captured App Attestation state and OAuth token execution. */
-internal object AppAttestationTokenRequest {
+internal object AppAttestationOAuthTokenRequest {
 
     /** Captures appAttestationEnabled for one authentication transaction. */
     fun captureTransaction(manager: SalesforceSDKManager): AppAttestationTransaction {

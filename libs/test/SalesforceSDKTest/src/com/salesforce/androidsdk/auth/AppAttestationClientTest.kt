@@ -156,9 +156,9 @@ class AppAttestationClientTest {
         val integrityTokenProvider = mockk<StandardIntegrityTokenProvider>(relaxed = true)
         val appAttestationClient = createAppAttestationClientForTest()
 
-        appAttestationClient.onPrepareIntegrityTokenProviderSuccess(tokenProvider = integrityTokenProvider)
+        appAttestationClient.googlePlayAppIntegrityClient.onPrepareIntegrityTokenProviderSuccess(tokenProvider = integrityTokenProvider)
 
-        assertEquals(integrityTokenProvider, appAttestationClient.integrityTokenProvider)
+        assertEquals(integrityTokenProvider, appAttestationClient.googlePlayAppIntegrityClient.integrityTokenProvider)
     }
 
     @Test
@@ -166,7 +166,7 @@ class AppAttestationClientTest {
 
         val appAttestationClient = createAppAttestationClientForTest()
 
-        appAttestationClient.onPrepareIntegrityTokenProviderFailure(exception = RuntimeException())
+        appAttestationClient.googlePlayAppIntegrityClient.onPrepareIntegrityTokenProviderFailure(exception = RuntimeException())
 
         /* Intentionally Blank */
     }

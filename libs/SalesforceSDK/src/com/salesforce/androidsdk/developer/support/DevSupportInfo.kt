@@ -184,7 +184,7 @@ data class DevSupportInfo(
             } else "N/A"
             val providerReady = when {
                 appAttestationClient == null -> "N/A"
-                appAttestationClient.integrityTokenProvider != null -> "true"
+                appAttestationClient.googlePlayAppIntegrityClient.integrityTokenProvider != null -> "true"
                 else -> "false"
             }
             val featureFlag = when {

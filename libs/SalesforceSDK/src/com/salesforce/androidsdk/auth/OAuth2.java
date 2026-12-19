@@ -894,7 +894,7 @@ public class OAuth2 {
                                                                   boolean isRefreshRequest)
             throws OAuthFailedException, IOException {
 
-        return AppAttestationTokenRequest.execute(httpAccessor, loginServer,
+        return AppAttestationOAuthTokenRequest.execute(httpAccessor, loginServer,
                 formBodyBuilder.build(), salesforceSdkManager, credentialsIdentifier,
                 tokenType, userAccount, isRefreshRequest);
     }
@@ -919,7 +919,6 @@ public class OAuth2 {
         sb.append(QUESTION).append(DEVICE_ID).append(EQUAL).append(salesforceSdkManager.getDeviceId());
 
         if (attestationValue != null) {
-
             // Note: The attestation value is appended to the token endpoint
             // query string without Uri.encode by design. The value produced
             // by OAuthAuthorizationAttestation.toBase64String() is accepted
@@ -980,7 +979,6 @@ public class OAuth2 {
         }
 
         final Request request = requestBuilder.build();
-
         Response response = httpAccessor.getOkHttpClient().newCall(request).execute();
 
         // Harvest nonce from every response (proactive caching for next call).
@@ -990,7 +988,6 @@ public class OAuth2 {
                 DPoPNonceCache.INSTANCE.store(credentialsIdentifier, tokenHost, responseNonce);
             }
         }
-
         // Nonce challenge: server requires a nonce. Retry once with the harvested nonce.
         if (attachDPoP && isNonceChallenge(response)) {
             response.close();

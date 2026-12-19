@@ -28,26 +28,17 @@ package com.salesforce.androidsdk.auth
 
 import android.content.Context
 import androidx.annotation.VisibleForTesting
-import com.google.android.gms.tasks.Task
-import com.google.android.play.core.integrity.IntegrityManagerFactory.createStandard
-import com.google.android.play.core.integrity.IntegrityServiceException
 import com.google.android.play.core.integrity.StandardIntegrityManager
-import com.google.android.play.core.integrity.StandardIntegrityManager.PrepareIntegrityTokenRequest
 import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenProvider
-import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenRequest
-import com.google.android.play.core.integrity.model.StandardIntegrityErrorCode.INTEGRITY_TOKEN_PROVIDER_INVALID
+import com.salesforce.androidsdk.auth.GooglePlayAppIntegrityClient.Companion.createIntegrityManager
 import com.salesforce.androidsdk.config.LoginServerManager.WELCOME_LOGIN_URL
 import com.salesforce.androidsdk.config.LoginServerManager.isPoolServer
 import com.salesforce.androidsdk.rest.AppAttestationChallengeApiClient
 import com.salesforce.androidsdk.rest.RestClient
-import com.salesforce.androidsdk.util.SalesforceSDKLogger.w
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.tasks.await
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.net.URI
-import java.nio.charset.StandardCharsets.UTF_8
-import java.security.MessageDigest
 import java.util.Base64
 
 /**
@@ -94,7 +85,7 @@ class AppAttestationClient(
     @property:VisibleForTesting
     internal val googleCloudProjectId: Long,
     @property:VisibleForTesting
-    internal val integrityManager: StandardIntegrityManager = createStandard(context),
+    internal val integrityManager: StandardIntegrityManager = createIntegrityManager(context),
     @property:VisibleForTesting
     internal val remoteAccessConsumerKeyProvider: RemoteAccessConsumerKeyProvider,
     @property:VisibleForTesting
@@ -108,74 +99,14 @@ class AppAttestationClient(
     @Volatile
     internal var apiHostName: String? = null
 
-    /** The Google Play Integrity API Token Provider */
-    @Volatile
-    @VisibleForTesting
-    internal var integrityTokenProvider: StandardIntegrityTokenProvider? = null
-
-    /** The latest Google Play Integrity Token Provider preparation task. */
-    private var integrityTokenProviderPreparation: Task<StandardIntegrityTokenProvider>? = null
-
-    init {
-        prepareIntegrityTokenProvider()
-    }
-
     /**
-     * Starts asynchronous Google Play Integrity Token Provider preparation for
-     * [googleCloudProjectId]. Returns a task that completes with the Google
-     * Play Integrity Token Provider or a preparation exception.
-     *
-     * Stores the Google Play Integrity Token Provider on success and logs
-     * preparation failures.
+     * The shared Google Play App Integrity client. Construction starts
+     * asynchronous Google Play App Integrity Token Provider preparation.
      */
-    @Synchronized
-    @VisibleForTesting
-    internal fun prepareIntegrityTokenProvider(): Task<StandardIntegrityTokenProvider> {
-        return AppAttestationPlatformRequests.prepareProvider(
-            integrityManager,
-            PrepareIntegrityTokenRequest.builder()
-                .setCloudProjectNumber(googleCloudProjectId)
-                .build(),
-        ).addOnSuccessListener { provider ->
-            onPrepareIntegrityTokenProviderSuccess(provider)
-        }.addOnFailureListener { error ->
-            onPrepareIntegrityTokenProviderFailure(error)
-        }.also { integrityTokenProviderPreparation = it }
-    }
-
-    /**
-     * Returns pending or successful Google Play Integrity Token Provider
-     * preparation, starting another attempt when no task exists or it failed.
-     */
-    @Synchronized
-    private fun getOrStartIntegrityTokenProviderPreparation(): Task<StandardIntegrityTokenProvider> {
-        val preparation = integrityTokenProviderPreparation
-        return if (preparation != null && (!preparation.isComplete || preparation.isSuccessful)) {
-            preparation
-        } else prepareIntegrityTokenProvider()
-    }
-
-    /**
-     * A success callback used by [prepareIntegrityTokenProvider].
-     * @param tokenProvider The Google Play API Integrity Token Provider
-     */
-    @VisibleForTesting
-    internal fun onPrepareIntegrityTokenProviderSuccess(tokenProvider: StandardIntegrityTokenProvider) {
-        integrityTokenProvider = tokenProvider
-    }
-
-    /**
-     * Logs the exception type and message from a Google Play Integrity Token
-     * Provider preparation failure.
-     *
-     * @param exception The Google Play Integrity Token Provider preparation
-     * exception.
-     */
-    @VisibleForTesting
-    internal fun onPrepareIntegrityTokenProviderFailure(exception: Exception) {
-        val details = "${exception.javaClass.simpleName}: ${exception.message.orEmpty()}"
-        w(javaClass.name, "Failed to prepare Google Play Integrity Token Provider ($details); appAttestationEnabled is unchanged")
-    }
+    internal val googlePlayAppIntegrityClient = GooglePlayAppIntegrityClient(
+        googleCloudProjectId,
+        integrityManager,
+    )
 
     /**
      * Creates a Salesforce App Attestation External Client App (ECA) Plug-In
@@ -194,7 +125,7 @@ class AppAttestationClient(
      * Token Provider.  This parameter is intended for testing purposes only
      * @param canRetryOnInvalidTokenProvider When true (the default), a single
      * inline retry with a freshly prepared Integrity Token Provider is allowed
-     * if the request fails with [INTEGRITY_TOKEN_PROVIDER_INVALID].  The
+     * if the request fails with `INTEGRITY_TOKEN_PROVIDER_INVALID`.  The
      * recursive retry call sets this false to guarantee at most one retry
      * and prevent unbounded recursion on the caller thread
      * @return The "attestation" value usable in Salesforce OAuth authorization
@@ -202,56 +133,18 @@ class AppAttestationClient(
      */
     suspend fun createAppAttestation(
         appAttestationChallenge: String,
-        integrityTokenProvider: StandardIntegrityTokenProvider? = this.integrityTokenProvider,
+        integrityTokenProvider: StandardIntegrityTokenProvider? = googlePlayAppIntegrityClient.integrityTokenProvider,
         canRetryOnInvalidTokenProvider: Boolean = true,
     ): String? {
-        // Guard to ensure the Google Play Integrity API Integrity Provider was asynchronously resolved or do so synchronously now.
-        val integrityTokenProviderResolved = integrityTokenProvider ?: getOrStartIntegrityTokenProviderPreparation().await()
-
-        // Hash the Salesforce App Attestation ECA Plug-In challenge.
-        val salesforceAppAttestationChallengeHashByteArray = MessageDigest.getInstance("SHA-256")
-            .digest(appAttestationChallenge.toByteArray(UTF_8))
-        val salesforceAppAttestationChallengeHashHexString = salesforceAppAttestationChallengeHashByteArray.joinToString("") { "%02x".format(it) }
-
-        // Request the Google Play Integrity Token.
-        val integrityTokenResponse = AppAttestationPlatformRequests.requestToken(
-            integrityTokenProviderResolved,
-            StandardIntegrityTokenRequest.builder()
-                .setRequestHash(salesforceAppAttestationChallengeHashHexString)
-                .build()
-        )
-
-        /*
-         * Wait for the Google Play Integrity API response and return the
-         * Base64-encoded Salesforce OAuth authorization attestation parameter
-         * JSON. This may block the calling thread if the Google Play Integrity
-         * API introduces latency, though latency is expected to minimal as the
-         * API will have been prepared earlier in most scenarios.
-         */
-        return runCatching {
-            integrityTokenResponse.await()
-
-            // When the Google Play Integrity API response is received, return the Base64-encoded Salesforce OAuth authorization attestation parameter JSON.
-            OAuthAuthorizationAttestation(
-                attestationId = deviceId,
-                attestationData = Base64.getEncoder().encodeToString(
-                    integrityTokenResponse.getResult().token().encodeToByteArray()
-                )
-            ).toBase64String()
-        }.getOrElse { e ->
-            // If the Google Play Integrity API failed due to the Integrity Token Provider being expired, re-prepare it once for an inline retry.
-            // The retry call passes canRetryOnInvalidTokenProvider = false to cap retries at one attempt and prevent unbounded recursion on the caller thread if the freshly prepared provider also reports INTEGRITY_TOKEN_PROVIDER_INVALID.
-            if (canRetryOnInvalidTokenProvider && (e as? IntegrityServiceException)?.errorCode == INTEGRITY_TOKEN_PROVIDER_INVALID) {
-                val refreshedProvider = prepareIntegrityTokenProvider().await()
-                createAppAttestation(
-                    appAttestationChallenge = appAttestationChallenge,
-                    integrityTokenProvider = refreshedProvider,
-                    canRetryOnInvalidTokenProvider = false,
-                )
-            } else {
-                null
-            }
-        }
+        val token = googlePlayAppIntegrityClient.requestToken(
+            requestInput = appAttestationChallenge,
+            integrityTokenProvider = integrityTokenProvider,
+            canRetryOnInvalidTokenProvider = canRetryOnInvalidTokenProvider,
+        ) ?: return null
+        return OAuthAuthorizationAttestation(
+            attestationId = deviceId,
+            attestationData = Base64.getEncoder().encodeToString(token.encodeToByteArray()),
+        ).toBase64String()
     }
 
     /**
@@ -278,7 +171,6 @@ class AppAttestationClient(
      * @throws org.json.JSONException if the response cannot be parsed
      */
     internal suspend fun fetchMobileAppAttestationChallenge(): String? {
-
         /*
          * Create the Salesforce App Attestation ECA Plug-In challenge API
          * client and fetch a new challenge.

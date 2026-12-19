@@ -32,19 +32,17 @@ import com.google.android.play.core.integrity.StandardIntegrityManager.PrepareIn
 import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityToken
 import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenProvider
 import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenRequest
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.CHALLENGE_REQUESTED
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.INTEGRITY_TASK_CALLBACK_RECEIVED
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.INTEGRITY_TOKEN_REQUESTED
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.PROVIDER_PREPARATION_REQUESTED
 import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestCurrentOperation
-import com.salesforce.androidsdk.rest.RestClient
-import com.salesforce.androidsdk.rest.RestRequest
-import com.salesforce.androidsdk.rest.RestResponse
 
-/** Executes Google Play Integrity and Salesforce Challenge API requests. */
-internal object AppAttestationPlatformRequests {
+/** Executes Google Play App Integrity API requests. */
+internal object GooglePlayAppIntegrityRequests {
 
-    /** Starts Google Play Integrity Token Provider preparation. */
+    /**
+     * Starts Google Play App Integrity Token Provider preparation.
+     */
     fun prepareProvider(
         manager: StandardIntegrityManager,
         request: PrepareIntegrityTokenRequest,
@@ -63,7 +61,8 @@ internal object AppAttestationPlatformRequests {
     }
 
     /**
-     * Requests a Google Play Integrity Token with the supplied request hash.
+     * Requests a Google Play App Integrity Token with the supplied request
+     * hash.
      */
     fun requestToken(
         provider: StandardIntegrityTokenProvider,
@@ -80,9 +79,4 @@ internal object AppAttestationPlatformRequests {
         }
     }
 
-    /** Sends a Salesforce App Attestation ECA Plug-In challenge request. */
-    fun sendChallenge(client: RestClient, request: RestRequest): RestResponse {
-        appAttestationTestCurrentOperation()?.onEvent(CHALLENGE_REQUESTED)
-        return client.sendSync(request)
-    }
 }

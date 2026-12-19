@@ -24,38 +24,10 @@
  * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
  * POSSIBILITY OF SUCH DAMAGE.
  */
-package com.salesforce.androidsdk.auth
+package com.salesforce.androidsdk.rest
 
-import com.google.android.gms.tasks.Task
-import com.google.android.play.core.integrity.StandardIntegrityManager
-import com.google.android.play.core.integrity.StandardIntegrityManager.PrepareIntegrityTokenRequest
-import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityToken
-import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenProvider
-import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenRequest
-import com.salesforce.androidsdk.rest.RestClient
-import com.salesforce.androidsdk.rest.RestRequest
-import com.salesforce.androidsdk.rest.RestResponse
-
-/** Executes Google Play Integrity and Salesforce Challenge API requests. */
-internal object AppAttestationPlatformRequests {
-
-    /** Starts Google Play Integrity Token Provider preparation. */
-    fun prepareProvider(
-        manager: StandardIntegrityManager,
-        request: PrepareIntegrityTokenRequest,
-    ): Task<StandardIntegrityTokenProvider> {
-        return manager.prepareIntegrityToken(request)
-    }
-
-    /**
-     * Requests a Google Play Integrity Token with the supplied request hash.
-     */
-    fun requestToken(
-        provider: StandardIntegrityTokenProvider,
-        request: StandardIntegrityTokenRequest,
-    ): Task<StandardIntegrityToken> {
-        return provider.request(request)
-    }
+/** Executes Salesforce App Attestation ECA Plug-In challenge requests. */
+internal object SalesforceAppAttestationChallengeRequests {
 
     /** Sends a Salesforce App Attestation ECA Plug-In challenge request. */
     fun sendChallenge(client: RestClient, request: RestRequest): RestResponse {

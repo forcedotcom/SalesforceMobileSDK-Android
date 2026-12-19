@@ -47,7 +47,7 @@ internal object AppAttestationContext {
     fun captureAppAttestationTransaction(
         manager: SalesforceSDKManager,
     ): AppAttestationTransaction {
-        return AppAttestationTokenRequest.captureTransaction(manager)
+        return AppAttestationOAuthTokenRequest.captureTransaction(manager)
     }
 
     /**

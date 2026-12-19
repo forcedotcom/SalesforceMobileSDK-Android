@@ -61,7 +61,7 @@ import java.net.URI
  * This is for test purposes only and not intended for production use.
  */
 @RunWith(AndroidJUnit4::class)
-class AppAttestationTokenRequestTest {
+class AppAttestationOAuthTokenRequestTest {
 
     /**
      * OAuth requests captured before socket-free responses are returned.
