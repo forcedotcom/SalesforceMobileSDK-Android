@@ -382,7 +382,8 @@ class AppAttestationControlTokenTests {
 
     /**
      * Verifies JWT-bearer exchange resolves the App Attestation OAuth client
-     * ID against the token server, independently of the legacy API hostname.
+     * ID against the token server, independently of
+     * [AppAttestationClient.apiHostName].
      * The JWT token form retains its existing fields.
      *
      * This is for test purposes only and not intended for production use.

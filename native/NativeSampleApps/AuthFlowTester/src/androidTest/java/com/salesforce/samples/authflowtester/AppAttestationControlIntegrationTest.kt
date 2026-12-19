@@ -158,12 +158,13 @@ class AppAttestationControlIntegrationTest {
                     manager.loginViewModelFactory = object : ViewModelProvider.Factory {
 
                         /**
-                         * Supplies the controlled browser model to the login host.
+                         * Returns the controlled [LoginViewModel].
                          *
                          * This is for test purposes only and not intended for
                          * production use.
                          */
-                        override fun <T : ViewModel> create(modelClass: Class<T>): T = modelClass.cast(model)
+                        override fun <T : ViewModel> create(modelClass: Class<T>) =
+                            requireNotNull(modelClass.cast(model))
                     }
                     val attachedHost = createLoginHost()
                     host = attachedHost

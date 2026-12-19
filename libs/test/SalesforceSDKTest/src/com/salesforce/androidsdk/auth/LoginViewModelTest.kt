@@ -1659,6 +1659,52 @@ class LoginViewModelTest {
     }
 
     /**
+     * Verifies a custom tab selected at URL publication retains Web Server Flow
+     * for redirect routing when browser login changes during URL generation.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    @Suppress("DEPRECATION") // Pins the independent legacy flow preference.
+    fun test_givenBrowserEnabledBeforePublication_whenCustomTabLaunches_thenRedirectUsesWebServerFlow() = runBlocking {
+        var browserEnabled = false
+        val manager = mockk<SalesforceSDKManager>(relaxed = true)
+        every { manager.appAttestationEnabled } returns false
+        every { manager.useWebServerAuthentication } returns false
+        every { manager.isBrowserLoginEnabled } answers { browserEnabled }
+        every { manager.useDPoP } returns false
+        coEvery { manager.resolveOAuthConfigForLoginServer(any()) } returns OAuthConfig(
+            consumerKey = "synthetic-client",
+            redirectUri = "synthetic://callback",
+            scopes = listOf("api"),
+        )
+        val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+        model.generateAuthorizationUrl("https://original.example", manager, Unconfined)
+        assertFalse(model.useWebServerFlow(manager))
+        var launchedUrl: String? = null
+        model.onBrowserCustomTabReady = { launchedUrl = it }
+        val background = StandardTestDispatcher(TestCoroutineScheduler())
+        val generation = CoroutineScope(testDispatcher).launch {
+            model.generateAuthorizationUrl("https://replacement.example", manager, background)
+        }
+        try {
+            testDispatcher.scheduler.runCurrent()
+            background.scheduler.runCurrent()
+            browserEnabled = true
+            testDispatcher.scheduler.runCurrent()
+            assertTrue(generation.isCompleted)
+            assertFalse(generation.isCancelled)
+            assertEquals(ABOUT_BLANK, model.loginUrl.value)
+            assertEquals("replacement.example", launchedUrl?.toUri()?.host)
+            assertEquals("code", launchedUrl?.toUri()?.getQueryParameter("response_type"))
+            assertTrue(model.useWebServerFlow(manager))
+        } finally {
+            generation.cancel()
+            testDispatcher.scheduler.runCurrent()
+        }
+    }
+
+    /**
      * Verifies selection of OAuth Web Server Flow when App Attestation is the
      * only authentication setting requiring that flow.
      *

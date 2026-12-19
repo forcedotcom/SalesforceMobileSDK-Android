@@ -735,15 +735,16 @@ open class LoginViewModel(
             )
         }
 
+        val launchingCustomTab = (sdkManager.isBrowserLoginEnabled || singleServerCustomTabActivity)
+                && !isUsingFrontDoorBridge
+
         // Publish matching token-exchange state before notifying URL observers.
         oAuthConfig = urls.config
         codeVerifier = urls.codeVerifier
         appAttestationTransaction = urls.attestationTransaction
-        authorizationUsesWebServerFlow = urls.usesWebServerFlow
+        authorizationUsesWebServerFlow = launchingCustomTab || urls.usesWebServerFlow
         browserCustomTabUrl.value = urls.browserTabUrl
 
-        val launchingCustomTab = (sdkManager.isBrowserLoginEnabled || singleServerCustomTabActivity)
-                && !isUsingFrontDoorBridge
         // When a Custom Tab is the login surface the WebView is never used for login, so keep it blank.
         loginUrl.value = if (launchingCustomTab) ABOUT_BLANK else urls.webViewUrl
 
