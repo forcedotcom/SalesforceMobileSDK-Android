@@ -56,7 +56,6 @@ internal class GooglePlayAppIntegrityClient(
 
     /** The prepared Google Play App Integrity Token Provider, if available. */
     @Volatile
-    @VisibleForTesting
     internal var integrityTokenProvider: StandardIntegrityTokenProvider? = null
 
     /** The latest Google Play App Integrity Token Provider preparation task. */
