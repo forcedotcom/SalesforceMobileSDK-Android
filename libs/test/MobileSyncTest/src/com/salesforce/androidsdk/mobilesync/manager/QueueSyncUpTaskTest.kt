@@ -1703,7 +1703,9 @@ class QueueSyncUpTaskTest {
         insertCleanRecord(ACCOUNTS, "001B", "Account")
         manager.createLocal(ACCOUNTS, account("local_a"))
         manager.createLocal(ACCOUNTS, account("local_u1").put("ExtId__c", "ext-1").put("ParentId", "local_a"))
-        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "ext-1")) // moves ext-1 from A to B
+        // A write on another record moves the key to B on the server (a key-only update of B is parked behind the upsert)
+        insertCleanRecord(ACCOUNTS, "001M", "Account")
+        manager.updateLocal(ACCOUNTS, "001M", JSONObject().put("Name", "mover"))
         manager.createLocal(ACCOUNTS, account("local_u2").put("ExtId__c", "ext-1").put("ParentId", "local_a"))
         manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "newer"))
         var owner = "001A"
@@ -1711,7 +1713,7 @@ class QueueSyncUpTaskTest {
             when {
                 it.method == RestRequest.RestMethod.GET -> Reply(200, """{"Id":"$owner"}""")
                 it.method == RestRequest.RestMethod.POST -> Reply(400, "bad")
-                it.method == RestRequest.RestMethod.PATCH && it.path.endsWith("/001B") && owner == "001A" -> {
+                it.method == RestRequest.RestMethod.PATCH && it.path.endsWith("/001M") && owner == "001A" -> {
                     owner = "001B"
                     null
                 }
@@ -1723,7 +1725,7 @@ class QueueSyncUpTaskTest {
 
         assertEquals(SyncState.Status.DONE, sync.status)
         assertEquals(
-            listOf("POST Account", "GET Account/ExtId__c/ext-1?fields=Id", "PATCH Account/001B", "GET Account/ExtId__c/ext-1?fields=Id"),
+            listOf("POST Account", "GET Account/ExtId__c/ext-1?fields=Id", "PATCH Account/001M", "GET Account/ExtId__c/ext-1?fields=Id"),
             client.requestLines()
         )
         // The newer edit of B waits behind the deferred upsert that now targets B
@@ -2053,6 +2055,29 @@ class QueueSyncUpTaskTest {
         assertEquals(0, last.optInt(SyncQueue.ATTEMPTS))
     }
 
+    @Test
+    fun test_givenParkedUpsertAndEarlierEditSent_whenKeyOnlyUpdateGivesItsKey_thenKeyUpdateNotSent() {
+        insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Name" to "b"))
+        manager.createLocal(ACCOUNTS, account("local_u").put("Name", "old").put("ExtId__c", "K"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "new"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "K"))
+        client.responder = {
+            when {
+                it.method == RestRequest.RestMethod.GET -> Reply(404, "[]")
+                it.method == RestRequest.RestMethod.PATCH && it.path.contains("ExtId__c/") -> Reply(400, "bad") // the upsert is rejected and parked
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // The newer edit of B is sent; the key that would let the parked upsert land on B afterwards is not
+        assertTrue(client.requests.none { it.method == RestRequest.RestMethod.PATCH && it.path.endsWith("001B") && it.getRequestBodyAsJson().has("ExtId__c") })
+        assertEquals(1, client.requests.count { it.method == RestRequest.RestMethod.PATCH && it.path.endsWith("001B") })
+        assertEquals("PARKED", queueEntries().getJSONObject(queueEntries().length() - 1).getString(SyncQueue.STATUS))
+    }
+
     /**
      * Unique external id: nobody owns X when the first deferred upsert looks it up (404, cached); B then takes X;
      * the second deferred upsert must look X up again and find B, which blocks the newer edit of B.
@@ -2064,7 +2089,9 @@ class QueueSyncUpTaskTest {
         val parent = "local_p"
         manager.createLocal(ACCOUNTS, account(parent).put("Name", "x".repeat(300))) // P, rejected
         manager.createLocal(ACCOUNTS, account("local_u1").put("Name", "older1").put("ExtId__c", "X").put("ParentId", parent))
-        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "X"))
+        // A write on another record moves the key to B on the server (a key-only update of B is parked behind the upsert)
+        insertCleanRecord(ACCOUNTS, "001M", "Account")
+        manager.updateLocal(ACCOUNTS, "001M", JSONObject().put("Name", "mover"))
         manager.createLocal(ACCOUNTS, account("local_u2").put("Name", "older2").put("ExtId__c", "X").put("ParentId", parent))
         manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "newer"))
         var acquired = false
@@ -2087,7 +2114,7 @@ class QueueSyncUpTaskTest {
             listOf(
                 "POST Account",
                 "GET Account/ExtId__c/X?fields=Id",
-                "PATCH Account/001B",
+                "PATCH Account/001M",
                 "GET Account/ExtId__c/X?fields=Id"
             ),
             client.requestLines()
@@ -2114,7 +2141,9 @@ class QueueSyncUpTaskTest {
         val parent = "local_p"
         manager.createLocal(ACCOUNTS, account(parent).put("Name", "x".repeat(300))) // P, rejected
         manager.createLocal(ACCOUNTS, account("local_u").put("Name", "older").put("ExtId__c", "X").put("ParentId", parent))
-        manager.updateLocal(ACCOUNTS, b, JSONObject().put("ExtId__c", "X"))
+        // A write on another record moves the key to B on the server (a key-only update of B is parked behind the upsert)
+        insertCleanRecord(ACCOUNTS, "001M", "Account")
+        manager.updateLocal(ACCOUNTS, "001M", JSONObject().put("Name", "mover"))
         manager.createLocal(TASKS, JSONObject().put("WhoId", b).put("attributes", JSONObject().put("type", "Task")))
         var acquired = false
         client.responder = {
@@ -2136,7 +2165,7 @@ class QueueSyncUpTaskTest {
             listOf(
                 "POST Account",
                 "GET Account/ExtId__c/X?fields=Id",
-                "PATCH Account/$b",
+                "PATCH Account/001M",
                 "GET Account/ExtId__c/X?fields=Id"
             ),
             client.requestLines()
@@ -2150,7 +2179,9 @@ class QueueSyncUpTaskTest {
         val parent = "local_p"
         manager.createLocal(ACCOUNTS, account(parent).put("Name", "x".repeat(300))) // P, rejected
         manager.createLocal(ACCOUNTS, account("local_u").put("Name", "older").put("ExtId__c", "X").put("ParentId", parent))
-        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "X"))
+        // A write on another record moves the key to B on the server (a key-only update of B is parked behind the upsert)
+        insertCleanRecord(ACCOUNTS, "001M", "Account")
+        manager.updateLocal(ACCOUNTS, "001M", JSONObject().put("Name", "mover"))
         manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "newer"))
         var acquired = false
         client.responder = {
@@ -2172,7 +2203,7 @@ class QueueSyncUpTaskTest {
             listOf(
                 "POST Account",
                 "GET Account/ExtId__c/X?fields=Id",
-                "PATCH Account/001B",
+                "PATCH Account/001M",
                 "GET Account/ExtId__c/X?fields=Id"
             ),
             client.requestLines()
@@ -2190,7 +2221,9 @@ class QueueSyncUpTaskTest {
     fun test_givenRejectedUpsertLookedUpAs404_whenLaterWriteGivesItsExternalIdToRecord_thenNextEditWaitsAndRetryKeepsOrder() {
         insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Name" to "b"))
         manager.createLocal(ACCOUNTS, account("local_u").put("Name", "older").put("ExtId__c", "X"))
-        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "X"))
+        // A write on another record moves the key to B on the server (a key-only update of B is parked behind the upsert)
+        insertCleanRecord(ACCOUNTS, "001M", "Account")
+        manager.updateLocal(ACCOUNTS, "001M", JSONObject().put("Name", "mover"))
         manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "newer"))
         var acquired = false
         client.responder = {
@@ -2209,7 +2242,7 @@ class QueueSyncUpTaskTest {
 
         assertEquals(SyncState.Status.DONE, sync.status)
         assertEquals(
-            listOf("PATCH Account/ExtId__c/X", "GET Account/ExtId__c/X?fields=Id", "PATCH Account/001B", "GET Account/ExtId__c/X?fields=Id"),
+            listOf("PATCH Account/ExtId__c/X", "GET Account/ExtId__c/X?fields=Id", "PATCH Account/001M", "GET Account/ExtId__c/X?fields=Id"),
             client.requestLines()
         )
         assertEquals(2, queueEntries().length())

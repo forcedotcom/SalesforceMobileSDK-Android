@@ -1192,6 +1192,20 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_given404OnUpdate_whenRecordSoupRemovedWhileInFlight_thenRecordLevelErrorAndSyncGoesOn() {
+        insertCleanRecord(ACCOUNTS, "001S", "Account")
+        manager.updateLocal(ACCOUNTS, "001S", JSONObject().put("Name", "s1"))
+        client.responder = { if (it.method == RestMethod.PATCH) Reply(404, NOT_FOUND) else null }
+        client.onRequest = { if (it.method == RestMethod.PATCH) store.dropSoup(ACCOUNTS) }
+
+        val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertTrue(client.requestLines().toString(), client.requestLines().none { it.startsWith("POST") })
+        assertFalse(statuses().toString(), statuses().contains("PENDING"))
+    }
+
+    @Test
     fun test_givenRejectedUpsertAndRecordGone_whenEditAssignsItsExternalId_thenNoRecreateAndLaterEditWinsAfterRetry() {
         insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Secret" to "no"))
         // U: a local upsert that will be rejected, its destination lookup answers 404 (nothing there yet)

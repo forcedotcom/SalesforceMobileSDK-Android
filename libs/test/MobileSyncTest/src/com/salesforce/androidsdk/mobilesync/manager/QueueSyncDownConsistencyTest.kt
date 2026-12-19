@@ -755,6 +755,30 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenTargetKeyedByOtherFieldAndNoCarriedRowId_whenOverwriteSave_thenNoDuplicateId() {
+        val (_, target) = clashSetup()
+
+        target.saveRecordsToLocalStore(manager, "ext", JSONArray().put(clashRecord(0L).also { it.remove(SmartStore.SOUP_ENTRY_ID) }), 1L)
+
+        assertEquals(1, rowsWithId("001B"))
+    }
+
+    @Test
+    fun test_givenTargetKeyedByOtherFieldAndNoCarriedRowId_whenLeaveIfChangedSaveThenSyncUp_thenDirtyRowSkippedAndEditReplays() {
+        val (_, target) = clashSetup()
+
+        target.saveRecordsToLocalStore(manager, "ext", JSONArray().put(clashRecord(0L).also { it.remove(SmartStore.SOUP_ENTRY_ID) }), 1L, MergeMode.LEAVE_IF_CHANGED)
+
+        assertEquals(1, rowsWithId("001B"))
+        assertEquals(1, queueEntries().length())
+        val sync = manager.createSyncUp(QueueSyncUpTarget(), SyncOptions.optionsForSyncUp(emptyList()), SyncQueue.QUEUE_SOUP, null)
+        val callbacks = SyncUpdateCallbackQueue(sync.id)
+        manager.runSync(sync, callbacks)
+        assertEquals(SyncState.Status.DONE, waitTerminal(callbacks, sync.id).status)
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
     fun test_givenOverrideReturningOldKey_whenIncomingNewKeyNamesOldRow_thenSaved() {
         store.registerSoup(
             "ext",

@@ -200,13 +200,13 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     }
 
     /**
-     * An UPDATE that gives a blocked upsert's external id to its record, together with other fields, cannot be sent: the
-     * older upsert would land on that record at the next run and overwrite those newer fields. (Alone, the key is
-     * harmless: later entries of that record wait.) Needs no request, so also applies when the dependants are parked.
+     * An UPDATE that gives a blocked upsert's external id to its record cannot be sent, alone or with other fields: the
+     * older upsert would land on that record at the next run and overwrite what was sent to it before (and the fields
+     * sent with the key). Needs no request, so also applies when the dependants are parked.
      */
     private fun assignsBlockedUpsertKey(target: QueueSyncUpTarget, entry: JSONObject): Boolean {
         val changes = entry.optJSONObject(SyncQueue.CHANGES)
-        if (entry.optString(SyncQueue.KIND) != SyncQueue.Kind.UPDATE.name || changes == null || changes.length() <= 1) return false
+        if (entry.optString(SyncQueue.KIND) != SyncQueue.Kind.UPDATE.name || changes == null) return false
         val assigned = target.upsertExternalId(changes) ?: return false
         return (entry.optString(SyncQueue.SOBJECT_TYPE) to assigned.lowercase()) in blockedUpserts
     }
@@ -478,7 +478,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             permanentError(target, entryId, entry, soupName, recordId, recordEntryId, NO_FIELDLIST_ERROR, forcePark = true)
             return
         }
-        val record = store.retrieve(soupName, recordEntryId).optJSONObject(0)
+        // The app may have removed the soup, or the row, while the update was in flight
+        val record = if (store.hasSoup(soupName)) store.retrieve(soupName, recordEntryId).optJSONObject(0) else null
         if (record == null) {
             permanentError(target, entryId, entry, soupName, recordId, recordEntryId, "Record $recordId does not exist in $soupName")
             return
@@ -498,7 +499,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         var rowGone = false
         val built = SyncQueue.inTransaction(store, soupName) {
             val freshEntry = SyncQueue.readEntry(store, entryId) ?: return@inTransaction null
-            val freshRecord = store.retrieve(soupName, recordEntryId).optJSONObject(0)
+            val freshRecord = if (store.hasSoup(soupName)) store.retrieve(soupName, recordEntryId).optJSONObject(0) else null
             if (freshRecord == null) {
                 rowGone = true
                 return@inTransaction null
@@ -632,7 +633,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 return@inTransaction
             }
             store.delete(SyncQueue.QUEUE_SOUP, entryId)
-            val record = store.retrieve(soupName, recordEntryId).optJSONObject(0)
+            // The soup may have been removed by the app while the request was in flight: nothing to update locally
+            val record = if (store.hasSoup(soupName)) store.retrieve(soupName, recordEntryId).optJSONObject(0) else null
             when (kind) {
                 SyncQueue.Kind.CREATE -> {
                     if (serverId.isNullOrBlank()) throw MobileSyncException("No id returned for $recordId")
