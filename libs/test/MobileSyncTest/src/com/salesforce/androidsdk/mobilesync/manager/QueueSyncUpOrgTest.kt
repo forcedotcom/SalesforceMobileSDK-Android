@@ -234,7 +234,7 @@ class QueueSyncUpOrgTest : SyncManagerTestCase() {
         assertEquals(bad, second.getString(SyncQueue.RECORD_ID))
         assertEquals(0, second.optInt(SyncQueue.ATTEMPTS, 0))
         assertTrue(second.isNull(SyncQueue.LAST_ERROR))
-        assertEquals("PENDING", second.getString(SyncQueue.STATUS))
+        assertEquals("PARKED", second.getString(SyncQueue.STATUS))
         val badRecord = findRecord(ACCOUNTS, bad)!!
         assertTrue(badRecord.getBoolean(SyncTarget.LOCAL))
         assertTrue(badRecord.has(SyncTarget.LAST_ERROR) && !badRecord.isNull(SyncTarget.LAST_ERROR))

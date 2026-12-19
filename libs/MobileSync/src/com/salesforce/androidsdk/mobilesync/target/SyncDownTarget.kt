@@ -27,6 +27,7 @@
 package com.salesforce.androidsdk.mobilesync.target
 
 import com.salesforce.androidsdk.mobilesync.manager.SyncManager
+import com.salesforce.androidsdk.mobilesync.util.SyncState.MergeMode
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget.QueryType.briefcase
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget.QueryType.custom
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget.QueryType.layout
@@ -38,6 +39,7 @@ import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget.QueryType.soql
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget.QueryType.sosl
 import com.salesforce.androidsdk.mobilesync.util.Constants
 import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
+import com.salesforce.androidsdk.smartstore.store.SmartStore
 import com.salesforce.androidsdk.util.JSONObjectHelper
 import org.json.JSONArray
 import org.json.JSONException
@@ -293,6 +295,62 @@ abstract class SyncDownTarget : SyncTarget {
     @Throws(JSONException::class)
     open fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> {
         return getDirtyRecordIds(syncManager, soupName, idFieldName)
+    }
+
+    /**
+     * Save the records of a page according to the merge mode of the sync.
+     *
+     * With [MergeMode.LEAVE_IF_CHANGED] the records to leave alone ([getIdsToSkip]) are read again inside the
+     * same SmartStore transaction that saves the page and drops the queue entries, so an edit made while the
+     * sync down runs (`updateLocal`) is never overwritten: either it committed first and the record and its
+     * queue entries are skipped, or it applies after the save and its entry survives. Parent-children syncs
+     * skip a whole tree when the parent or any child is dirty.
+     * With [MergeMode.OVERWRITE] this is [saveRecordsToLocalStore] unchanged.
+     */
+    @Throws(JSONException::class)
+    open fun saveRecordsToLocalStore(
+        syncManager: SyncManager,
+        soupName: String,
+        records: JSONArray,
+        syncId: Long,
+        mergeMode: MergeMode
+    ) {
+        if (mergeMode != MergeMode.LEAVE_IF_CHANGED) {
+            saveRecordsToLocalStore(syncManager, soupName, records, syncId)
+            return
+        }
+        val smartStore = syncManager.smartStore
+        synchronized(smartStore.database) {
+            try {
+                smartStore.beginTransaction()
+                val idsToSkip = getIdsToSkip(syncManager, soupName)
+                saveRecordsToLocalStore(
+                    syncManager,
+                    soupName,
+                    removeWithIds(syncManager, soupName, records, idsToSkip, idFieldName),
+                    syncId
+                )
+                smartStore.setTransactionSuccessful()
+            } finally {
+                smartStore.endTransaction()
+            }
+        }
+    }
+
+    @Throws(JSONException::class)
+    private fun removeWithIds(syncManager: SyncManager, soupName: String, records: JSONArray, idsToSkip: Set<String>, idField: String): JSONArray {
+        val smartStore = syncManager.smartStore
+        // Dirty rows are recognized by identity (the row the save replaces), unless an override of the hook is the policy of the app
+        val overridden = javaClass.getMethod("getIdsToSkip", SyncManager::class.java, String::class.java).declaringClass != SyncDownTarget::class.java
+        val dirtyRows = if (overridden) emptySet() else dirtyRowIds(syncManager, soupName)
+        val arr = JSONArray()
+        for (i in 0 until records.length()) {
+            val record = records.getJSONObject(i)
+            // The save replaces the row of the soup entry id the record carries: that row's key counts too
+            val rowId = savedRowId(smartStore, soupName, record, idField)
+            if (savedKeys(smartStore, soupName, record, idField).none { it in idsToSkip } && rowId.toString() !in dirtyRows) arr.put(record)
+        }
+        return arr
     }
 
     /**

@@ -31,6 +31,7 @@ import android.text.TextUtils.join
 import com.salesforce.androidsdk.mobilesync.manager.SyncManager
 import com.salesforce.androidsdk.mobilesync.util.Constants
 import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
+import com.salesforce.androidsdk.mobilesync.util.SyncQueue
 import com.salesforce.androidsdk.smartstore.store.QuerySpec
 import com.salesforce.androidsdk.smartstore.store.SmartStore
 import com.salesforce.androidsdk.util.JSONObjectHelper
@@ -193,14 +194,106 @@ abstract class SyncTarget @JvmOverloads constructor(
         idFieldName: String?,
         handleTx: Boolean
     ) {
+        writeToSmartStore(smartStore, soupName, record, idFieldName, handleTx)
+    }
+
+    /**
+     * Cleans and saves a record of a sync down page inside the caller's transaction. Unlike
+     * [cleanAndSaveInSmartStore], a write that SmartStore reports as not done (null result, no exception)
+     * throws, so the transaction rolls back and the sync fails instead of committing with the old record
+     * in place and its queued edits dropped.
+     *
+     * @return the queue key (`Id`) of the record the save replaced, whose queued edits the caller drops: queue entries
+     * are keyed by `Id` whatever the id field of the target, so with another id field it is the `Id` of the row
+     * that held the record before the save (null when there was none), not the value of the id field.
+     */
+    @Throws(JSONException::class)
+    internal fun cleanAndSaveInSmartStoreStrict(
+        smartStore: SmartStore,
+        soupName: String,
+        record: JSONObject,
+        idFieldName: String?
+    ): String? {
+        val queueId = queueIdBeforeSave(smartStore, soupName, record, idFieldName)
+        cleanRecord(record)
+        writeToSmartStore(smartStore, soupName, record, idFieldName, false)
+            ?: throw SmartStore.SmartStoreException("Failed to save record in soup $soupName")
+        // The server record replaced a local one found by its custom key: what depends on the local record follows it
+        val newId = record.optString(Constants.ID)
+        if (queueId != null && isLocalId(queueId) && newId.isNotEmpty() && newId != queueId) {
+            SyncQueue.remapReferences(smartStore, soupName, queueId, newId)
+        }
+        return queueId
+    }
+
+    /**
+     * The keys a save of [record] writes over: its own value of [idField] and the value of the row the save replaces,
+     * found the way the save finds it (the soup entry id the record carries, else the same typed lookup as the upsert on
+     * [idField]), so that a value written differently (`42.0` for a stored `42` in an integer index) is the same row.
+     * Used to leave dirty rows alone.
+     */
+    @Throws(JSONException::class)
+    internal fun savedKeys(smartStore: SmartStore, soupName: String, record: JSONObject, idField: String): List<String> {
+        val keys = ArrayList<String>(2)
+        SmartStore.project(record, idField)?.toString()?.let { keys.add(it) }
+        val rowId = savedRowId(smartStore, soupName, record, idField)
+        if (rowId != -1L) {
+            smartStore.retrieve(soupName, rowId).optJSONObject(0)
+                ?.let { SmartStore.project(it, idField)?.toString() }?.let { keys.add(it) }
+        }
+        return keys
+    }
+
+    /**
+     * The soup entry id of the row a save of [record] replaces (-1 if none): the soup entry id the record carries, else the
+     * row the typed lookup of the upsert on [idField] finds. The identity of the row, not a key string: a dirty row is
+     * recognized by it even when the key of its JSON and the one of its index differ (`42.5` in an integer index is `42`).
+     */
+    @Throws(JSONException::class)
+    internal fun savedRowId(smartStore: SmartStore, soupName: String, record: JSONObject, idField: String): Long {
+        if (record.has(SmartStore.SOUP_ENTRY_ID)) return record.getLong(SmartStore.SOUP_ENTRY_ID)
+        val incoming = SmartStore.project(record, idField) ?: return -1L
+        if (!smartStore.hasSoup(soupName) || !smartStore.hasIndexForPath(soupName, idField)) return -1L
+        return try {
+            smartStore.lookupSoupEntryId(soupName, idField, incoming.toString() + "")
+        } catch (e: SmartStore.SmartStoreException) {
+            -1L
+        }
+    }
+
+    /** Soup entry ids of the dirty rows of [soupName], as [getDirtyRecordIdsSql] of this target defines them */
+    @Throws(JSONException::class)
+    internal fun dirtyRowIds(syncManager: SyncManager, soupName: String): Set<String> =
+        getDirtyRecordIds(syncManager, soupName, SmartStore.SOUP_ENTRY_ID)
+
+    @Throws(JSONException::class)
+    private fun queueIdBeforeSave(smartStore: SmartStore, soupName: String, record: JSONObject, idFieldName: String?): String? {
+        // A record that carries the soup entry id replaces that row: the queue key is the id the row has now
+        // (the incoming Id may differ, e.g. the server id replacing a local one)
         if (record.has(SmartStore.SOUP_ENTRY_ID)) {
+            smartStore.retrieve(soupName, record.getLong(SmartStore.SOUP_ENTRY_ID)).optJSONObject(0)
+                ?.optString(Constants.ID)?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        if (idFieldName == null || idFieldName == Constants.ID) return record.optString(Constants.ID).takeIf { it.isNotEmpty() }
+        val soupEntryId = if (record.has(SmartStore.SOUP_ENTRY_ID)) record.getLong(SmartStore.SOUP_ENTRY_ID)
+        // The value is found along the (dotted) path like SmartStore's upsert does
+        else SmartStore.project(record, idFieldName)?.toString()
+            ?.let { smartStore.lookupSoupEntryId(soupName, idFieldName, it) } ?: -1L
+        if (soupEntryId == -1L) return null
+        return smartStore.retrieve(soupName, soupEntryId).optJSONObject(0)?.optString(Constants.ID)?.takeIf { it.isNotEmpty() }
+    }
+
+    @Throws(JSONException::class)
+    private fun writeToSmartStore(
+        smartStore: SmartStore,
+        soupName: String,
+        record: JSONObject,
+        idFieldName: String?,
+        handleTx: Boolean
+    ): JSONObject? {
+        return if (record.has(SmartStore.SOUP_ENTRY_ID)) {
             // Record came from smartstore
-            smartStore.update(
-                soupName,
-                record,
-                record.getLong(SmartStore.SOUP_ENTRY_ID),
-                handleTx
-            )
+            smartStore.update(soupName, record, record.getLong(SmartStore.SOUP_ENTRY_ID), handleTx)
         } else {
             // Record came from server
             smartStore.upsert(soupName, record, idFieldName, handleTx)
@@ -235,23 +328,27 @@ abstract class SyncTarget @JvmOverloads constructor(
         synchronized(smartStore.database) {
             try {
                 smartStore.beginTransaction()
+                val savedIds = mutableListOf<String>()
                 for (i in 0 until records.length()) {
                     val record = JSONObject(records.getJSONObject(i).toString())
                     addSyncId(record, syncId)
-                    cleanAndSaveInSmartStore(
-                        syncManager.smartStore,
-                        soupName,
-                        record,
-                        idFieldName,
-                        false
-                    )
+                    cleanAndSaveInSmartStoreStrict(smartStore, soupName, record, idFieldName)?.let { savedIds.add(it) }
                 }
+                // The server version wins over the queued edits of the records just saved
+                if (dropsQueueEntriesOnSave) SyncQueue.dropEntries(smartStore, soupName, savedIds)
                 smartStore.setTransactionSuccessful()
             } finally {
                 smartStore.endTransaction()
             }
         }
     }
+
+    /**
+     * True if the records saved by a sync down with this target replace the queued edits of the same
+     * records (see [SyncQueue.dropEntries]). False for the targets that do not save records into app soups.
+     */
+    internal open val dropsQueueEntriesOnSave: Boolean
+        get() = true
 
     @Throws(JSONException::class)
     fun addSyncId(record: JSONObject, syncId: Long) {
@@ -288,7 +385,9 @@ abstract class SyncTarget @JvmOverloads constructor(
     private fun toSortedSet(jsonArray: JSONArray): SortedSet<String> {
         val set: SortedSet<String> = TreeSet()
         for (i in 0 until jsonArray.length()) {
-            set.add(jsonArray.getJSONArray(i).getString(0))
+            // A dirty row may have no value for the key (a record created offline, optional custom key)
+            val row = jsonArray.getJSONArray(i)
+            if (!row.isNull(0)) set.add(row.getString(0))
         }
         return set
     }
