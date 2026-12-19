@@ -288,7 +288,9 @@ abstract class SyncDownTarget : SyncTarget {
 
     /**
      * Return ids of records that should not be written over
-     * during a sync down with merge mode leave-if-changed
+     * during a sync down with merge mode leave-if-changed. An override replaces the default policy (the dirty
+     * records, found by key and by row identity, and for the compound targets the dirty children): the ids it
+     * returns are the only ones skipped, so it should include [getDirtyRecordIds] if dirty records must stay.
      * @return set of ids
      * @throws JSONException
      */

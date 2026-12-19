@@ -164,8 +164,9 @@ open class BriefcaseSyncDownTarget internal constructor(
 
     /**
      * With [MergeMode.LEAVE_IF_CHANGED] each record is checked against the dirty rows of its own object's soup,
-     * by that object's id field (the same soup and id field the record is saved with), and against what an override of [getIdsToSkip]
-     * adds to the default (compared on that id field). Both are read again inside the transaction that saves the page.
+     * by that object's id field (the same soup and id field the record is saved with), (the default policy). An override of [getIdsToSkip]
+     * replaces that default (it is not added to it): only the ids it returns are skipped (compared on that id field).
+     * Either is read again inside the transaction that saves the page.
      */
     @Throws(JSONException::class)
     override fun saveRecordsToLocalStore(

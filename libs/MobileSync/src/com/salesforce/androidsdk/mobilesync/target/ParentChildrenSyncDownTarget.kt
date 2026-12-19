@@ -343,6 +343,7 @@ open class ParentChildrenSyncDownTarget(
     /**
      * With [MergeMode.LEAVE_IF_CHANGED] a tree is also skipped when it contains a child whose own row is dirty, whatever
      * parent that row points to now (a child moved to another parent and not sent yet would be moved back).
+     * An override of [getIdsToSkip] replaces this check: it is the policy of the app and is used as is.
      */
     @Throws(JSONException::class)
     override fun saveRecordsToLocalStore(
@@ -352,7 +353,9 @@ open class ParentChildrenSyncDownTarget(
         syncId: Long,
         mergeMode: MergeMode
     ) {
-        if (mergeMode != MergeMode.LEAVE_IF_CHANGED) {
+        // An override of getIdsToSkip is the policy of the app, used as is (no extra check of the children)
+        val overridden = javaClass.getMethod("getIdsToSkip", SyncManager::class.java, String::class.java).declaringClass != SyncDownTarget::class.java
+        if (mergeMode != MergeMode.LEAVE_IF_CHANGED || overridden) {
             super.saveRecordsToLocalStore(syncManager, soupName, records, syncId, mergeMode)
             return
         }
@@ -362,11 +365,11 @@ open class ParentChildrenSyncDownTarget(
                 smartStore.beginTransaction()
                 val dirtyChildIds = getIdsWithQuery(
                     syncManager,
-                    "SELECT {${childrenInfo.soupName}:${childrenInfo.idFieldName}} FROM {${childrenInfo.soupName}} WHERE {${childrenInfo.soupName}:${SyncTarget.LOCAL}} = 'true'"
+                    "SELECT {${childrenInfo.soupName}:${childrenInfo.idFieldName}} FROM {${childrenInfo.soupName}} WHERE {${childrenInfo.soupName}:${SyncTarget.LOCAL}} IN ('true', 1)"
                 )
                 val dirtyChildRows = getIdsWithQuery(
                     syncManager,
-                    "SELECT {${childrenInfo.soupName}:${SmartStore.SOUP_ENTRY_ID}} FROM {${childrenInfo.soupName}} WHERE {${childrenInfo.soupName}:${SyncTarget.LOCAL}} = 'true'"
+                    "SELECT {${childrenInfo.soupName}:${SmartStore.SOUP_ENTRY_ID}} FROM {${childrenInfo.soupName}} WHERE {${childrenInfo.soupName}:${SyncTarget.LOCAL}} IN ('true', 1)"
                 )
                 val toSave = JSONArray()
                 for (i in 0 until records.length()) {

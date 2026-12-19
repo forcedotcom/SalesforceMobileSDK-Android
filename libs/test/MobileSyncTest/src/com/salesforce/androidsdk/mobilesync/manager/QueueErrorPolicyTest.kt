@@ -482,6 +482,61 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_given404OnRename_whenLaterReparentToLocalAccount_thenRecreateOmitsTheLocalId() {
+        insertCleanRecord(CONTACTS, "003C", "Contact", mapOf("LastName" to "old"))
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("LastName", "renamed"))
+        manager.createLocal(ACCOUNTS, account("local_a"))
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("AccountId", "local_a"))
+        client.nextIds.add("003NEW")
+        client.responder = { if (it.path.endsWith("Contact/003C") && it.method.name == "PATCH") Reply(404, NOT_FOUND) else null }
+
+        runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("LastName", "AccountId"), MergeMode.OVERWRITE))
+
+        val lines = client.requestLines()
+        val post = lines.indexOf("POST Contact")
+        assertTrue(lines.toString(), post >= 0)
+        val body = client.requests[post].getRequestBodyAsJson()
+        assertFalse(body.toString(), body.has("AccountId"))
+    }
+
+    @Test
+    fun test_given404OnRename_whenParkedAccountCachedIn18CharForm_thenRecreateOmitsIt() {
+        insertCleanRecord(ACCOUNTS, "001A00000000001", "Account")
+        insertCleanRecord(CONTACTS, "003C", "Contact", mapOf("LastName" to "old", "AccountId" to "001X"))
+        manager.updateLocal(ACCOUNTS, "001A00000000001", JSONObject().put("Name", "u"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync() // parked
+        client.requests.clear()
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("LastName", "renamed"))
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("AccountId", "001A00000000001AAA"))
+        client.nextIds.add("003NEW")
+        client.responder = { if (it.path.endsWith("Contact/003C") && it.method.name == "PATCH") Reply(404, NOT_FOUND) else null }
+
+        runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("LastName", "AccountId"), MergeMode.OVERWRITE))
+
+        val lines = client.requestLines()
+        val post = lines.indexOf("POST Contact")
+        assertTrue(lines.toString(), post >= 0)
+        assertFalse(client.requests[post].getRequestBodyAsJson().has("AccountId"))
+    }
+
+    @Test
+    fun test_givenParkedUpsertOfLocalRecordDeletedSince_whenLookupWouldFail_thenDeleteDoesNotNeedTheNetwork() {
+        manager.createLocal(ACCOUNTS, account("local_a").put("ExtId__c", "X"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync(QueueSyncUpTarget("ExtId__c")) // the upsert is rejected and parked
+        manager.deleteLocal(ACCOUNTS, "local_a")
+        client.requests.clear()
+        client.responder = { if (it.method == RestMethod.GET) Reply(503, "[]") else null }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(0, client.requests.count { it.method == RestMethod.GET })
+        assertNull(findRecord(ACCOUNTS, "local_a"))
+    }
+
+    @Test
     fun test_given404OnUpdateWithOverwrite_whenFieldClearedOffline_thenRecreateSendsExplicitNull() {
         insertCleanRecord(ACCOUNTS, "001U", "Account", mapOf("Phone" to "123"))
         manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1").put("Phone", JSONObject.NULL))

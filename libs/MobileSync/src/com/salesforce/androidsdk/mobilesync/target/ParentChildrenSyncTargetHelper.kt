@@ -114,7 +114,7 @@ object ParentChildrenSyncTargetHelper {
         parentFieldToSelect: String
     ): String {
         return String.format(
-            "SELECT DISTINCT {%s:%s} FROM {%s} WHERE {%s:%s} = 'true' OR EXISTS (SELECT {%s:%s} FROM {%s} WHERE {%s:%s} = {%s:%s} AND {%s:%s} = 'true')",
+            "SELECT DISTINCT {%s:%s} FROM {%s} WHERE {%s:%s} IN ('true', 1) OR EXISTS (SELECT {%s:%s} FROM {%s} WHERE {%s:%s} = {%s:%s} AND {%s:%s} IN ('true', 1))",
             parentInfo.soupName,
             parentFieldToSelect,
             parentInfo.soupName,
@@ -139,7 +139,7 @@ object ParentChildrenSyncTargetHelper {
         additionalPredicate: String
     ): String {
         return String.format(
-            "SELECT DISTINCT {%s:%s} FROM {%s} WHERE {%s:%s} = 'false' %s AND NOT EXISTS (SELECT {%s:%s} FROM {%s} WHERE {%s:%s} = {%s:%s} AND {%s:%s} = 'true')",
+            "SELECT DISTINCT {%s:%s} FROM {%s} WHERE {%s:%s} = 'false' %s AND NOT EXISTS (SELECT {%s:%s} FROM {%s} WHERE {%s:%s} = {%s:%s} AND {%s:%s} IN ('true', 1))",
             parentInfo.soupName,
             parentFieldToSelect,
             parentInfo.soupName,

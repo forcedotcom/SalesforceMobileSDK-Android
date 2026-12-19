@@ -603,6 +603,51 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenSoupWithUnindexedLocalFlag_whenLeaveIfChangedSaveOfDirtyRecord_thenEditAndEntryKept() {
+        store.registerSoup("nolocal", arrayOf(IndexSpec("Id", SmartStore.Type.string)))
+        store.create("nolocal", JSONObject().put("Id", "001A").put("Name", "name-001A").put("attributes", JSONObject().put("type", "Account"))
+            .put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_CREATED, false).put(SyncTarget.LOCALLY_UPDATED, false).put(SyncTarget.LOCALLY_DELETED, false))
+        manager.updateLocal("nolocal", "001A", JSONObject().put("Name", "local"))
+        val target = SoqlSyncDownTarget("SELECT Id FROM Account")
+
+        target.saveRecordsToLocalStore(manager, "nolocal", JSONArray().put(serverRecord("001A", "server")), 1L, MergeMode.LEAVE_IF_CHANGED)
+
+        val row = store.query(QuerySpec.buildExactQuerySpec("nolocal", "Id", "001A", null, null, 10), 0).getJSONObject(0)
+        assertEquals("local", row.getString("Name"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenParentChildrenSubclassOverridingGetIdsToSkip_whenDirtyChildAndLeaveIfChanged_thenOverrideUsedAsIs() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        store.create(
+            CONTACTS,
+            JSONObject().put("Id", "003C").put("Name", "name-003C").put("AccountId", "001A").put("attributes", JSONObject().put("type", "Contact"))
+                .put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_CREATED, false)
+                .put(SyncTarget.LOCALLY_UPDATED, false).put(SyncTarget.LOCALLY_DELETED, false)
+        )
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("Name", "local-c"))
+        val target = object : ParentChildrenSyncDownTarget(
+            ParentInfo("Account", ACCOUNTS),
+            listOf("Id", "Name"),
+            "",
+            ChildrenInfo("Contact", "Contacts", CONTACTS, "AccountId"),
+            listOf("Id", "Name"),
+            ParentChildrenSyncTargetHelper.RelationshipType.LOOKUP
+        ) {
+            override fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> = emptySet()
+        }
+
+        target.saveRecordsToLocalStore(
+            manager, ACCOUNTS,
+            JSONArray().put(serverRecord("001A", "server-a").put("Contacts", JSONArray().put(serverRecord("003C", "server-c", "Contact")))),
+            1L, MergeMode.LEAVE_IF_CHANGED
+        )
+
+        assertEquals("server-a", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
+    }
+
+    @Test
     fun test_givenLocalIdUsedInTwoSoups_whenCustomKeySaveReplacesOneRow_thenReferencesNotRemapped() {
         for (soup in listOf("ext", "ext2")) {
             store.registerSoup(

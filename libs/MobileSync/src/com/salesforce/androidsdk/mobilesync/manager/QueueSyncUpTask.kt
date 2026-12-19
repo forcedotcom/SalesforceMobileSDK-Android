@@ -144,7 +144,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             if (entry != null) applyLaterBlocks(target, entry.optLong(SyncQueue.SEQUENCE))
             if (entry != null && staleUpserts.isNotEmpty()) refreshDeferredDestinations(target, entry)
             if (entry != null && entryId in parkedUpserts && entry.optString(SyncQueue.STATUS) == SyncQueue.Status.PARKED.name) {
-                if (remaining > 0) {
+                if (remaining > 0 && needsDestination(entry)) {
                     // Tracked like a deferred upsert: a later write may move its external id to another record
                     deferredUpserts.add(entryId to entry)
                     blockDestination(target, entryId, entry, counted = false)
@@ -279,6 +279,22 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     }
 
     /**
+     * False for a parked upsert whose record was never created on the server and is deleted locally since: nothing
+     * can land anywhere, and the delete (replayed without any request) must not depend on the network. Unless the server
+     * accepted an upsert of it that could not be resolved (the record may exist there).
+     */
+    private fun needsDestination(entry: JSONObject): Boolean {
+        val soupName = entry.optString(SyncQueue.SOUP_NAME)
+        val recordId = mapId(soupName, entry.optString(SyncQueue.RECORD_ID))
+        if (entry.optString(SyncQueue.KIND) != SyncQueue.Kind.CREATE.name || !SyncTarget.isLocalId(recordId)) return true
+        if (hasAcceptedUnresolvedCreate(soupName, recordId)) return true
+        return SyncQueue.findEntriesReferencing(store, recordId).none {
+            it.optString(SyncQueue.SOUP_NAME) == soupName && it.optString(SyncQueue.RECORD_ID) == recordId &&
+                it.optString(SyncQueue.KIND) == SyncQueue.Kind.DELETE.name
+        }
+    }
+
+    /**
      * Blocks what depends on an entry parked by an earlier run ([later] entries follow it, the destination of
      * a parked upsert CREATE is only looked up when there is any).
      */
@@ -286,7 +302,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     private fun blockParked(target: QueueSyncUpTarget, entry: JSONObject, later: Int) {
         val soupName = entry.optString(SyncQueue.SOUP_NAME)
         block(target, soupName, mapId(soupName, entry.optString(SyncQueue.RECORD_ID)), entry)
-        if (later > 0) {
+        if (later > 0 && needsDestination(entry)) {
             val entryId = entry.getLong(SmartStore.SOUP_ENTRY_ID)
             if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name && target.entryUpsertExternalId(entry) != null) {
                 deferredUpserts.add(entryId to entry)
@@ -501,13 +517,15 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val body = HashMap<String, Any>()
         // A reference to a record that has a parked entry is not sent: the edit that set it (queued later, and a
         // dependant of the parked entry) would otherwise be applied early, bypassing the park
-        val parkedRecordIds = SyncQueue.parkedEntries(store).map { it.optString(SyncQueue.RECORD_ID) }.toSet()
+        val parkedRecordIds = SyncQueue.parkedEntries(store).map { orderKey(it.optString(SyncQueue.RECORD_ID)) }.toSet()
         for (field in fieldlist) {
             // Never sent: the id, the attributes, the sync bookkeeping fields and the SmartStore fields
             if (field == target.idFieldName || field == Constants.ID || field == Constants.ATTRIBUTES ||
                 field.startsWith("__") || field.startsWith("_soup") || !record.has(field)
             ) continue
-            if ((record.opt(field) as? String)?.let { it in parkedRecordIds } == true) continue
+            // Nor a local id (a record not created yet: the edit that points to it waits for it, as in a normal replay), nor
+            // an id in its 15 or 18 character form that is the one of a parked record
+            if ((record.opt(field) as? String)?.let { SyncTarget.isLocalId(it) || orderKey(it) in parkedRecordIds } == true) continue
             // A cleared field (JSON null) is sent as null, like any CREATE or PATCH does: the server must not apply its default
             body[field] = record.get(field)
         }
