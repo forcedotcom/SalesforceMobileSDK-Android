@@ -745,6 +745,44 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_given404OnUpdateWithOverwrite_whenExternalIdClearedOffline_thenRecreateSendsExplicitNullExternalId() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account", mapOf("ExtId__c" to "x1"))
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1").put("ExtId__c", JSONObject.NULL))
+        client.nextIds.add("001NEW")
+        client.responder = { if (it.method == RestMethod.PATCH) Reply(404, NOT_FOUND) else null }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"), SyncOptions.optionsForSyncUp(listOf("Name", "ExtId__c"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        val body = client.requests.first { it.method == RestMethod.POST }.getRequestBodyAsJson()
+        // The cleared external id is sent as null, not left out
+        assertTrue(body.toString(), body.has("ExtId__c") && body.isNull("ExtId__c"))
+    }
+
+    @Test
+    fun test_given404OnUpdate_whenDestinationLookupOfAnUpsertInconclusiveAndBodyHasServerId_thenParkedNotRecreated() {
+        insertCleanRecord(CONTACTS, "003C", "Contact")
+        manager.createLocal(ACCOUNTS, account("local_n").put("ExtId__c", "ext-1")) // rejected, its destination lookup is inconclusive
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("LastName", "c1").put("AccountId", "001000000000OTH"))
+        client.responder = {
+            when {
+                it.method == RestMethod.GET -> Reply(300, REJECTED)
+                it.path.endsWith("ExtId__c/ext-1") -> Reply(400, REJECTED)
+                it.path.endsWith("Contact/003C") -> Reply(404, NOT_FOUND)
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"), SyncOptions.optionsForSyncUp(listOf("LastName", "AccountId"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // The server id may be the record the rejected upsert lands on: not safe to re-create with it
+        assertEquals(client.requestLines().toString(), 0, client.requestLines().count { it.startsWith("POST") })
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+        assertTrue(queueEntries().toString(), queueEntries().getJSONObject(1).getString(SyncQueue.LAST_ERROR).contains("404 on update: not re-created"))
+    }
+
+    @Test
     fun test_given404OnUpdateWithOverwrite_whenStopRequestedDuringUpdate_thenNoRecreateAndSyncStopped() {
         insertCleanRecord(ACCOUNTS, "001U", "Account")
         manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
