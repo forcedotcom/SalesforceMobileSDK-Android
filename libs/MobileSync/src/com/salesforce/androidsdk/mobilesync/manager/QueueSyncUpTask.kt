@@ -651,8 +651,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             when (kind) {
                 SyncQueue.Kind.CREATE -> {
                     if (serverId.isNullOrBlank()) throw MobileSyncException("No id returned for $recordId")
-                    idMap[soupName to recordId] = serverId
-                    refMap[recordId] = serverId
+                    idMap[soupName to orderKey(recordId)] = serverId
+                    refMap[orderKey(recordId)] = serverId
                     // Rewrite the entries first: the check below must see them under the server id
                     rewritePendingEntries(target, soupName, recordId, serverId)
                     if (record != null) {
@@ -1011,10 +1011,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     }
 
     /** Safety net: maps the id of a record created (or re-created) earlier in this run, unknown ids are kept */
-    private fun mapId(soupName: String, id: String): String = idMap[soupName to id] ?: id
+    private fun mapId(soupName: String, id: String): String = idMap[soupName to orderKey(id)] ?: id
 
     /** Same for a reference to a record, whatever its soup */
-    private fun mapRef(id: String): String = refMap[id] ?: id
+    private fun mapRef(id: String): String = refMap[orderKey(id)] ?: id
 
     @Throws(JSONException::class)
     private fun mapChanges(changes: JSONObject, externalIdField: String? = null): JSONObject {

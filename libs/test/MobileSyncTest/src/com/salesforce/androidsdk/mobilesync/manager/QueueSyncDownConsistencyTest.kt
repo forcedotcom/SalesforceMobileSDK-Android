@@ -1307,6 +1307,92 @@ class QueueSyncDownConsistencyTest {
         return waitTerminal(callbacks, sync.id)
     }
 
+    // region round 21
+
+    private fun keyed(soup: String) {
+        registerSoupWith(soup, IndexSpec("ExtId__c", SmartStore.Type.string))
+        cleanRow(soup, "001A") { put("ExtId__c", "A") }
+        cleanRow(soup, "001B") { put("ExtId__c", "B") }
+    }
+
+    private fun extTarget() = SoqlSyncDownTarget("ExtId__c", "LastModifiedDate", "SELECT ExtId__c FROM Account")
+
+    private fun movedKey(soup: String, rowB: Long? = null) = JSONObject().put("Id", "001B").put("ExtId__c", "A").put("Name", "server")
+        .put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Account"))
+        .also { if (rowB != null) it.put(SmartStore.SOUP_ENTRY_ID, rowB) }
+
+    private fun rowsWithKey(soup: String, key: String) = store.query(QuerySpec.buildExactQuerySpec(soup, "ExtId__c", key, null, null, 10), 0)
+
+    @Test
+    fun test_givenIntegerIndexedLocalFlag_whenLeaveIfChangedSaveOfEditedRecord_thenEditAndEntryKept() {
+        store.registerSoup("intlocal", arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.integer)))
+        cleanRow("intlocal", "001A") {}
+        manager.updateLocal("intlocal", "001A", JSONObject().put("Name", "local"))
+
+        SoqlSyncDownTarget("SELECT Id FROM Account").saveRecordsToLocalStore(manager, "intlocal", JSONArray().put(serverRecord("001A", "server")), 1L, MergeMode.LEAVE_IF_CHANGED)
+
+        assertEquals("local", findRecord("intlocal", "001A")!!.getString("Name"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenCleanKeyHolderReferencedByQueuedContact_whenKeyMovesToOtherRow_thenKeyMovedAndRecordSaved() {
+        keyed("ext3")
+        insertCleanRecord(CONTACTS, "003C")
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("AccountId", "001A"))
+
+        extTarget().saveRecordsToLocalStore(manager, "ext3", JSONArray().put(movedKey("ext3")), 1L)
+
+        val rows = rowsWithKey("ext3", "A")
+        assertEquals(1, rows.length())
+        assertEquals("001B", rows.getJSONObject(0).getString("Id"))
+        assertEquals("server", rows.getJSONObject(0).getString("Name"))
+    }
+
+    @Test
+    fun test_givenPayloadCarriesOwnSoupEntryIdAndKeyHeldByCleanRow_whenOverwriteSave_thenNoDuplicateKey() {
+        keyed("ext3")
+        val rowB = store.query(QuerySpec.buildExactQuerySpec("ext3", "Id", "001B", null, null, 10), 0).getJSONObject(0).getLong(SmartStore.SOUP_ENTRY_ID)
+
+        extTarget().saveRecordsToLocalStore(manager, "ext3", JSONArray().put(movedKey("ext3", rowB)), 1L)
+
+        val rows = rowsWithKey("ext3", "A")
+        assertEquals(1, rows.length())
+        assertEquals("001B", rows.getJSONObject(0).getString("Id"))
+    }
+
+    @Test
+    fun test_givenPayloadCarriesOwnSoupEntryIdAndKeyHeldByDirtyRow_whenOverwriteSave_thenRecordSkipped() {
+        keyed("ext3")
+        manager.updateLocal("ext3", "001A", JSONObject().put("Name", "local-a"))
+        val rowB = store.query(QuerySpec.buildExactQuerySpec("ext3", "Id", "001B", null, null, 10), 0).getJSONObject(0).getLong(SmartStore.SOUP_ENTRY_ID)
+
+        extTarget().saveRecordsToLocalStore(manager, "ext3", JSONArray().put(movedKey("ext3", rowB)), 1L)
+
+        assertEquals("001A", rowsWithKey("ext3", "A").getJSONObject(0).getString("Id"))
+        assertEquals(1, rowsWithKey("ext3", "A").length())
+        assertEquals("B", findRecord("ext3", "001B")!!.getString("ExtId__c"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenRecordSkippedForDirtyKeyHolder_whenSyncDown_thenMaxTimeStampStaysBelowIt() {
+        keyed("ext3")
+        manager.updateLocal("ext3", "001A", JSONObject().put("Name", "local-a"))
+        serve(movedKey("ext3"))
+        val sync = manager.createSyncDown(extTarget(), SyncOptions.optionsForSyncDown(MergeMode.OVERWRITE), "ext3", null)
+        val callbacks = SyncUpdateCallbackQueue(sync.id)
+        manager.runSync(sync, callbacks)
+
+        val result = waitTerminal(callbacks, sync.id)
+
+        assertEquals(SyncState.Status.DONE, result.status)
+        val stamp = com.salesforce.androidsdk.mobilesync.util.Constants.TIMESTAMP_FORMAT.parse("2026-01-01T00:00:00.000+0000")!!.time
+        assertTrue("maxTimeStamp ${result.maxTimeStamp}", result.maxTimeStamp < stamp)
+    }
+
+    // endregion
+
     private fun serve(vararg records: JSONObject) {
         val page = JSONObject().put("totalSize", records.size).put("done", true).put("records", JSONArray(records.toList()))
         client.responder = { if (it.method.name == "GET") Reply(200, page.toString()) else null }

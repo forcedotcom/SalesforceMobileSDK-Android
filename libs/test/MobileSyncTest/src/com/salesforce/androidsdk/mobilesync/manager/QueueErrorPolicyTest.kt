@@ -418,6 +418,23 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_given404OnUpdateOfEighteenCharId_whenLaterContactReferencesItByFifteenChars_thenRecreateRewritesTheReference() {
+        insertCleanRecord(ACCOUNTS, "001U00000000001AAA", "Account", mapOf("Phone" to "123"))
+        manager.updateLocal(ACCOUNTS, "001U00000000001AAA", JSONObject().put("Name", "u1"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "001U00000000001"))
+        client.nextIds.add("001NEW")
+        client.responder = { if (it.path.endsWith("Account/001U00000000001AAA") && it.method.name == "PATCH") Reply(404, NOT_FOUND) else null }
+
+        val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name", "Phone"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        val lines = client.requestLines()
+        val post = lines.indexOf("POST Contact")
+        assertTrue(lines.toString(), post >= 0)
+        assertEquals("001NEW", client.requests[post].getRequestBodyAsJson().getString("AccountId"))
+    }
+
+    @Test
     fun test_givenUpdateInFlight_whenReferenceRemappedMeanwhileAndTransientError_thenRemapKept() {
         insertCleanRecord(ACCOUNTS, "001A", "Account")
         manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "u").put("ParentId", "local_a"))

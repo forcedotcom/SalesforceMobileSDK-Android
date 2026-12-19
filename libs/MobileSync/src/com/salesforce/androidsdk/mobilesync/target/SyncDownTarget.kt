@@ -243,6 +243,20 @@ abstract class SyncDownTarget : SyncTarget {
     }
 
     /**
+     * The earliest modification time stamp of the records a save skipped because another row with local changes holds their
+     * unique key (`Long.MAX_VALUE` if none). The max time stamp of the sync must stay below it, or once the local change is
+     * synced up the next re-sync would not fetch the skipped record again.
+     */
+    @Volatile
+    internal var heldBackTimeStamp: Long = Long.MAX_VALUE
+
+    override fun recordSkipped(record: JSONObject) {
+        val timeStamp = getLatestModificationTimeStamp(JSONArray().put(record), modificationDateFieldName)
+        // Without a readable time stamp nothing can be held back: the record is refetched only by a full sync
+        if (timeStamp > 0) heldBackTimeStamp = minOf(heldBackTimeStamp, timeStamp)
+    }
+
+    /**
      * When sync down fetches records from older to newer, the maxTimeStamp for the sync
      * can be updated throughout the sync, and as a result running a paused (or killed) sync
      * does not refetch all records.
