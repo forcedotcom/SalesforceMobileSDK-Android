@@ -169,47 +169,32 @@ open class BriefcaseSyncDownTarget internal constructor(
      * Either is read again inside the transaction that saves the page.
      */
     @Throws(JSONException::class)
-    override fun saveRecordsToLocalStore(
-        syncManager: SyncManager, soupName: String, records: JSONArray,
-        syncId: Long, mergeMode: MergeMode
-    ) {
-        if (mergeMode != MergeMode.LEAVE_IF_CHANGED) {
-            saveRecordsToLocalStore(syncManager, soupName, records, syncId)
-            return
-        }
+    override fun recordsToSave(syncManager: SyncManager, soupName: String, records: JSONArray): JSONArray {
         val smartStore = syncManager.smartStore
-        synchronized(smartStore.database) {
-            try {
-                smartStore.beginTransaction()
-                // An override of the hook is the policy of the app, used as is. Without one, the per-object check below
-                // is the precise one for the dirty records (the default hook mixes up the soups)
-                val overridden = hasIdsToSkipOverride()
-                val idsToSkip = if (overridden) idsToSkipOfSync ?: getIdsToSkip(syncManager, soupName) else emptySet()
-                val dirtyBySoup = HashMap<Pair<String, String>, Set<String>>()
-                val dirtyRowsBySoup = HashMap<String, Set<String>>()
-                val toSave = JSONArray()
-                for (i in 0 until records.length()) {
-                    val record = records.getJSONObject(i)
-                    if (overridden) {
-                        val id = JSONObjectHelper.optString(record, idFieldName)
-                        if (id == null || id !in idsToSkip) toSave.put(record)
-                        continue
-                    }
-                    val info = getMatchingBriefcaseInfo(record)
-                    val ids = info?.let { savedKeys(smartStore, it.soupName, record, it.idFieldName) }.orEmpty()
-                    val dirty = info?.let {
-                        dirtyBySoup.getOrPut(it.soupName to it.idFieldName) { getDirtyRecordIds(syncManager, it.soupName, it.idFieldName) }
-                    }
-                    val rowId = info?.let { savedRowId(smartStore, it.soupName, record, it.idFieldName) } ?: -1L
-                    val dirtyRows = info?.let { dirtyRowsBySoup.getOrPut(it.soupName) { dirtyRowIds(syncManager, it.soupName) } }
-                    if (ids.none { dirty?.contains(it) == true } && dirtyRows?.contains(rowId.toString()) != true) toSave.put(record)
-                }
-                saveRecordsToLocalStore(syncManager, soupName, toSave, syncId)
-                smartStore.setTransactionSuccessful()
-            } finally {
-                smartStore.endTransaction()
+        // An override of the hook is the policy of the app, used as is. Without one, the per-object check below
+        // is the precise one for the dirty records (the default hook mixes up the soups)
+        val overridden = hasIdsToSkipOverride()
+        val idsToSkip = if (overridden) idsToSkipOfSync ?: getIdsToSkip(syncManager, soupName) else emptySet()
+        val dirtyBySoup = HashMap<Pair<String, String>, Set<String>>()
+        val dirtyRowsBySoup = HashMap<String, Set<String>>()
+        val toSave = JSONArray()
+        for (i in 0 until records.length()) {
+            val record = records.getJSONObject(i)
+            if (overridden) {
+                val id = JSONObjectHelper.optString(record, idFieldName)
+                if (id == null || id !in idsToSkip) toSave.put(record)
+                continue
             }
+            val info = getMatchingBriefcaseInfo(record)
+            val ids = info?.let { savedKeys(smartStore, it.soupName, record, it.idFieldName) }.orEmpty()
+            val dirty = info?.let {
+                dirtyBySoup.getOrPut(it.soupName to it.idFieldName) { getDirtyRecordIds(syncManager, it.soupName, it.idFieldName) }
+            }
+            val rowId = info?.let { savedRowId(smartStore, it.soupName, record, it.idFieldName) } ?: -1L
+            val dirtyRows = info?.let { dirtyRowsBySoup.getOrPut(it.soupName) { dirtyRowIds(syncManager, it.soupName) } }
+            if (ids.none { dirty?.contains(it) == true } && dirtyRows?.contains(rowId.toString()) != true) toSave.put(record)
         }
+        return toSave
     }
 
     @Throws(JSONException::class)

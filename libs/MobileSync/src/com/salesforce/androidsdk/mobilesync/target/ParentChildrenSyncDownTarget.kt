@@ -346,48 +346,30 @@ open class ParentChildrenSyncDownTarget(
      * An override of [getIdsToSkip] replaces this check: it is the policy of the app and is used as is.
      */
     @Throws(JSONException::class)
-    override fun saveRecordsToLocalStore(
-        syncManager: SyncManager,
-        soupName: String,
-        records: JSONArray,
-        syncId: Long,
-        mergeMode: MergeMode
-    ) {
+    override fun recordsToSave(syncManager: SyncManager, soupName: String, records: JSONArray): JSONArray {
         // An override of getIdsToSkip is the policy of the app, used as is (no extra check of the children)
-        val overridden = hasIdsToSkipOverride()
-        if (mergeMode != MergeMode.LEAVE_IF_CHANGED || overridden) {
-            super.saveRecordsToLocalStore(syncManager, soupName, records, syncId, mergeMode)
-            return
-        }
+        if (hasIdsToSkipOverride()) return super.recordsToSave(syncManager, soupName, records)
         val smartStore = syncManager.smartStore
-        synchronized(smartStore.database) {
-            try {
-                smartStore.beginTransaction()
-                val dirtyChildIds = getIdsWithQuery(
-                    syncManager,
-                    "SELECT {${childrenInfo.soupName}:${childrenInfo.idFieldName}} FROM {${childrenInfo.soupName}} WHERE {${childrenInfo.soupName}:${SyncTarget.LOCAL}} IN ('true', 1)"
-                )
-                val dirtyChildRows = getIdsWithQuery(
-                    syncManager,
-                    "SELECT {${childrenInfo.soupName}:${SmartStore.SOUP_ENTRY_ID}} FROM {${childrenInfo.soupName}} WHERE {${childrenInfo.soupName}:${SyncTarget.LOCAL}} IN ('true', 1)"
-                )
-                val toSave = JSONArray()
-                for (i in 0 until records.length()) {
-                    val tree = records.getJSONObject(i)
-                    val children = tree.optJSONArray(childrenInfo.sobjectTypePlural)
-                    val hasDirtyChild = (0 until (children?.length() ?: 0)).any {
-                        val child = children!!.getJSONObject(it)
-                        savedKeys(smartStore, childrenInfo.soupName, child, childrenInfo.idFieldName).any { key -> key in dirtyChildIds } ||
-                            savedRowId(smartStore, childrenInfo.soupName, child, childrenInfo.idFieldName).toString() in dirtyChildRows
-                    }
-                    if (!hasDirtyChild) toSave.put(tree)
-                }
-                super.saveRecordsToLocalStore(syncManager, soupName, toSave, syncId, mergeMode)
-                smartStore.setTransactionSuccessful()
-            } finally {
-                smartStore.endTransaction()
+        val dirtyChildIds = getIdsWithQuery(
+            syncManager,
+            "SELECT {${childrenInfo.soupName}:${childrenInfo.idFieldName}} FROM {${childrenInfo.soupName}} WHERE {${childrenInfo.soupName}:${SyncTarget.LOCAL}} IN ('true', 1)"
+        )
+        val dirtyChildRows = getIdsWithQuery(
+            syncManager,
+            "SELECT {${childrenInfo.soupName}:${SmartStore.SOUP_ENTRY_ID}} FROM {${childrenInfo.soupName}} WHERE {${childrenInfo.soupName}:${SyncTarget.LOCAL}} IN ('true', 1)"
+        )
+        val toSave = JSONArray()
+        for (i in 0 until records.length()) {
+            val tree = records.getJSONObject(i)
+            val children = tree.optJSONArray(childrenInfo.sobjectTypePlural)
+            val hasDirtyChild = (0 until (children?.length() ?: 0)).any {
+                val child = children!!.getJSONObject(it)
+                savedKeys(smartStore, childrenInfo.soupName, child, childrenInfo.idFieldName).any { key -> key in dirtyChildIds } ||
+                    savedRowId(smartStore, childrenInfo.soupName, child, childrenInfo.idFieldName).toString() in dirtyChildRows
             }
+            if (!hasDirtyChild) toSave.put(tree)
         }
+        return super.recordsToSave(syncManager, soupName, toSave)
     }
 
     @Throws(JSONException::class)

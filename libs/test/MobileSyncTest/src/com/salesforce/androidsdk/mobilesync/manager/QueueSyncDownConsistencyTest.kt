@@ -1055,6 +1055,40 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenFourArgumentSaverThatSavesFromAnotherThreadAndWaits_whenSyncDownLeaveIfChanged_thenNoDeadlock() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        servePages(listOf(serverRecord("001A", "server-a")), emptyList()) {}
+        val target = object : SoqlSyncDownTarget("SELECT Id, Name FROM Account") {
+            override fun saveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: JSONArray, syncId: Long) {
+                // An app's saver may hand the save to a worker and wait for it (nothing may hold the store lock meanwhile)
+                var error: Throwable? = null
+                val worker = Thread {
+                    try {
+                        super.saveRecordsToLocalStore(syncManager, soupName, records, syncId)
+                    } catch (e: Throwable) {
+                        error = e
+                    }
+                }
+                worker.start()
+                worker.join(15000)
+                assertFalse("the saver deadlocked", worker.isAlive)
+                error?.let { throw it }
+            }
+        }
+        client.responder = {
+            if (it.method.name != "GET") null
+            else Reply(200, JSONObject().put("totalSize", 1).put("done", true).put("records", JSONArray(listOf(serverRecord("001A", "server-a")))).toString())
+        }
+        val options = SyncOptions.optionsForSyncDown(MergeMode.LEAVE_IF_CHANGED)
+        val saved = manager.createSyncDown(target, options, ACCOUNTS, null)
+        val sync = SyncState(saved.id, SyncState.Type.syncDown, null, target, options, ACCOUNTS)
+        SyncDownTask(manager, sync, null).run()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals("server-a", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
+    }
+
+    @Test
     fun test_givenOverrideReturningDirtyIds_whenRecordEditedDuringFirstFetch_thenHookReadAfterFetchAndEditKept() {
         insertCleanRecord(ACCOUNTS, "001A")
         client.responder = {
