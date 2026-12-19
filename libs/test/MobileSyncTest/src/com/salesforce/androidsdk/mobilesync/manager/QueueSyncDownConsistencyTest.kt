@@ -1055,6 +1055,31 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenOverrideReturningDirtyIds_whenRecordEditedDuringFirstFetch_thenHookReadAfterFetchAndEditKept() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        client.responder = {
+            if (it.method.name != "GET") null
+            else {
+                // The app edits the record while the first fetch is in flight
+                manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "local-a"))
+                Reply(200, JSONObject().put("totalSize", 1).put("done", true).put("records", JSONArray(listOf(serverRecord("001A", "server-a")))).toString())
+            }
+        }
+        // The hook answers with the dirty ids as of the time it is called (dev141 calls it after the first fetch)
+        val target = object : SoqlSyncDownTarget("SELECT Id, Name FROM Account") {
+            override fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> = super.getIdsToSkip(syncManager, soupName)
+        }
+        val options = SyncOptions.optionsForSyncDown(MergeMode.LEAVE_IF_CHANGED)
+        val saved = manager.createSyncDown(target, options, ACCOUNTS, null)
+        val sync = SyncState(saved.id, SyncState.Type.syncDown, null, target, options, ACCOUNTS)
+        SyncDownTask(manager, sync, null).run()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals("local-a", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
     fun test_givenOverrideOfGetIdsToSkip_whenRecordEditedAfterStartBeforeItsPageSaved_thenEditOverwrittenLikeDev141() {
         insertCleanRecord(ACCOUNTS, "001A")
         insertCleanRecord(ACCOUNTS, "001B")
