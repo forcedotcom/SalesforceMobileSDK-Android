@@ -246,7 +246,8 @@ class AppAttestationControlTokenTests {
      * This is for test purposes only and not intended for production use.
      */
     @Test fun test_givenRecordingCallbacks_whenTokenSucceeds_thenActualStagesAndResultAreDelivered() {
-        tokenRequest()
+        val token = tokenRequest()
+        assertEquals("owner-a", token.credentialsIdentifier)
         val operation = controller.operations.single()
         assertNotNull(requests.single().url.queryParameter("attestation"))
         assertTrue(operation.events.containsAll(listOf(GENERATION_STARTED, CHALLENGE_REQUESTED, INTEGRITY_TOKEN_REQUESTED, ATTESTATION_CREATED)))
@@ -637,6 +638,28 @@ class AppAttestationControlTokenTests {
         assertEquals(1, controller.operations.single().finishes)
         assertNull(controller.operations.single().result)
         assertNull(appAttestationTestCurrentOperation())
+    }
+
+    /**
+     * Verifies a local missing-bound-key DPoP failure produces no parsed OAuth
+     * outcome, sends no HTTP request and still finalizes test observation.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenMissingDpopKey_whenTokenAborts_thenNoParsedOAuthOutcomeIsReported() {
+        mockkObject(DPoPKeyManager)
+        every { aliasForCredentialsIdentifier(any()) } returns "synthetic-alias"
+        every { loadKeyPair("synthetic-alias") } returns null
+        every { generateOrLoadKeyPair(any()) } throws AssertionError("Refresh must not create a replacement key")
+        val failure = assertThrows(OAuthFailedException::class.java) {
+            tokenRequest(tokenType = "DPoP")
+        }
+        assertEquals("invalid_grant", failure.tokenErrorResponse.error)
+        assertNull(controller.operations.single().result)
+        assertEquals(1, controller.operations.single().finishes)
+        assertTrue(requests.isEmpty())
+        verify(exactly = 1) { loadKeyPair("synthetic-alias") }
+        verify(exactly = 0) { generateOrLoadKeyPair(any()) }
     }
 
     /**

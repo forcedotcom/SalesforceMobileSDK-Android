@@ -831,6 +831,20 @@ public class OAuth2 {
                 isRefreshTokenGrant(formBodyBuilder));
     }
 
+    /**
+     * Returns the last value for {@code name} in an OAuth token request form,
+     * or null when the form omits that parameter.
+     */
+    @Nullable
+    static String getTokenRequestParameter(FormBody body, String name) {
+        for (int index = body.size() - 1; index >= 0; index--) {
+            if (name.equals(body.name(index))) {
+                return body.value(index);
+            }
+        }
+        return null;
+    }
+
     private static boolean isRefreshTokenGrant(FormBody.Builder formBodyBuilder) {
         final FormBody formBody = formBodyBuilder.build();
         for (int index = 0; index < formBody.size(); index++) {
@@ -1014,6 +1028,24 @@ public class OAuth2 {
         }
 
         return response;
+    }
+
+    /**
+     * Parses an OAuth token response, assigning its credentials identifier on
+     * success or throwing an OAuthFailedException for an error response.
+     */
+    @NonNull
+    @WorkerThread
+    static TokenEndpointResponse parseTokenEndpointResponse(Response response,
+                                                          @Nullable String credentialsIdentifier)
+            throws OAuthFailedException {
+        if (response.isSuccessful()) {
+            final TokenEndpointResponse tokenResponse = new TokenEndpointResponse(response);
+            tokenResponse.credentialsIdentifier = credentialsIdentifier;
+            return tokenResponse;
+        } else {
+            throw new OAuthFailedException(new TokenErrorResponse(response), response.code());
+        }
     }
 
     private static OAuthFailedException missingBoundDPoPKeyException() {

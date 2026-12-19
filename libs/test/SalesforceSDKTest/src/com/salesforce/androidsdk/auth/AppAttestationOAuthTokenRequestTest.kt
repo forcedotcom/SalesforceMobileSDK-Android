@@ -31,6 +31,7 @@ import com.salesforce.androidsdk.app.SalesforceSDKManager
 import com.salesforce.androidsdk.auth.AppAttestationContext.captureAppAttestationTransaction
 import com.salesforce.androidsdk.auth.AppAttestationContext.withAppAttestationTransaction
 import com.salesforce.androidsdk.auth.OAuth2.OAuthFailedException
+import com.salesforce.androidsdk.auth.OAuth2.getTokenRequestParameter
 import com.salesforce.androidsdk.auth.OAuth2.makeTokenEndpointRequest
 import com.salesforce.androidsdk.auth.OAuth2.swapJWTForTokens
 import io.mockk.every
@@ -85,7 +86,14 @@ class AppAttestationOAuthTokenRequestTest {
     private lateinit var manager: SalesforceSDKManager
 
     /**
-     * HTTP access returning a parsed OAuth error without opening a socket.
+     * Whether controlled OAuth transport returns a successful Token response.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private var successfulTokenResponse = false
+
+    /**
+     * HTTP access returning controlled OAuth responses without a socket.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -109,9 +117,15 @@ class AppAttestationOAuthTokenRequestTest {
         }
         val transport = OkHttpClient.Builder().addInterceptor { chain ->
             requests += chain.request()
-            Builder().request(chain.request()).protocol(HTTP_1_1).code(400)
-                .message("Controlled OAuth error")
-                .body("""{"error":"invalid_grant","error_description":"synthetic"}""".toResponseBody())
+            val body = if (successfulTokenResponse) {
+                """{"access_token":"synthetic-access","instance_url":"https://token.example","id":"https://token.example/id/org/user"}"""
+            } else {
+                """{"error":"invalid_grant","error_description":"synthetic"}"""
+            }
+            Builder().request(chain.request()).protocol(HTTP_1_1)
+                .code(if (successfulTokenResponse) 200 else 400)
+                .message("Controlled OAuth response")
+                .body(body.toResponseBody())
                 .build()
         }.build()
         http = object : HttpAccess(null, null) {
@@ -132,6 +146,45 @@ class AppAttestationOAuthTokenRequestTest {
      * This is for test purposes only and not intended for production use.
      */
     @After fun tearDown() { unmockkAll() }
+
+    /**
+     * Verifies OAuth parameter lookup preserves the last duplicate value,
+     * including an empty value, and returns null for an absent parameter.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenRepeatedAndMissingFormFields_whenRead_thenLastValuesArePreserved() {
+        val body = FormBody.Builder()
+            .add("grant_type", "authorization_code")
+            .add("client_id", "first-client")
+            .add("grant_type", "refresh_token")
+            .add("client_id", "")
+            .build()
+        assertEquals("refresh_token", getTokenRequestParameter(body, "grant_type"))
+        assertEquals("", getTokenRequestParameter(body, "client_id"))
+        assertNull(getTokenRequestParameter(body, "scope"))
+        assertEquals(4, body.size)
+    }
+
+    /**
+     * Verifies successful ordinary OAuth preserves the parsed Token and its
+     * credentials identifier while App Attestation is disabled.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test fun test_givenSuccessfulOAuth_whenAttestationDisabled_thenTokenAndCredentialsAreRetained() {
+        every { manager.appAttestationEnabled } returns false
+        successfulTokenResponse = true
+        val token = makeTokenEndpointRequest(
+            http, URI("https://token.example"),
+            FormBody.Builder().add("grant_type", "refresh_token"),
+            manager, "synthetic-owner",
+        )
+        assertEquals("synthetic-access", token.authToken)
+        assertEquals("synthetic-owner", token.credentialsIdentifier)
+        assertNull(requests.single().url.queryParameter("attestation"))
+        verify(exactly = 0) { manager.appAttestationClient }
+    }
 
     /**
      * Verifies disabled App Attestation bypasses generation before OAuth error

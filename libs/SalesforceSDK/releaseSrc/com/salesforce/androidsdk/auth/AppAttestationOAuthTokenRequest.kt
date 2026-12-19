@@ -33,7 +33,8 @@ import com.salesforce.androidsdk.auth.AppAttestationClient.Companion.isOAuthToke
 import com.salesforce.androidsdk.auth.AppAttestationContext.takeAppAttestationTransactionForCodeExchange
 import com.salesforce.androidsdk.auth.OAuth2.OAuthFailedException
 import com.salesforce.androidsdk.auth.OAuth2.TokenEndpointResponse
-import com.salesforce.androidsdk.auth.OAuth2.TokenErrorResponse
+import com.salesforce.androidsdk.auth.OAuth2.getTokenRequestParameter
+import com.salesforce.androidsdk.auth.OAuth2.parseTokenEndpointResponse
 import com.salesforce.androidsdk.auth.OAuth2.sendTokenEndpointRequest
 import okhttp3.FormBody
 import java.io.IOException
@@ -65,25 +66,14 @@ internal object AppAttestationOAuthTokenRequest {
         account: UserAccount?,
         isRefreshRequest: Boolean,
     ): TokenEndpointResponse {
-        var grant: String? = null
-        var clientId: String? = null
-        for (index in 0 until body.size) {
-            when (body.name(index)) {
-                "grant_type" -> grant = body.value(index)
-                "client_id" -> clientId = body.value(index)
-            }
-        }
+        val grant = getTokenRequestParameter(body, "grant_type")
+        val clientId = getTokenRequestParameter(body, "client_id")
         val transaction = takeAppAttestationTransactionForCodeExchange(grant)
         val enabled = transaction?.enabled ?: manager.appAttestationEnabled
         val attestation = generate(manager, enabled, server, clientId, grant)
         val response = sendTokenEndpointRequest(http, server, body, manager,
             credentialsIdentifier, tokenType, account, isRefreshRequest, attestation)
-        if (response.isSuccessful) {
-            return TokenEndpointResponse(response).also {
-                it.credentialsIdentifier = credentialsIdentifier
-            }
-        }
-        throw OAuthFailedException(TokenErrorResponse(response), response.code)
+        return parseTokenEndpointResponse(response, credentialsIdentifier)
     }
 
     /**
