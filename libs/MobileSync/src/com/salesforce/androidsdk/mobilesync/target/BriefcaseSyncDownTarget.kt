@@ -183,8 +183,8 @@ open class BriefcaseSyncDownTarget internal constructor(
                 smartStore.beginTransaction()
                 // An override of the hook is the policy of the app, used as is. Without one, the per-object check below
                 // is the precise one for the dirty records (the default hook mixes up the soups)
-                val overridden = overridesGetIdsToSkip()
-                val idsToSkip = if (overridden) getIdsToSkip(syncManager, soupName) else emptySet()
+                val overridden = hasIdsToSkipOverride()
+                val idsToSkip = if (overridden) idsToSkipOfSync ?: getIdsToSkip(syncManager, soupName) else emptySet()
                 val dirtyBySoup = HashMap<Pair<String, String>, Set<String>>()
                 val dirtyRowsBySoup = HashMap<String, Set<String>>()
                 val toSave = JSONArray()
@@ -217,7 +217,7 @@ open class BriefcaseSyncDownTarget internal constructor(
         return dirtyIdsOfAllSoups(syncManager)
     }
 
-    private fun overridesGetIdsToSkip(): Boolean =
+    override fun hasIdsToSkipOverride(): Boolean =
         javaClass.getMethod("getIdsToSkip", SyncManager::class.java, String::class.java).declaringClass != BriefcaseSyncDownTarget::class.java
 
     /** Ids of dirty records, aggregated across all the soups */

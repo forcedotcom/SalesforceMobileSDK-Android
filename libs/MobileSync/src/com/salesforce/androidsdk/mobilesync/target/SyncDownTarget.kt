@@ -298,6 +298,16 @@ abstract class SyncDownTarget : SyncTarget {
         return getDirtyRecordIds(syncManager, soupName, idFieldName)
     }
 
+    /** True if this target's [getIdsToSkip] is an override of the app (or of a subclass of the SDK) */
+    internal open fun hasIdsToSkipOverride(): Boolean =
+        javaClass.getMethod("getIdsToSkip", SyncManager::class.java, String::class.java).declaringClass != SyncDownTarget::class.java
+
+    /**
+     * The result of an override of [getIdsToSkip], read once at the start of a sync down (like before the change queue):
+     * the policy of the app does not change between pages. Null outside of a sync down task, and without an override.
+     */
+    internal var idsToSkipOfSync: Set<String>? = null
+
     /**
      * Save the records of a page according to the merge mode of the sync.
      *
@@ -324,7 +334,7 @@ abstract class SyncDownTarget : SyncTarget {
         synchronized(smartStore.database) {
             try {
                 smartStore.beginTransaction()
-                val idsToSkip = getIdsToSkip(syncManager, soupName)
+                val idsToSkip = idsToSkipOfSync.takeIf { hasIdsToSkipOverride() } ?: getIdsToSkip(syncManager, soupName)
                 saveRecordsToLocalStore(
                     syncManager,
                     soupName,
@@ -343,7 +353,7 @@ abstract class SyncDownTarget : SyncTarget {
         val smartStore = syncManager.smartStore
         // An override of the hook is the whole policy of the app, applied as before the queue (incoming key only); without
         // one, dirty rows are also recognized by identity (the row the save replaces)
-        val overridden = javaClass.getMethod("getIdsToSkip", SyncManager::class.java, String::class.java).declaringClass != SyncDownTarget::class.java
+        val overridden = hasIdsToSkipOverride()
         val dirtyRows = if (overridden) emptySet() else dirtyRowIds(syncManager, soupName)
         val arr = JSONArray()
         for (i in 0 until records.length()) {

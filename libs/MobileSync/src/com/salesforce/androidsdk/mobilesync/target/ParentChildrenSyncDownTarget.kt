@@ -354,7 +354,7 @@ open class ParentChildrenSyncDownTarget(
         mergeMode: MergeMode
     ) {
         // An override of getIdsToSkip is the policy of the app, used as is (no extra check of the children)
-        val overridden = javaClass.getMethod("getIdsToSkip", SyncManager::class.java, String::class.java).declaringClass != SyncDownTarget::class.java
+        val overridden = hasIdsToSkipOverride()
         if (mergeMode != MergeMode.LEAVE_IF_CHANGED || overridden) {
             super.saveRecordsToLocalStore(syncManager, soupName, records, syncId, mergeMode)
             return
