@@ -397,7 +397,10 @@ class NativeLoginManagerTest {
     @Test
     fun nativeLoginManager_login_doesNotCollectAppAttestationWhenCreateAppAttestationReturnsNull() = runTest {
 
-        installAppAttestationClient(attestation = null)
+        installAppAttestationClient(
+            attestation = null,
+            googlePlayAppIntegrityClientMock = mockk(relaxed = true),
+        )
         val restClient = createRestClientStubbingFailedLoginResponse()
         mgr = createNativeLoginManagerForTest(restClient = restClient)
 
