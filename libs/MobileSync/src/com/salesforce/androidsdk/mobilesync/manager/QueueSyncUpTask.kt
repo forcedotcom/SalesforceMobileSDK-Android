@@ -263,10 +263,11 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     private fun parkDependant(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject) {
         val soupName = entry.optString(SyncQueue.SOUP_NAME)
         block(target, soupName, mapId(soupName, entry.optString(SyncQueue.RECORD_ID)), entry)
-        if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name && target.entryUpsertExternalId(entry) != null) {
+        val lookup = needsDestination(entry) // not for a local record that is deleted since: the delete needs no network
+        if (lookup && entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name && target.entryUpsertExternalId(entry) != null) {
             deferredUpserts.add(entryId to entry)
         }
-        if (remaining > 0) blockDestination(target, entryId, entry, counted = false)
+        if (remaining > 0 && lookup) blockDestination(target, entryId, entry, counted = false)
         entry.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
         // Only the status is written, into the row as it is now: a sync down may have rewritten its references (remapped a
         // local id) since this snapshot was read, and it may have dropped the entry
@@ -517,7 +518,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val body = HashMap<String, Any>()
         // A reference to a record that has a parked entry is not sent: the edit that set it (queued later, and a
         // dependant of the parked entry) would otherwise be applied early, bypassing the park
-        val parkedRecordIds = SyncQueue.parkedEntries(store).map { orderKey(it.optString(SyncQueue.RECORD_ID)) }.toSet()
+        val parkedRecordIds = SyncQueue.parkedEntries(store).map { orderKey(it.optString(SyncQueue.RECORD_ID)) }.toSet() + blockedIds
         for (field in fieldlist) {
             // Never sent: the id, the attributes, the sync bookkeeping fields and the SmartStore fields
             if (field == target.idFieldName || field == Constants.ID || field == Constants.ATTRIBUTES ||
@@ -525,9 +526,14 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             ) continue
             // Nor a local id (a record not created yet: the edit that points to it waits for it, as in a normal replay), nor
             // an id in its 15 or 18 character form that is the one of a parked record
-            if ((record.opt(field) as? String)?.let { SyncTarget.isLocalId(it) || orderKey(it) in parkedRecordIds } == true) continue
+            // The value of the replayed entry (rewritten by the creates before it) wins over the cached one, which is mapped to
+            // the ids of the records created earlier in this run; it is left out only if it is still a local id
+            val entryChanges = entry.optJSONObject(SyncQueue.CHANGES)
+            val value = if (entryChanges?.has(field) == true) entryChanges.get(field) else record.get(field)
+            val mapped = if (value is String) mapRef(value) else value
+            if ((mapped as? String)?.let { SyncTarget.isLocalId(it) || orderKey(it) in parkedRecordIds } == true) continue
             // A cleared field (JSON null) is sent as null, like any CREATE or PATCH does: the server must not apply its default
-            body[field] = record.get(field)
+            body[field] = mapped
         }
         val result = try {
             target.recreate(syncManager, sobjectType, body)
@@ -741,7 +747,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         // The run goes on: the dependants that need no request are parked in the same transaction; the upsert
         // CREATEs whose destination must be looked up are decided when the replay reaches them
         parkEntry(target, entryId, entry, soupName, recordId, recordEntryId, error)
-        if (sent && remaining > 0) {
+        if (sent && remaining > 0 && needsDestination(entry)) {
             // Tracked like a deferred upsert: a later write may move its external id to another record
             if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name && target.entryUpsertExternalId(entry) != null) {
                 deferredUpserts.add(entryId to entry)

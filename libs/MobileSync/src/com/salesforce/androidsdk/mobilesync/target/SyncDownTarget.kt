@@ -303,10 +303,11 @@ abstract class SyncDownTarget : SyncTarget {
      * Save the records of a page according to the merge mode of the sync.
      *
      * With [MergeMode.LEAVE_IF_CHANGED] the records to leave alone ([getIdsToSkip]) are read again inside the
-     * same SmartStore transaction that saves the page and drops the queue entries, so an edit made while the
-     * sync down runs (`updateLocal`) is never overwritten: either it committed first and the record and its
-     * queue entries are skipped, or it applies after the save and its entry survives. Parent-children syncs
-     * skip a whole tree when the parent or any child is dirty.
+     * same SmartStore transaction that saves the page and drops the queue entries. With the default skip policy
+     * (no override of [getIdsToSkip]) an edit made while the sync down runs (`updateLocal`) is not overwritten:
+     * either it committed first and the record and its queue entries are skipped, or it applies after the save
+     * and its entry survives; parent-children syncs then skip a whole tree when the parent or any child is dirty.
+     * An override replaces that policy: only the ids it returns are skipped.
      * With [MergeMode.OVERWRITE] this is [saveRecordsToLocalStore] unchanged.
      */
     @Throws(JSONException::class)

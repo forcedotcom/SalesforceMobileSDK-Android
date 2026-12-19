@@ -648,6 +648,25 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenStoreWithoutQueueSoup_whenCustomKeySaveReplacesLegacyLocalRow_thenSaved() {
+        store.registerSoup(
+            "ext",
+            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("ExtId__c", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+        )
+        store.create("ext", JSONObject().put("Id", "local_a").put("ExtId__c", "X").put("attributes", JSONObject().put("type", "Account")).put(SyncTarget.LOCAL, true))
+        store.dropSoup(SyncQueue.QUEUE_SOUP)
+        val target = SoqlSyncDownTarget("ExtId__c", "LastModifiedDate", "SELECT ExtId__c FROM Account")
+
+        target.saveRecordsToLocalStore(
+            manager, "ext",
+            JSONArray().put(JSONObject().put("Id", "001S").put("ExtId__c", "X").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Account"))),
+            1L
+        )
+
+        assertEquals(1, store.query(QuerySpec.buildExactQuerySpec("ext", "Id", "001S", null, null, 10), 0).length())
+    }
+
+    @Test
     fun test_givenLocalIdUsedInTwoSoups_whenCustomKeySaveReplacesOneRow_thenReferencesNotRemapped() {
         for (soup in listOf("ext", "ext2")) {
             store.registerSoup(

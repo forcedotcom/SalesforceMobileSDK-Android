@@ -238,7 +238,8 @@ object SyncQueue {
     internal fun soupsUsingId(store: SmartStore, soupName: String?, id: String): List<String> {
         val result = LinkedHashSet<String>()
         val sql = "SELECT DISTINCT {$QUEUE_SOUP:$SOUP_NAME} FROM {$QUEUE_SOUP} WHERE {$QUEUE_SOUP:$RECORD_ID} = '${sqlEscape(id)}'"
-        result.addAll(queryAll(store, sql) { row -> row.getString(0) })
+        // A store that never queued anything has no queue soup
+        if (store.hasSoup(QUEUE_SOUP)) result.addAll(queryAll(store, sql) { row -> row.getString(0) })
         for (other in store.allSoupNames) {
             if (other != soupName && other != QUEUE_SOUP && store.hasIndexForPath(other, ID_FIELD) &&
                 store.lookupSoupEntryId(other, ID_FIELD, id) != -1L
