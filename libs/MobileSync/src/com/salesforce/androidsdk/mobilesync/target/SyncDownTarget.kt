@@ -309,13 +309,33 @@ abstract class SyncDownTarget : SyncTarget {
     internal var idsToSkipOfSync: Set<String>? = null
 
     /**
+     * True if the app overrides the four-argument [saveRecordsToLocalStore] (a class outside of the SDK targets). Such a
+     * saver is called without any lock held, like before the change queue (it may hand the save to another thread
+     * and wait for it): the records to leave alone are then filtered just before the call.
+     */
+    internal fun hasCustomSaver(): Boolean =
+        !javaClass.getMethod(
+            "saveRecordsToLocalStore", SyncManager::class.java, String::class.java, JSONArray::class.java, Long::class.javaPrimitiveType
+        ).declaringClass.name.startsWith("com.salesforce.androidsdk.mobilesync.target.")
+
+    /**
+     * The records of a page to save with [MergeMode.LEAVE_IF_CHANGED]: those not to be left alone ([getIdsToSkip], or the
+     * default check of the target). Parent-children syncs skip a whole tree when the parent or any child is dirty.
+     */
+    @Throws(JSONException::class)
+    internal open fun recordsToSave(syncManager: SyncManager, soupName: String, records: JSONArray): JSONArray {
+        val idsToSkip = idsToSkipOfSync.takeIf { hasIdsToSkipOverride() } ?: getIdsToSkip(syncManager, soupName)
+        return removeWithIds(syncManager, soupName, records, idsToSkip, idFieldName)
+    }
+
+    /**
      * Save the records of a page according to the merge mode of the sync.
      *
-     * With [MergeMode.LEAVE_IF_CHANGED] the records to leave alone ([getIdsToSkip]) are read again inside the
-     * same SmartStore transaction that saves the page and drops the queue entries, so an edit made while the
-     * sync down runs (`updateLocal`) is never overwritten: either it committed first and the record and its
-     * queue entries are skipped, or it applies after the save and its entry survives. Parent-children syncs
-     * skip a whole tree when the parent or any child is dirty.
+     * With [MergeMode.LEAVE_IF_CHANGED] the records to leave alone are read again inside the same SmartStore
+     * transaction that saves the page and drops the queue entries, so an edit made while the sync down runs
+     * (`updateLocal`) is never overwritten: either it committed first and the record and its queue entries are
+     * skipped, or it applies after the save and its entry survives. An app that overrides the four-argument
+     * saver gets the filtered page with no lock held (the check is then not atomic with its save, as before the queue).
      * With [MergeMode.OVERWRITE] this is [saveRecordsToLocalStore] unchanged.
      */
     @Throws(JSONException::class)
@@ -330,17 +350,15 @@ abstract class SyncDownTarget : SyncTarget {
             saveRecordsToLocalStore(syncManager, soupName, records, syncId)
             return
         }
+        if (hasCustomSaver()) {
+            saveRecordsToLocalStore(syncManager, soupName, recordsToSave(syncManager, soupName, records), syncId)
+            return
+        }
         val smartStore = syncManager.smartStore
         synchronized(smartStore.database) {
             try {
                 smartStore.beginTransaction()
-                val idsToSkip = idsToSkipOfSync.takeIf { hasIdsToSkipOverride() } ?: getIdsToSkip(syncManager, soupName)
-                saveRecordsToLocalStore(
-                    syncManager,
-                    soupName,
-                    removeWithIds(syncManager, soupName, records, idsToSkip, idFieldName),
-                    syncId
-                )
+                saveRecordsToLocalStore(syncManager, soupName, recordsToSave(syncManager, soupName, records), syncId)
                 smartStore.setTransactionSuccessful()
             } finally {
                 smartStore.endTransaction()
