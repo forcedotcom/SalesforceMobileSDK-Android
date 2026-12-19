@@ -65,6 +65,8 @@ import com.salesforce.androidsdk.auth.dpop.DPoPProofBuilder
 import com.salesforce.androidsdk.auth.dpop.DPoPProofBuilder.buildProof
 import com.salesforce.androidsdk.rest.RestClient
 import com.salesforce.androidsdk.rest.RestResponse
+import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
@@ -137,6 +139,13 @@ class AppAttestationControlTokenTests {
     private lateinit var manager: SalesforceSDKManager
 
     /**
+     * Controlled resolver for server-specific OAuth client IDs.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private lateinit var consumerKeyProvider: RemoteAccessConsumerKeyProvider
+
+    /**
      * Actual App Attestation client with controlled provider and HTTP
      * dependencies.
      *
@@ -198,9 +207,12 @@ class AppAttestationControlTokenTests {
             every { asString() } returns "synthetic-challenge"
         }
         rest = mockk { every { sendSync(any()) } returns challenge }
+        consumerKeyProvider = mockk {
+            coEvery { getRemoteConsumerKey(any()) } returns "configured-client"
+        }
         client = AppAttestationClient(
             mockk<Context>(), "synthetic-device", 123456L, integrity,
-            { "configured-client" }, rest,
+            consumerKeyProvider, rest,
         )
         warmup.setResult(provider)
         getInstrumentation().waitForIdleSync()
@@ -369,8 +381,9 @@ class AppAttestationControlTokenTests {
     }
 
     /**
-     * Verifies JWT-bearer exchange retains configured-client App Attestation
-     * without adding a client ID to the JWT token form.
+     * Verifies JWT-bearer exchange resolves the App Attestation OAuth client
+     * ID against the token server, independently of the legacy API hostname.
+     * The JWT token form retains its existing fields.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -379,14 +392,28 @@ class AppAttestationControlTokenTests {
         try {
             every { SalesforceSDKManager.getInstance() } returns manager
             client.apiHostName = "unrelated.example"
+            coEvery { consumerKeyProvider.getRemoteConsumerKey(any()) } answers {
+                when (firstArg<String>()) {
+                    "https://token.example" -> "configured-client"
+                    "https://unrelated.example" -> "unrelated-client"
+                    else -> null
+                }
+            }
             var enabled = false
             every { manager.appAttestationEnabled } answers { enabled }
             swapJWTForTokens(http, URI("https://token.example"), "synthetic-assertion")
             assertNull(requests.single().url.queryParameter("attestation"))
             verify(exactly = 0) { rest.sendSync(any()) }
+            coVerify(exactly = 0) { consumerKeyProvider.getRemoteConsumerKey(any()) }
             enabled = true
             swapJWTForTokens(http, URI("https://token.example"), "synthetic-assertion")
             assertNotNull(requests.last().url.queryParameter("attestation"))
+            coVerify(exactly = 1) {
+                consumerKeyProvider.getRemoteConsumerKey("https://token.example")
+            }
+            coVerify(exactly = 0) {
+                consumerKeyProvider.getRemoteConsumerKey("https://unrelated.example")
+            }
             verify(exactly = 1) {
                 rest.sendSync(match {
                     it.path.startsWith("https://token.example/mobile/attest/challenge?") &&
