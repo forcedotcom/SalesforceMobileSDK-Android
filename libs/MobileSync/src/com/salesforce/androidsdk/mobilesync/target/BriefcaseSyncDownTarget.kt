@@ -183,7 +183,8 @@ open class BriefcaseSyncDownTarget internal constructor(
                 // An override of the hook is the policy of the app, used as is. Without one, the default (the dirty ids
                 // of all the soups, mixed up when two objects share a key value) is not used: the per-object check
                 // below is the precise one for the dirty records
-                val extraIdsToSkip = if (overridesGetIdsToSkip()) getIdsToSkip(syncManager, soupName) else emptySet()
+                val overrides = overridesGetIdsToSkip()
+                val extraIdsToSkip = if (overrides) getIdsToSkip(syncManager, soupName) else emptySet()
                 val dirtyBySoup = HashMap<Pair<String, String>, Set<String>>()
                 val dirtyRowsBySoup = HashMap<String, Set<String>>()
                 val toSave = JSONArray()
@@ -196,7 +197,10 @@ open class BriefcaseSyncDownTarget internal constructor(
                     }
                     val rowId = info?.let { savedRowId(smartStore, it.soupName, record, it.idFieldName) } ?: -1L
                     val dirtyRows = info?.let { dirtyRowsBySoup.getOrPut(it.soupName) { dirtyRowIds(syncManager, it.soupName) } }
-                    if (ids.none { dirty?.contains(it) == true || extraIdsToSkip.contains(it) } && dirtyRows?.contains(rowId.toString()) != true) toSave.put(record)
+                    // An override of the hook is the whole policy, used as is (it can relax the default); else the per-object dirty check
+                    val skip = if (overrides) ids.any { extraIdsToSkip.contains(it) }
+                    else ids.any { dirty?.contains(it) == true } || dirtyRows?.contains(rowId.toString()) == true
+                    if (!skip) toSave.put(record)
                 }
                 saveRecordsToLocalStore(syncManager, soupName, toSave, syncId)
                 smartStore.setTransactionSuccessful()

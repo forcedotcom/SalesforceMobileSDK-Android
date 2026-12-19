@@ -603,6 +603,73 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenLocalIdUsedInTwoSoups_whenCustomKeySaveReplacesOneRow_thenReferencesNotRemapped() {
+        for (soup in listOf("ext", "ext2")) {
+            store.registerSoup(
+                soup,
+                arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("ExtId__c", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+            )
+        }
+        // Legacy store: the same local id in two soups (createLocal refuses it)
+        manager.createLocal("ext", JSONObject().put("Id", "local_a").put("ExtId__c", "X").put("attributes", JSONObject().put("type", "Contact")))
+        store.create("ext2", JSONObject().put("Id", "local_a").put("ExtId__c", "Y").put("attributes", JSONObject().put("type", "Contact")).put(SyncTarget.LOCAL, true))
+        manager.createLocal(CONTACTS, JSONObject().put("Id", "local_c").put("LastName", "l").put("ReportsToId", "local_a").put("attributes", JSONObject().put("type", "Contact")))
+        val target = SoqlSyncDownTarget("ExtId__c", "LastModifiedDate", "SELECT ExtId__c FROM Contact")
+
+        target.saveRecordsToLocalStore(
+            manager, "ext",
+            JSONArray().put(JSONObject().put("Id", "003S").put("ExtId__c", "X").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Contact"))),
+            1L
+        )
+
+        // Which of the two records the reference means is unknown: it is left alone
+        val ref = (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }
+            .first { it.getString(SyncQueue.RECORD_ID) == "local_c" }
+        assertEquals("local_a", ref.getJSONObject(SyncQueue.CHANGES).getString("ReportsToId"))
+    }
+
+    @Test
+    fun test_givenSubclassOverridingGetIdsToSkipToRelaxIt_whenBriefcaseSaveLeaveIfChanged_thenOverrideUsedAsIs() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "local"))
+        val infos = listOf(BriefcaseObjectInfo(ACCOUNTS, "Account", listOf("Id", "Name")))
+        val target = object : BriefcaseSyncDownTarget(infos) {
+            override fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> = emptySet()
+        }
+
+        target.saveRecordsToLocalStore(manager, ACCOUNTS, JSONArray().put(serverRecord("001A", "server")), 1L, MergeMode.LEAVE_IF_CHANGED)
+
+        assertEquals("server", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
+    }
+
+    @Test
+    fun test_givenTwoLocalRowsReplacedByOnePage_whenCreateReferencesBoth_thenExternalIdStaysPlainCreate() {
+        store.registerSoup(
+            "ext",
+            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("ExtId__c", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+        )
+        manager.createLocal("ext", JSONObject().put("Id", "local_a").put("ExtId__c", "X").put("attributes", JSONObject().put("type", "Account")))
+        manager.createLocal("ext", JSONObject().put("Id", "local_b").put("ExtId__c", "Z").put("attributes", JSONObject().put("type", "Account")))
+        // One CREATE refers to the first local id in a lookup and to the second in its external id field
+        manager.createLocal(CONTACTS, JSONObject().put("Id", "local_c").put("LastName", "l").put("ReportsToId", "local_a").put("ExtId__c", "local_b").put("attributes", JSONObject().put("type", "Contact")))
+        val target = SoqlSyncDownTarget("ExtId__c", "LastModifiedDate", "SELECT ExtId__c FROM Account")
+
+        target.saveRecordsToLocalStore(
+            manager, "ext",
+            JSONArray()
+                .put(JSONObject().put("Id", "001S").put("ExtId__c", "X").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Account")))
+                .put(JSONObject().put("Id", "001T").put("ExtId__c", "Z").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Account"))),
+            1L
+        )
+
+        val entry = (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }.first { it.getString(SyncQueue.RECORD_ID) == "local_c" }
+        assertEquals("001S", entry.getJSONObject(SyncQueue.CHANGES).getString("ReportsToId"))
+        assertEquals("001T", entry.getJSONObject(SyncQueue.CHANGES).getString("ExtId__c"))
+        // The external id field held a local id: still a plain create, not an upsert on the server id
+        assertNull(QueueSyncUpTarget("ExtId__c").entryUpsertExternalId(entry))
+    }
+
+    @Test
     fun test_givenPlainCreateWithLocalIdAsExternalId_whenCustomKeySaveReplacesTheLocalRow_thenCreateStaysPlain() {
         store.registerSoup(
             "ext",

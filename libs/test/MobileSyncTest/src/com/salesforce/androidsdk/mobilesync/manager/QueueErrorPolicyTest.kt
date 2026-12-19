@@ -418,6 +418,70 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_givenUpdateInFlight_whenReferenceRemappedMeanwhileAndTransientError_thenRemapKept() {
+        insertCleanRecord(ACCOUNTS, "001A", "Account")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "u").put("ParentId", "local_a"))
+        client.responder = { Reply(503, "[]") }
+        client.onRequest = {
+            val rows = (0 until queueEntries().length()).map { i -> queueEntries().getJSONObject(i) }
+            val row = rows.first { e -> e.getString(SyncQueue.RECORD_ID) == "001A" }
+            row.getJSONObject(SyncQueue.CHANGES).put("ParentId", "001SERVER")
+            store.update(SyncQueue.QUEUE_SOUP, row, row.getLong(SmartStore.SOUP_ENTRY_ID))
+        }
+
+        runQueueSync(QueueSyncUpTarget(maxAttempts = 5))
+
+        val row = (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }.first { it.getString(SyncQueue.RECORD_ID) == "001A" }
+        assertEquals("001SERVER", row.getJSONObject(SyncQueue.CHANGES).getString("ParentId"))
+        assertEquals(1, row.getInt(SyncQueue.ATTEMPTS))
+    }
+
+    @Test
+    fun test_givenUpdateInFlight_whenReferenceRemappedMeanwhileAndPermanentError_thenRemapKept() {
+        insertCleanRecord(ACCOUNTS, "001A", "Account")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "u").put("ParentId", "local_a"))
+        client.responder = { Reply(400, REJECTED) }
+        client.onRequest = {
+            val row = (0 until queueEntries().length()).map { i -> queueEntries().getJSONObject(i) }.first { e -> e.getString(SyncQueue.RECORD_ID) == "001A" }
+            row.getJSONObject(SyncQueue.CHANGES).put("ParentId", "001SERVER")
+            store.update(SyncQueue.QUEUE_SOUP, row, row.getLong(SmartStore.SOUP_ENTRY_ID))
+        }
+
+        runQueueSync()
+
+        val row = (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }.first { it.getString(SyncQueue.RECORD_ID) == "001A" }
+        assertEquals("PARKED", row.getString(SyncQueue.STATUS))
+        assertEquals("001SERVER", row.getJSONObject(SyncQueue.CHANGES).getString("ParentId"))
+    }
+
+    @Test
+    fun test_given404OnRename_whenLaterReparentToParkedAccount_thenRecreateOmitsTheParkedReference() {
+        insertCleanRecord(ACCOUNTS, "001A", "Account")
+        insertCleanRecord(CONTACTS, "003C", "Contact", mapOf("LastName" to "old", "AccountId" to "001X"))
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "u"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync() // the Account update is rejected and parked, in an earlier run
+        client.requests.clear()
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("LastName", "renamed"))
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("AccountId", "001A"))
+        client.nextIds.add("003NEW")
+        client.responder = {
+            when {
+                it.path.endsWith("Account/001A") -> Reply(400, REJECTED)
+                it.path.endsWith("Contact/003C") && it.method.name == "PATCH" -> Reply(404, NOT_FOUND)
+                else -> null
+            }
+        }
+
+        runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("LastName", "AccountId"), MergeMode.OVERWRITE))
+
+        val lines = client.requestLines()
+        val post = lines.indexOf("POST Contact")
+        assertTrue(lines.toString(), post >= 0)
+        assertFalse(client.requests[post].getRequestBodyAsJson().toString(), client.requests[post].getRequestBodyAsJson().has("AccountId"))
+    }
+
+    @Test
     fun test_given404OnUpdateWithOverwrite_whenFieldClearedOffline_thenRecreateSendsExplicitNull() {
         insertCleanRecord(ACCOUNTS, "001U", "Account", mapOf("Phone" to "123"))
         manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1").put("Phone", JSONObject.NULL))

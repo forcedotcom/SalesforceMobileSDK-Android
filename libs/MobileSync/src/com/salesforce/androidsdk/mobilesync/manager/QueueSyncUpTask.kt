@@ -499,11 +499,15 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         // The sync may have been stopped while the update was in flight: do not go on to the POST
         checkIfStopRequested()
         val body = HashMap<String, Any>()
+        // A reference to a record that has a parked entry is not sent: the edit that set it (queued later, and a
+        // dependant of the parked entry) would otherwise be applied early, bypassing the park
+        val parkedRecordIds = SyncQueue.parkedEntries(store).map { it.optString(SyncQueue.RECORD_ID) }.toSet()
         for (field in fieldlist) {
             // Never sent: the id, the attributes, the sync bookkeeping fields and the SmartStore fields
             if (field == target.idFieldName || field == Constants.ID || field == Constants.ATTRIBUTES ||
                 field.startsWith("__") || field.startsWith("_soup") || !record.has(field)
             ) continue
+            if ((record.opt(field) as? String)?.let { it in parkedRecordIds } == true) continue
             // A cleared field (JSON null) is sent as null, like any CREATE or PATCH does: the server must not apply its default
             body[field] = record.get(field)
         }
@@ -756,10 +760,16 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                     updateOrThrow(soupName, record, recordEntryId)
                 }
             }
-            entry.put(SyncQueue.LAST_ERROR, error)
-            entry.put(SyncQueue.ATTEMPTS, entry.optInt(SyncQueue.ATTEMPTS) + 1)
-            entry.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
-            updateOrThrow(SyncQueue.QUEUE_SOUP, entry, entryId)
+            // Only the failure fields go on the row as it is now: a sync down may have remapped its references meanwhile
+            val fresh = SyncQueue.readEntry(store, entryId) ?: return@inTransaction false
+            val parkedAttempts = entry.optInt(SyncQueue.ATTEMPTS) + 1
+            for (e in listOf(entry, fresh)) {
+                e.put(SyncQueue.LAST_ERROR, error)
+                e.put(SyncQueue.ATTEMPTS, parkedAttempts)
+                if (entry.optBoolean(SyncQueue.ACCEPTED_UNRESOLVED)) e.put(SyncQueue.ACCEPTED_UNRESOLVED, true)
+                e.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
+            }
+            updateOrThrow(SyncQueue.QUEUE_SOUP, fresh, entryId)
             if (parkDependants) parkDependants(target, entry)
             true
         }
@@ -903,9 +913,14 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         }
         return SyncQueue.inTransaction(store, entry.optString(SyncQueue.SOUP_NAME)) {
             if (isGone(entryId)) return@inTransaction false
-            entry.put(SyncQueue.LAST_ERROR, error)
-            entry.put(SyncQueue.ATTEMPTS, attempts)
-            updateOrThrow(SyncQueue.QUEUE_SOUP, entry, entryId)
+            val fresh = SyncQueue.readEntry(store, entryId) ?: return@inTransaction false
+            for (e in listOf(entry, fresh)) {
+                e.put(SyncQueue.LAST_ERROR, error)
+                e.put(SyncQueue.ATTEMPTS, attempts)
+                // Set on the snapshot by this run (an upsert was accepted but its id could not be resolved)
+                if (entry.optBoolean(SyncQueue.ACCEPTED_UNRESOLVED)) e.put(SyncQueue.ACCEPTED_UNRESOLVED, true)
+            }
+            updateOrThrow(SyncQueue.QUEUE_SOUP, fresh, entryId)
             true
         }
     }
