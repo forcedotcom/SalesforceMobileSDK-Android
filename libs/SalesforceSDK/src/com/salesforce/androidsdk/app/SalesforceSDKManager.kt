@@ -360,11 +360,17 @@ open class SalesforceSDKManager protected constructor(
      * Does nothing when no Google Cloud Project ID is configured. Reuses an
      * existing App Attestation client without restarting preparation. Returns
      * without waiting for Google Play Integrity Token Provider preparation to
-     * complete.
+     * complete. Logs synchronous runtime failures and returns, leaving failed
+     * App Attestation client construction retryable on later access. Fatal
+     * errors propagate.
      */
     private fun startAppAttestationWarmup() {
         if (!appAttestationConfigured) return
-        AppAttestationInitialization.start(this)
+        try {
+            AppAttestationInitialization.start(this)
+        } catch (exception: RuntimeException) {
+            w(TAG, "Unable to start Google Play Integrity Token Provider preparation (${exception.javaClass.simpleName}: ${exception.message.orEmpty()}); later App Attestation client access can retry", exception)
+        }
     }
 
     /**

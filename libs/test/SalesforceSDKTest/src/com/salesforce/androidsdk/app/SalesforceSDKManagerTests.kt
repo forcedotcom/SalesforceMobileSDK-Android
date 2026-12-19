@@ -71,6 +71,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -860,6 +862,82 @@ class SalesforceSDKManagerTests {
         } finally {
             field.set(null, original)
         }
+    }
+
+    /**
+     * Verifies a synchronous Google Play App Integrity manager failure leaves
+     * SDK initialization complete and App Attestation construction retryable.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenSynchronousIntegrityManagerFailure_whenInitialized_thenClientConstructionCanRetry() {
+        val integrity = stubAttestationProvider()
+        val failure = IllegalStateException("Synthetic Integrity manager failure")
+        every { createStandard(any()) } throws failure andThen integrity
+        mockkStatic(SalesforceSDKLogger::class)
+        withInitializedAppAttestationManager { manager ->
+            assertTrue(manager.appAttestationEnabled)
+            verify(exactly = 0) { integrity.prepareIntegrityToken(any()) }
+            val client = requireNotNull(manager.appAttestationClient)
+            assertTrue(client === manager.appAttestationClient)
+            verify(exactly = 2) { createStandard(any()) }
+            verify(exactly = 1) { integrity.prepareIntegrityToken(any()) }
+            verify(exactly = 1) {
+                SalesforceSDKLogger.w(any(), match {
+                    it.contains("IllegalStateException") &&
+                            it.contains(requireNotNull(failure.message))
+                }, failure)
+            }
+        }
+    }
+
+    /**
+     * Verifies Google Play Integrity preparation throwing before returning a
+     * Task leaves SDK initialization complete and client creation retryable.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenSynchronousPreparationFailure_whenInitialized_thenClientConstructionCanRetry() {
+        val pending = TaskCompletionSource<StandardIntegrityTokenProvider>()
+        val integrity = stubAttestationProvider(pending.task)
+        val failure = SecurityException("Synthetic Integrity preparation failure")
+        every { integrity.prepareIntegrityToken(any()) } throws failure andThen pending.task
+        mockkStatic(SalesforceSDKLogger::class)
+        withInitializedAppAttestationManager { manager ->
+            assertTrue(manager.appAttestationEnabled)
+            verify(exactly = 1) { integrity.prepareIntegrityToken(any()) }
+            val client = requireNotNull(manager.appAttestationClient)
+            assertTrue(client === manager.appAttestationClient)
+            assertFalse(pending.task.isComplete)
+            verify(exactly = 2) { integrity.prepareIntegrityToken(any()) }
+            verify(exactly = 1) {
+                SalesforceSDKLogger.w(any(), match {
+                    it.contains("SecurityException") &&
+                            it.contains(requireNotNull(failure.message))
+                }, failure)
+            }
+        }
+    }
+
+    /**
+     * Verifies fatal Google Play App Integrity manager errors propagate from
+     * SDK initialization rather than being treated as warm-up failures.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenFatalIntegrityManagerError_whenInitialized_thenErrorPropagates() {
+        stubAttestationProvider()
+        val failure = AssertionError("Synthetic fatal Integrity manager error")
+        every { createStandard(any()) } throws failure
+        val actual = assertThrows(AssertionError::class.java) {
+            withInitializedAppAttestationManager {
+                error("SDK initialization should have propagated the fatal error")
+            }
+        }
+        assertSame(failure, actual)
     }
 
     /**
