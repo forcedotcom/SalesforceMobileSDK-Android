@@ -503,6 +503,60 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenPlainCreateWithLocalIdAsExternalId_whenCustomKeySaveReplacesTheLocalRow_thenCreateStaysPlain() {
+        store.registerSoup(
+            "ext",
+            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("ExtId__c", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+        )
+        manager.createLocal("ext", JSONObject().put("Id", "local_a").put("ExtId__c", "X").put("attributes", JSONObject().put("type", "Account")))
+        manager.createLocal(CONTACTS, JSONObject().put("Id", "local_c").put("LastName", "l").put("ExtId__c", "local_a").put("attributes", JSONObject().put("type", "Contact")))
+        val target = SoqlSyncDownTarget("ExtId__c", "LastModifiedDate", "SELECT ExtId__c FROM Account")
+
+        target.saveRecordsToLocalStore(
+            manager, "ext",
+            JSONArray().put(JSONObject().put("Id", "001S").put("ExtId__c", "X").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Account"))),
+            1L
+        )
+
+        val entry = queueEntries().getJSONObject(0)
+        assertEquals("001S", entry.getJSONObject(SyncQueue.CHANGES).getString("ExtId__c"))
+        // Not an upsert on 001S: it could modify an existing record
+        assertNull(QueueSyncUpTarget("ExtId__c").entryUpsertExternalId(entry))
+    }
+
+    @Test
+    fun test_givenSubclassOverridingGetIdsToSkipAndSameKeyDirtyInOtherSoup_whenBriefcaseSaveLeaveIfChanged_thenExplicitSkipKept() {
+        for (soup in listOf("bacc", "bcon")) {
+            store.registerSoup(
+                soup,
+                arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("Key", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+            )
+        }
+        fun row(id: String, type: String) = JSONObject().put("Id", id).put("Key", "42").put("Name", "n").put("attributes", JSONObject().put("type", type))
+            .put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_CREATED, false)
+            .put(SyncTarget.LOCALLY_UPDATED, false).put(SyncTarget.LOCALLY_DELETED, false)
+        store.create("bacc", row("001A", "Account"))
+        store.create("bcon", row("003C", "Contact"))
+        manager.updateLocal("bacc", "001A", JSONObject().put("Name", "local")) // dirty Account with Key 42
+        val infos = listOf(
+            BriefcaseObjectInfo("bacc", "Account", listOf("Id", "Key", "Name"), "Key"),
+            BriefcaseObjectInfo("bcon", "Contact", listOf("Id", "Key", "Name"), "Key")
+        )
+        val target = object : BriefcaseSyncDownTarget(infos) {
+            override fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> = super.getIdsToSkip(syncManager, soupName) + "42"
+        }
+
+        target.saveRecordsToLocalStore(
+            manager, "bacc",
+            JSONArray().put(JSONObject().put("Id", "003C").put("Key", "42").put("Name", "server").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Contact"))),
+            1L, MergeMode.LEAVE_IF_CHANGED
+        )
+
+        val con = store.query(QuerySpec.buildExactQuerySpec("bcon", "Key", "42", null, null, 10), 0).getJSONObject(0)
+        assertEquals("n", con.getString("Name"))
+    }
+
+    @Test
     fun test_givenDirtyRecordWithEntry_whenCleanGhosts_thenRecordAndEntryKept() {
         insertCleanRecord(ACCOUNTS, "001A")
         insertCleanRecord(ACCOUNTS, "001B")

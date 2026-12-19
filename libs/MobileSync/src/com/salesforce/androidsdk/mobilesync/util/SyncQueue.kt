@@ -66,6 +66,8 @@ object SyncQueue {
 
     /** Set on a CREATE whose external id value was a local id when it was written: it stays a plain create after the id is remapped */
     const val PLAIN_CREATE = "plainCreate"
+    /** `changes` fields of a CREATE whose local id value was replaced by the server id of a record saved by a sync down */
+    internal const val LOCAL_ID_FIELDS = "localIdFields"
 
     /** Set on a CREATE whose upsert the server accepted (204) without the record being identified: a DELETE of the record must not discard it as "never sent" */
     const val ACCEPTED_UNRESOLVED = "acceptedUnresolved"
@@ -454,7 +456,15 @@ object SyncQueue {
         if (!store.hasSoup(QUEUE_SOUP)) return
         for (entry in findEntriesReferencing(store, localId)) {
             if (entry.opt(SOUP_NAME) == soupName && entry.opt(RECORD_ID) == localId) continue
+            val replacedFields = if (entry.optString(KIND) == Kind.CREATE.name) {
+                entry.optJSONObject(CHANGES)?.keys()?.asSequence()?.filter { entry.optJSONObject(CHANGES)?.opt(it) == localId }?.toList().orEmpty()
+            } else emptyList()
             if (replaceId(entry, soupName, localId, serverId)) {
+                // A local id in the external id field means a plain create: it must not become an upsert on the server id
+                if (replacedFields.isNotEmpty()) {
+                    val fields = entry.optJSONArray(LOCAL_ID_FIELDS) ?: org.json.JSONArray().also { entry.put(LOCAL_ID_FIELDS, it) }
+                    replacedFields.forEach { fields.put(it) }
+                }
                 store.update(QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID), false)
                     ?: throw SmartStore.SmartStoreException("Failed to update entry of $QUEUE_SOUP")
             }

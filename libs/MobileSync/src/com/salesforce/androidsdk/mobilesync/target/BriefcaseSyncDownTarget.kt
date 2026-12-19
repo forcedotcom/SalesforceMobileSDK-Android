@@ -180,9 +180,10 @@ open class BriefcaseSyncDownTarget internal constructor(
         synchronized(smartStore.database) {
             try {
                 smartStore.beginTransaction()
-                // What an override of the hook adds to the default (the dirty ids of all the soups, mixed up when two
-                // objects share a key value): the per-object check below stays the precise one for the dirty records
-                val extraIdsToSkip = getIdsToSkip(syncManager, soupName) - dirtyIdsOfAllSoups(syncManager)
+                // An override of the hook is the policy of the app, used as is. Without one, the default (the dirty ids
+                // of all the soups, mixed up when two objects share a key value) is not used: the per-object check
+                // below is the precise one for the dirty records
+                val extraIdsToSkip = if (overridesGetIdsToSkip()) getIdsToSkip(syncManager, soupName) else emptySet()
                 val dirtyBySoup = HashMap<Pair<String, String>, Set<String>>()
                 val toSave = JSONArray()
                 for (i in 0 until records.length()) {
@@ -206,6 +207,9 @@ open class BriefcaseSyncDownTarget internal constructor(
     override fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> {
         return dirtyIdsOfAllSoups(syncManager)
     }
+
+    private fun overridesGetIdsToSkip(): Boolean =
+        javaClass.getMethod("getIdsToSkip", SyncManager::class.java, String::class.java).declaringClass != BriefcaseSyncDownTarget::class.java
 
     /** Ids of dirty records, aggregated across all the soups */
     @Throws(JSONException::class)

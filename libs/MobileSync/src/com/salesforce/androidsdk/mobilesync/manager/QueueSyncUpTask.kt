@@ -386,7 +386,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val result = if (kind == SyncQueue.Kind.DELETE && SyncTarget.isLocalId(recordId)) {
             QueueSyncUpTarget.ReplayResult(Outcome.SUCCESS, serverChanged = false)
         } else try {
-            target.replay(syncManager, kind, sobjectType, recordId, changes, entry.optBoolean(SyncQueue.PLAIN_CREATE))
+            target.replay(syncManager, kind, sobjectType, recordId, changes, target.isPlainCreate(entry))
         } catch (e: Exception) {
             // No usable answer (IOException, unparseable body, missing id...): the sync fails
             recordFailure(target, entryId, entry, e.message ?: e.toString())
@@ -440,6 +440,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         recordEntryId: Long,
         error: String
     ) {
+        // A sync down may have saved the record, and dropped the entry, while the update was in flight: nothing to recover
+        if (SyncQueue.readEntry(store, entryId) == null) return
         if (sync.mergeMode == MergeMode.LEAVE_IF_CHANGED) {
             permanentError(target, entryId, entry, soupName, recordId, recordEntryId, error, forcePark = true)
             return
@@ -454,22 +456,26 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             permanentError(target, entryId, entry, soupName, recordId, recordEntryId, "Record $recordId does not exist in $soupName")
             return
         }
-        // The record carries the external id of an older upsert that is parked: re-creating it would let that upsert,
-        // once repaired and retried, land on the re-created record and overwrite this newer edit (unless a later
-        // entry of the record stays queued: it applies the newer edit again after the upsert)
-        val laterEntryOfRecord = SyncQueue.findEntriesReferencing(store, recordId).any {
+        // Re-creating the record is not safe, the update is parked instead, when
+        // - the record carries the external id of an older upsert that is parked: that upsert, once repaired and
+        //   retried, would land on the re-created record and overwrite this newer edit;
+        // - an entry of the record assigns the external id field: its value (maybe rounded, see the imprecise
+        //   external ids) would be posted from the row before that entry is validated.
+        val extField = target.externalIdFieldName
+        val extValue = extField?.let { SmartStore.project(record, it)?.toString() }?.takeIf { it.isNotEmpty() }
+        val assignsExternalId = extField != null && SyncQueue.findEntriesReferencing(store, recordId).any {
             it.optString(SyncQueue.SOUP_NAME) == soupName && it.optString(SyncQueue.RECORD_ID) == recordId &&
-                it.optLong(SyncQueue.SEQUENCE) > entry.optLong(SyncQueue.SEQUENCE)
+                it.optLong(SyncQueue.SEQUENCE) >= entry.optLong(SyncQueue.SEQUENCE) &&
+                it.optJSONObject(SyncQueue.CHANGES)?.has(extField) == true
         }
-        val extValue = target.externalIdFieldName?.let { SmartStore.project(record, it)?.toString() }?.takeIf { it.isNotEmpty() }
-        if (!laterEntryOfRecord && extValue != null && SyncQueue.parkedEntries(store).any {
+        if (assignsExternalId || (extValue != null && SyncQueue.parkedEntries(store).any {
                 it.optLong(SyncQueue.SEQUENCE) < entry.optLong(SyncQueue.SEQUENCE) &&
                     it.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name &&
                     it.optString(SyncQueue.SOBJECT_TYPE) == sobjectType &&
                     target.entryUpsertExternalId(it).equals(extValue, ignoreCase = true)
-            }
+            })
         ) {
-            permanentError(target, entryId, entry, soupName, recordId, recordEntryId, WAITS_FOR_UPSERT_ERROR, forcePark = true)
+            permanentError(target, entryId, entry, soupName, recordId, recordEntryId, NOT_RECREATED_ERROR, forcePark = true)
             return
         }
         // The sync may have been stopped while the update was in flight: do not go on to the POST
@@ -881,7 +887,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
     companion object {
         private const val TAG = "QueueSyncUpTask"
-        private const val WAITS_FOR_UPSERT_ERROR = "404 on update: not re-created, an older parked upsert has the same external id"
+        private const val NOT_RECREATED_ERROR = "404 on update: not re-created, an older parked upsert has the same external id or an entry of the record assigns it"
         private const val NO_FIELDLIST_ERROR = "404 on update: no fieldlist to re-create the record"
 
         private val locks = ConcurrentHashMap<String, ReentrantLock>()

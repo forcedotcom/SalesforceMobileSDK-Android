@@ -267,9 +267,19 @@ open class QueueSyncUpTarget : SyncUpTarget {
         }
     }
 
+    /**
+     * True if the CREATE must be a plain POST: flagged when its external id held a local id that was replaced, by the
+     * id of the record created (sync up), or by the server id of a record a sync down saved in place of the local one
+     */
+    internal fun isPlainCreate(entry: JSONObject): Boolean {
+        if (entry.optBoolean(SyncQueue.PLAIN_CREATE)) return true
+        val fields = entry.optJSONArray(SyncQueue.LOCAL_ID_FIELDS) ?: return false
+        return externalIdFieldName != null && (0 until fields.length()).any { fields.optString(it) == externalIdFieldName }
+    }
+
     /** [upsertExternalId] of a queue entry: no key if its external id value was flagged as imprecise when written */
     internal fun entryUpsertExternalId(entry: JSONObject): String? =
-        if (isImprecise(entry) || entry.optBoolean(SyncQueue.PLAIN_CREATE)) null else upsertExternalId(entry.optJSONObject(SyncQueue.CHANGES))
+        if (isImprecise(entry) || isPlainCreate(entry)) null else upsertExternalId(entry.optJSONObject(SyncQueue.CHANGES))
 
     /** [unsupportedExternalIdType] of a queue entry, including a value flagged as imprecise when written */
     internal fun entryUnsupportedExternalIdType(entry: JSONObject): String? =
