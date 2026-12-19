@@ -41,7 +41,19 @@ class SyncDownTask(syncManager: SyncManager, sync: SyncState, callback: SyncUpda
         val soupName = sync.soupName
         val target = sync.target as SyncDownTarget
         val mergeMode = sync.mergeMode
-        var maxTimeStamp = sync.maxTimeStamp
+        // An override of getIdsToSkip is read once per sync, before the first fetch (the policy of the app is the same for all pages)
+        target.idsToSkipOfSync = if (mergeMode == SyncState.MergeMode.LEAVE_IF_CHANGED && target.hasIdsToSkipOverride()) {
+            target.getIdsToSkip(syncManager, soupName)
+        } else null
+        try {
+            runPages(target, soupName, mergeMode, sync.maxTimeStamp)
+        } finally {
+            target.idsToSkipOfSync = null
+        }
+    }
+
+    private fun runPages(target: SyncDownTarget, soupName: String, mergeMode: SyncState.MergeMode, startTimeStamp: Long) {
+        var maxTimeStamp = startTimeStamp
         var records = target.startFetch(syncManager, maxTimeStamp)
         var countSaved = 0
         val totalSize = target.totalSize

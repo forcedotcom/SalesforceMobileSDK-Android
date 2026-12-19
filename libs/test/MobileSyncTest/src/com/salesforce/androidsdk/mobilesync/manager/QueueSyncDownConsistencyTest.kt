@@ -1029,6 +1029,32 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenOverrideOfGetIdsToSkipWhoseResultChangesBetweenPages_whenSyncDown_thenReadOnceAtStart() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(ACCOUNTS, "001B")
+        var calls = 0
+        var skip = emptySet<String>()
+        servePages(listOf(serverRecord("001A", "server-a")), listOf(serverRecord("001B", "server-b"))) {
+            skip = setOf("001B") // the app changes its policy while the sync runs
+        }
+        val target = object : SoqlSyncDownTarget("SELECT Id, Name FROM Account") {
+            override fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> {
+                calls++
+                return skip
+            }
+        }
+        // The task runs the target object itself (a sync reloaded from its JSON would lose the anonymous subclass)
+        val options = SyncOptions.optionsForSyncDown(MergeMode.LEAVE_IF_CHANGED)
+        val saved = manager.createSyncDown(target, options, ACCOUNTS, null)
+        val sync = SyncState(saved.id, SyncState.Type.syncDown, null, target, options, ACCOUNTS)
+        SyncDownTask(manager, sync, null).run()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(1, calls)
+        assertEquals("server-b", findRecord(ACCOUNTS, "001B")!!.getString("Name"))
+    }
+
+    @Test
     fun test_givenRecordEditedAfterStartBeforeItsPageSaved_whenSyncDownOverwrite_thenServerWinsAndEntryDropped() {
         insertCleanRecord(ACCOUNTS, "001A")
         insertCleanRecord(ACCOUNTS, "001B")
