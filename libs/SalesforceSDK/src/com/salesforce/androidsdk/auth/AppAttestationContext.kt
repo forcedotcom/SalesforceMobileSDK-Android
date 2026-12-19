@@ -27,22 +27,9 @@
 package com.salesforce.androidsdk.auth
 
 import com.salesforce.androidsdk.app.SalesforceSDKManager
-import com.salesforce.androidsdk.auth.AppAttestationClient.Companion.isOAuthTokenServerEligibleForAppAttestation
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.ATTESTATION_CREATED
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.ATTESTATION_UNAVAILABLE
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.CHALLENGE_UNAVAILABLE
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.CLIENT_UNAVAILABLE
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.DISABLED
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.GENERATION_STARTED
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.UNSUPPORTED_SERVER
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Operation
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestBindOperation
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestReserveLogin
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestRestoreOperation
-import java.net.URI
 
 /**
- * Captures App Attestation transactions and generates Attestation.
+ * Captures and scopes App Attestation authentication transactions.
  *
  * This object is not intended for public use outside of Salesforce Mobile SDK.
  */
@@ -52,8 +39,7 @@ internal object AppAttestationContext {
     private val currentTransaction = ThreadLocal<AppAttestationTransaction?>()
 
     /**
-     * Captures appAttestationEnabled and an optional test reservation for one
-     * authentication transaction.
+     * Captures appAttestationEnabled for one authentication transaction.
      *
      * This method is not intended for public use outside of Salesforce Mobile
      * SDK.
@@ -61,8 +47,7 @@ internal object AppAttestationContext {
     fun captureAppAttestationTransaction(
         manager: SalesforceSDKManager,
     ): AppAttestationTransaction {
-        val enabled = manager.appAttestationEnabled
-        return AppAttestationTransaction(enabled, appAttestationTestReserveLogin(enabled))
+        return AppAttestationTokenRequest.captureTransaction(manager)
     }
 
     /**
@@ -95,103 +80,13 @@ internal object AppAttestationContext {
         if (grant != "authorization_code" && grant != "hybrid_auth_code") return null
         return currentTransaction.get().also { currentTransaction.remove() }
     }
-
-    /**
-     * Generates App Attestation using [enabled], [server] and [clientId]. A
-     * JWT-bearer [grant] without a client ID uses [server]'s configured client.
-     * Returns null when App Attestation is disabled, the server or client ID is
-     * ineligible, or Salesforce App Attestation ECA Plug-In challenge
-     * acquisition or App Attestation generation returns null. Propagates
-     * generation exceptions and restores the previous observation context on
-     * return or exception.
-     *
-     * [testOperation] supplies optional test callbacks for observing or
-     * modifying App Attestation stages. Null uses ordinary App Attestation
-     * behavior.
-     *
-     * This method is not intended for public use outside of Salesforce Mobile
-     * SDK.
-     */
-    @JvmStatic
-    fun collectAppAttestationForTokenRequest(
-        manager: SalesforceSDKManager,
-        enabled: Boolean,
-        server: URI,
-        clientId: String?,
-        testOperation: Operation?,
-        grant: String? = null,
-    ): String? {
-        if (!enabled) {
-            testOperation?.onEvent(DISABLED)
-            return null
-        }
-        if (!isOAuthTokenServerEligibleForAppAttestation(server)) {
-            testOperation?.onEvent(UNSUPPORTED_SERVER)
-            return null
-        }
-
-        /*
-         * Test support: bind Salesforce App Attestation ECA Plug-In challenge
-         * and Google Play Integrity Token observations.
-         */
-        val previousTestOperation = appAttestationTestBindOperation(testOperation)
-        try {
-            val client = manager.appAttestationClient ?: run {
-                testOperation?.onEvent(CLIENT_UNAVAILABLE)
-                return null
-            }
-
-            /*
-             * Test support: optionally skip Salesforce App Attestation ECA
-             * Plug-In challenge acquisition.
-             */
-            if (testOperation?.beforeChallenge() == false) return null
-            testOperation?.onEvent(GENERATION_STARTED)
-            val challenge = if (clientId == null && grant == "urn:ietf:params:oauth:grant-type:jwt-bearer") {
-                client.fetchChallengeForJwtBearerBlocking(server)
-            } else client.fetchChallengeForTokenBlocking(server, clientId)
-            if (challenge == null) {
-                testOperation?.onEvent(CHALLENGE_UNAVAILABLE)
-                return null
-            }
-
-            /*
-             * Test support: optionally replace the Salesforce App Attestation
-             * ECA Plug-In challenge input.
-             */
-            val input = if (testOperation == null) challenge
-            else testOperation.challengeInput(challenge) ?: return null
-            val attestation = client.createAppAttestationBlocking(input)
-            testOperation?.onEvent(if (attestation == null) ATTESTATION_UNAVAILABLE else ATTESTATION_CREATED)
-            // Test support: optionally omit the App Attestation parameter.
-            return if (testOperation == null) attestation else testOperation.attestationParameter(attestation)
-        } finally {
-            appAttestationTestRestoreOperation(testOperation, previousTestOperation)
-        }
-    }
 }
 
 /**
- * App Attestation enablement and optional test reservation captured for one
- * authentication transaction.
- *
- * This class is not intended for public use outside of Salesforce Mobile SDK.
+ * App Attestation enablement captured for one authentication transaction.
  */
 internal class AppAttestationTransaction(
 
-    /**
-     * The transaction's captured appAttestationEnabled value.
-     *
-     * This property is not intended for public use outside of Salesforce Mobile
-     * SDK.
-     */
+    /** The transaction's captured appAttestationEnabled value. */
     val enabled: Boolean,
-
-    /**
-     * An opaque app-owned App Attestation test reservation, or null without
-     * installed controls.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    val testReservation: Any?,
 )

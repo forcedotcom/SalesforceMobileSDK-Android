@@ -36,10 +36,6 @@ import com.google.android.play.core.integrity.StandardIntegrityManager.PrepareIn
 import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenProvider
 import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenRequest
 import com.google.android.play.core.integrity.model.StandardIntegrityErrorCode.INTEGRITY_TOKEN_PROVIDER_INVALID
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.INTEGRITY_TASK_CALLBACK_RECEIVED
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.INTEGRITY_TOKEN_REQUESTED
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.Event.PROVIDER_PREPARATION_REQUESTED
-import com.salesforce.androidsdk.auth.AppAttestationTestHooks.appAttestationTestCurrentOperation
 import com.salesforce.androidsdk.config.LoginServerManager.WELCOME_LOGIN_URL
 import com.salesforce.androidsdk.config.LoginServerManager.isPoolServer
 import com.salesforce.androidsdk.rest.AppAttestationChallengeApiClient
@@ -135,18 +131,14 @@ class AppAttestationClient(
     @Synchronized
     @VisibleForTesting
     internal fun prepareIntegrityTokenProvider(): Task<StandardIntegrityTokenProvider> {
-        // Test support: observe Integrity Token Provider preparation.
-        val testOperation = appAttestationTestCurrentOperation()
-        testOperation?.onEvent(PROVIDER_PREPARATION_REQUESTED)
-        return integrityManager.prepareIntegrityToken(
+        return AppAttestationPlatformRequests.prepareProvider(
+            integrityManager,
             PrepareIntegrityTokenRequest.builder()
                 .setCloudProjectNumber(googleCloudProjectId)
                 .build(),
         ).addOnSuccessListener { provider ->
-            testOperation?.onEvent(INTEGRITY_TASK_CALLBACK_RECEIVED)
             onPrepareIntegrityTokenProviderSuccess(provider)
         }.addOnFailureListener { error ->
-            testOperation?.onEvent(INTEGRITY_TASK_CALLBACK_RECEIVED)
             onPrepareIntegrityTokenProviderFailure(error)
         }.also { integrityTokenProviderPreparation = it }
     }
@@ -221,21 +213,13 @@ class AppAttestationClient(
             .digest(appAttestationChallenge.toByteArray(UTF_8))
         val salesforceAppAttestationChallengeHashHexString = salesforceAppAttestationChallengeHashByteArray.joinToString("") { "%02x".format(it) }
 
-        // Test support: observe Google Play Integrity Token requests.
-        val testOperation = appAttestationTestCurrentOperation()
-        testOperation?.onEvent(INTEGRITY_TOKEN_REQUESTED)
-
         // Request the Google Play Integrity Token.
-        val integrityTokenResponse = integrityTokenProviderResolved.request(
+        val integrityTokenResponse = AppAttestationPlatformRequests.requestToken(
+            integrityTokenProviderResolved,
             StandardIntegrityTokenRequest.builder()
                 .setRequestHash(salesforceAppAttestationChallengeHashHexString)
                 .build()
         )
-
-        // Test support: observe completion with the captured callbacks.
-        if (testOperation != null) {
-            integrityTokenResponse.addOnCompleteListener { testOperation.onEvent(INTEGRITY_TASK_CALLBACK_RECEIVED) }
-        }
 
         /*
          * Wait for the Google Play Integrity API response and return the

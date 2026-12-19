@@ -132,8 +132,8 @@ class AppAttestationContextTest {
      * This is for test purposes only and not intended for production use.
      */
     @Test fun test_givenNestedBrowserContext_whenBlockThrows_thenPreviousCaptureIsRestored() {
-        val outer = AppAttestationTransaction(true, null)
-        val inner = AppAttestationTransaction(false, null)
+        val outer = AppAttestationTransaction(true)
+        val inner = AppAttestationTransaction(false)
         withAppAttestationTransaction(outer) {
             assertThrows(IllegalStateException::class.java) {
                 withAppAttestationTransaction(inner) { error("synthetic-block-failure") }

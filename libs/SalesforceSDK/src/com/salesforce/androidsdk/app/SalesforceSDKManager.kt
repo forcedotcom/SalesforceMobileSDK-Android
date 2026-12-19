@@ -100,6 +100,7 @@ import com.salesforce.androidsdk.app.Features.FEATURE_NATIVE_LOGIN
 import com.salesforce.androidsdk.app.SalesforceSDKManager.Theme.DARK
 import com.salesforce.androidsdk.app.SalesforceSDKManager.Theme.SYSTEM_DEFAULT
 import com.salesforce.androidsdk.auth.AppAttestationClient
+import com.salesforce.androidsdk.auth.AppAttestationInitialization
 import com.salesforce.androidsdk.auth.AuthenticatorService.KEY_BEACON_CHILD_CONSUMER_KEY
 import com.salesforce.androidsdk.auth.AuthenticatorService.KEY_BEACON_CHILD_CONSUMER_SECRET
 import com.salesforce.androidsdk.auth.AuthenticatorService.KEY_CONTENT_SID
@@ -351,19 +352,6 @@ open class SalesforceSDKManager protected constructor(
         }
 
     /**
-     * Whether a Google Play Integrity Token Provider preparation attempt has
-     * been requested for a configured Google Cloud Project ID.
-     *
-     * A true value does not establish successful App Attestation client
-     * construction or Google Play Integrity Token Provider readiness.
-     *
-     * This is for test purposes only and not intended for production use.
-     */
-    @Volatile
-    internal var isAppAttestationWarmupRequested = false
-        private set
-
-    /**
      * Creates the shared App Attestation client if needed. App Attestation
      * client construction starts asynchronous Google Play Integrity Token
      * Provider preparation for the configured Google Cloud Project ID,
@@ -376,8 +364,7 @@ open class SalesforceSDKManager protected constructor(
      */
     private fun startAppAttestationWarmup() {
         if (!appAttestationConfigured) return
-        isAppAttestationWarmupRequested = true
-        appAttestationClient
+        AppAttestationInitialization.start(this)
     }
 
     /**

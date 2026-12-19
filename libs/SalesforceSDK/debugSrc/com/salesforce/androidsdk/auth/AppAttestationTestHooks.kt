@@ -127,7 +127,7 @@ internal object AppAttestationTestHooks {
      */
     @JvmStatic
     @Suppress("unused") // Invoked by the App Attestation reflection adapter.
-    fun appAttestationTestWarmupRequested(manager: SalesforceSDKManager) = manager.isAppAttestationWarmupRequested
+    fun appAttestationTestWarmupRequested(manager: SalesforceSDKManager) = AppAttestationDebugState.wasWarmupRequested(manager)
 
     /**
      * App Attestation generation and Google Play Integrity request stages.
