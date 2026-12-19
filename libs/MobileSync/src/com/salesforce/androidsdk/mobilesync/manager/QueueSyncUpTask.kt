@@ -479,7 +479,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             return
         }
         // The app may have removed the soup, or the row, while the update was in flight
-        val record = if (store.hasSoup(soupName)) store.retrieve(soupName, recordEntryId).optJSONObject(0) else null
+        // (one transaction: the soup cannot be removed between the check and the read)
+        val record = SyncQueue.inTransaction(store, soupName) { rowOfRecord(target, soupName, recordEntryId, recordId) }
         if (record == null) {
             permanentError(target, entryId, entry, soupName, recordId, recordEntryId, "Record $recordId does not exist in $soupName")
             return
@@ -499,7 +500,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         var rowGone = false
         val built = SyncQueue.inTransaction(store, soupName) {
             val freshEntry = SyncQueue.readEntry(store, entryId) ?: return@inTransaction null
-            val freshRecord = if (store.hasSoup(soupName)) store.retrieve(soupName, recordEntryId).optJSONObject(0) else null
+            val freshRecord = rowOfRecord(target, soupName, recordEntryId, recordId)
             if (freshRecord == null) {
                 rowGone = true
                 return@inTransaction null
@@ -611,6 +612,17 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             -1L
         }
 
+    /**
+     * The row at [recordEntryId] if it is still the row of [recordId] (null when the soup or the row is gone, or when a soup
+     * the app dropped and created again put another record at that soup entry id). Call it inside a transaction.
+     */
+    @Throws(JSONException::class)
+    private fun rowOfRecord(target: QueueSyncUpTarget, soupName: String, recordEntryId: Long, recordId: String): JSONObject? {
+        if (recordEntryId == -1L || !store.hasSoup(soupName)) return null
+        val row = store.retrieve(soupName, recordEntryId).optJSONObject(0) ?: return null
+        return row.takeIf { orderKey(it.optString(target.idFieldName)) == orderKey(recordId) }
+    }
+
     @Throws(JSONException::class)
     private fun onSuccess(
         target: QueueSyncUpTarget,
@@ -634,7 +646,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             }
             store.delete(SyncQueue.QUEUE_SOUP, entryId)
             // The soup may have been removed by the app while the request was in flight: nothing to update locally
-            val record = if (store.hasSoup(soupName)) store.retrieve(soupName, recordEntryId).optJSONObject(0) else null
+            // and the row must still be the record's: the app may have replaced the soup, and a new row can take the soup entry id
+            val record = rowOfRecord(target, soupName, recordEntryId, recordId)
             when (kind) {
                 SyncQueue.Kind.CREATE -> {
                     if (serverId.isNullOrBlank()) throw MobileSyncException("No id returned for $recordId")
@@ -820,11 +833,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             // Checked under the lock of the save paths of a sync down: one that commits later cannot drop the entry under the write
             if (isGone(entryId)) return@inTransaction false
             block(target, soupName, recordId, entry)
-            if (recordEntryId != -1L && store.hasSoup(soupName)) {
-                store.retrieve(soupName, recordEntryId).optJSONObject(0)?.let { record ->
-                    record.put(SyncTarget.LAST_ERROR, error)
-                    updateOrThrow(soupName, record, recordEntryId)
-                }
+            rowOfRecord(target, soupName, recordEntryId, recordId)?.let { record ->
+                record.put(SyncTarget.LAST_ERROR, error)
+                updateOrThrow(soupName, record, recordEntryId)
             }
             // Only the failure fields go on the row as it is now: a sync down may have remapped its references meanwhile
             val fresh = SyncQueue.readEntry(store, entryId) ?: return@inTransaction false

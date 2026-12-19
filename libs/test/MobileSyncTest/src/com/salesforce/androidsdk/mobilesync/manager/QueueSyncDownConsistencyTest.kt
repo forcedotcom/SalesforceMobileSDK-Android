@@ -779,6 +779,43 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenUniqueKeyMovedToIdHolderRow_whenOverwriteSave_thenNoTwoRowsShareKeyOrId() {
+        val (_, target) = clashSetup()
+        // The server moved the key of 001A to 001B (the incoming record has no soup entry id)
+        val moved = clashRecord(0L).also { it.remove(SmartStore.SOUP_ENTRY_ID); it.put("ExtId__c", "A") }
+
+        target.saveRecordsToLocalStore(manager, "ext", JSONArray().put(moved), 1L)
+
+        assertEquals(1, rowsWithId("001B"))
+        assertEquals(1, store.query(QuerySpec.buildExactQuerySpec("ext", "ExtId__c", "A", null, null, 10), 0).length())
+    }
+
+    @Test
+    fun test_givenBriefcaseCustomKeyAndOverrideSkippingSalesforceId_whenSaveLeaveIfChanged_thenRecordSkipped() {
+        store.registerSoup(
+            "custom",
+            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("MyId", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+        )
+        store.create(
+            "custom",
+            JSONObject().put("Id", "001S").put("MyId", "KEY").put("Name", "n").put("attributes", JSONObject().put("type", "Thing"))
+                .put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_CREATED, false)
+                .put(SyncTarget.LOCALLY_UPDATED, false).put(SyncTarget.LOCALLY_DELETED, false)
+        )
+        val target = object : BriefcaseSyncDownTarget(listOf(BriefcaseObjectInfo("custom", "Thing", listOf("Id", "MyId", "Name"), "MyId"))) {
+            override fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> = setOf("001S")
+        }
+        val page = JSONArray().put(
+            JSONObject().put("Id", "001S").put("MyId", "KEY").put("Name", "server").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000")
+                .put("attributes", JSONObject().put("type", "Thing"))
+        )
+
+        target.saveRecordsToLocalStore(manager, "custom", page, 1L, MergeMode.LEAVE_IF_CHANGED)
+
+        assertEquals("n", store.query(QuerySpec.buildExactQuerySpec("custom", "MyId", "KEY", null, null, 10), 0).getJSONObject(0).getString("Name"))
+    }
+
+    @Test
     fun test_givenOverrideReturningOldKey_whenIncomingNewKeyNamesOldRow_thenSaved() {
         store.registerSoup(
             "ext",

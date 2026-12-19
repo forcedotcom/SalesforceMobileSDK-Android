@@ -1206,6 +1206,25 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_givenDeleteInFlight_whenSoupDroppedAndRecreatedWithOtherRecord_thenOtherRecordKept() {
+        insertCleanRecord(ACCOUNTS, "001R", "Account")
+        manager.deleteLocal(ACCOUNTS, "001R")
+        client.onRequest = {
+            if (it.method == RestMethod.DELETE) {
+                // The app replaces the record soup: its first row takes the soup entry id of the deleted record
+                store.dropSoup(ACCOUNTS)
+                registerRecordSoup(ACCOUNTS)
+                insertCleanRecord(ACCOUNTS, "001N", "Account")
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertNotNull(findRecord(ACCOUNTS, "001N"))
+    }
+
+    @Test
     fun test_givenRejectedUpsertAndRecordGone_whenEditAssignsItsExternalId_thenNoRecreateAndLaterEditWinsAfterRetry() {
         insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Secret" to "no"))
         // U: a local upsert that will be rejected, its destination lookup answers 404 (nothing there yet)

@@ -192,9 +192,9 @@ open class BriefcaseSyncDownTarget internal constructor(
                 for (i in 0 until records.length()) {
                     val record = records.getJSONObject(i)
                     val info = getMatchingBriefcaseInfo(record)
-                    // An override is compared on the incoming key only (as before the row-key check existed)
+                    // An override is compared as it was before the row-key check existed: on the incoming Id, and on the incoming key
                     val ids = info?.let {
-                        if (overrides) listOfNotNull(SmartStore.project(record, it.idFieldName)?.toString())
+                        if (overrides) listOfNotNull(record.optString(Constants.ID).takeIf { id -> id.isNotEmpty() }, SmartStore.project(record, it.idFieldName)?.toString()).distinct()
                         else savedKeys(smartStore, it.soupName, record, it.idFieldName)
                     }.orEmpty()
                     val dirty = info?.let {

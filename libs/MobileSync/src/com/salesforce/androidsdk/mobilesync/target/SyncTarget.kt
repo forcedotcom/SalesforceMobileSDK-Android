@@ -217,7 +217,23 @@ abstract class SyncTarget @JvmOverloads constructor(
         // A soup entry id naming a row whose Id differs from the incoming one, while another row already holds the incoming
         // Id, cannot be honored (two rows would end up with the same Id and the queued edit could not replay): the save
         // targets the row that holds the Id, whatever the configured key of the target
-        clashingHolderRow(smartStore, soupName, record, idFieldName)?.let { record.put(SmartStore.SOUP_ENTRY_ID, it) }
+        clashingHolderRow(smartStore, soupName, record, idFieldName)?.let { holder ->
+            // Another row may hold the incoming custom key (the server moved a unique key from that record to this one): its key
+            // is stale, and left in place it would make the lookup on the key find two rows. It is cleared; the record comes
+            // back with its own key at its next sync down
+            if (idFieldName != null && idFieldName != Constants.ID && smartStore.hasIndexForPath(soupName, idFieldName)) {
+                SmartStore.project(record, idFieldName)?.let { key ->
+                    val other = try { smartStore.lookupSoupEntryId(soupName, idFieldName, key.toString()) } catch (e: SmartStore.SmartStoreException) { -1L }
+                    if (other != -1L && other != holder) {
+                        smartStore.retrieve(soupName, other).optJSONObject(0)?.let { stale ->
+                            stale.remove(idFieldName)
+                            smartStore.update(soupName, stale, other, false)
+                        }
+                    }
+                }
+            }
+            record.put(SmartStore.SOUP_ENTRY_ID, holder)
+        }
         val queueId = queueIdBeforeSave(smartStore, soupName, record, idFieldName)
         // Read before the save: a local id used by rows of several soups (legacy data) cannot be attributed to one record
         val ambiguous = queueId != null && isLocalId(queueId) && SyncQueue.soupsUsingId(smartStore, null, queueId).size >= 2
