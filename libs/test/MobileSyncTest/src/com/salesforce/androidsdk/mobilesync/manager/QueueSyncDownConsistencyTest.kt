@@ -472,6 +472,27 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenLocalCreateAndRecordCarryingItsSoupEntryIdWithOtherId_whenSaveRecords_thenCreateDroppedAndDependantsRepointed() {
+        manager.createLocal(ACCOUNTS, JSONObject().put("Id", "local_a").put("Name", "l").put("attributes", JSONObject().put("type", "Account")))
+        manager.createLocal(CONTACTS, JSONObject().put("Id", "local_c").put("LastName", "l").put("AccountId", "local_a").put("attributes", JSONObject().put("type", "Contact")))
+        assertEquals(2, queueEntries().length())
+        val rowId = findRecord(ACCOUNTS, "local_a")!!.getLong(SmartStore.SOUP_ENTRY_ID)
+        val target = SoqlSyncDownTarget("SELECT Id FROM Account")
+
+        // A custom target on the default Id field replaces the local row: the record carries the row's soup entry id
+        target.saveRecordsToLocalStore(
+            manager, ACCOUNTS,
+            JSONArray().put(serverRecord("001S", "server-a").put(SmartStore.SOUP_ENTRY_ID, rowId)),
+            1L
+        )
+
+        val entries = queueEntries()
+        assertEquals(1, entries.length())
+        assertEquals("local_c", entries.getJSONObject(0).getString(SyncQueue.RECORD_ID))
+        assertEquals("001S", entries.getJSONObject(0).getJSONObject(SyncQueue.CHANGES).getString("AccountId"))
+    }
+
+    @Test
     fun test_givenChildMovedToOtherParentLocally_whenParentChildrenSaveLeaveIfChanged_thenIncomingTreeOfOldParentSkipped() {
         insertCleanRecord(ACCOUNTS, "001A")
         insertCleanRecord(ACCOUNTS, "001B")

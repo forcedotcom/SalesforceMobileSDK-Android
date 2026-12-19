@@ -183,8 +183,6 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         if (isExempt(entry)) return false
         if (dependsOnBlocked(target, entry)) return true
         val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
-        val kind = entry.optString(SyncQueue.KIND)
-        val changes = entry.optJSONObject(SyncQueue.CHANGES)
         // An upsert can land on an existing record that has a blocked entry
         val externalId = if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name) target.entryUpsertExternalId(entry) else null
         if (externalId != null) {
@@ -198,14 +196,19 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 }
             }
         }
-        // An UPDATE that gives a blocked upsert's external id to its record, together with other fields, cannot be sent: the
-        // older upsert would land on that record at the next run and overwrite those newer fields. (Alone, the key is
-        // harmless: later entries of that record wait.)
-        if (kind == SyncQueue.Kind.UPDATE.name && changes != null && changes.length() > 1) {
-            val assigned = target.upsertExternalId(changes)
-            if (assigned != null && (sobjectType to assigned.lowercase()) in blockedUpserts) return true
-        }
-        return false
+        return assignsBlockedUpsertKey(target, entry)
+    }
+
+    /**
+     * An UPDATE that gives a blocked upsert's external id to its record, together with other fields, cannot be sent: the
+     * older upsert would land on that record at the next run and overwrite those newer fields. (Alone, the key is
+     * harmless: later entries of that record wait.) Needs no request, so also applies when the dependants are parked.
+     */
+    private fun assignsBlockedUpsertKey(target: QueueSyncUpTarget, entry: JSONObject): Boolean {
+        val changes = entry.optJSONObject(SyncQueue.CHANGES)
+        if (entry.optString(SyncQueue.KIND) != SyncQueue.Kind.UPDATE.name || changes == null || changes.length() <= 1) return false
+        val assigned = target.upsertExternalId(changes) ?: return false
+        return (entry.optString(SyncQueue.SOBJECT_TYPE) to assigned.lowercase()) in blockedUpserts
     }
 
     private fun hasAcceptedUnresolvedCreate(soupName: String, recordId: String): Boolean =
@@ -297,7 +300,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         // ([applyLaterBlocks]), not now: an earlier independent entry of the same record must still be sent.
         val saved = Quadruple(HashSet(blockedRecords), HashSet(blockedTypedIds), HashSet(blockedUpserts), HashSet(blockedIds))
         for (candidate in SyncQueue.pendingEntriesAfter(store, root.getLong(SyncQueue.SEQUENCE))) {
-            if (isExempt(candidate) || !dependsOnBlocked(target, candidate)) continue
+            if (isExempt(candidate) || !(dependsOnBlocked(target, candidate) || assignsBlockedUpsertKey(target, candidate))) continue
             val soupName = candidate.optString(SyncQueue.SOUP_NAME)
             val recordId = mapId(soupName, candidate.optString(SyncQueue.RECORD_ID))
             block(target, soupName, recordId, candidate)
@@ -456,25 +459,33 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             permanentError(target, entryId, entry, soupName, recordId, recordEntryId, "Record $recordId does not exist in $soupName")
             return
         }
-        // Re-creating the record is not safe, the update is parked instead, when
-        // - the record carries the external id of an older upsert that is parked: that upsert, once repaired and
-        //   retried, would land on the re-created record and overwrite this newer edit;
-        // - an entry of the record assigns the external id field: its value (maybe rounded, see the imprecise
-        //   external ids) would be posted from the row before that entry is validated.
+        // Re-create only when it is clearly safe, otherwise park the update. It is not safe when
+        // - another entry of the record is parked or was deferred (the row holds fields of edits that are not
+        //   validated yet, and the re-create would post them);
+        // - an entry of the record assigns the external id field (its value, maybe rounded, would be posted
+        //   from the row before that entry is validated);
+        // - the record's external id is the one of an older upsert that is parked (that upsert, once repaired and
+        //   retried, would land on the re-created record and overwrite this newer edit). Both sides are
+        //   compared in the canonical form of the upsert key (a Double cached as 1.0E-5 is key 0.00001).
         val extField = target.externalIdFieldName
-        val extValue = extField?.let { SmartStore.project(record, it)?.toString() }?.takeIf { it.isNotEmpty() }
-        val assignsExternalId = extField != null && SyncQueue.findEntriesReferencing(store, recordId).any {
+        val recordEntries = SyncQueue.findEntriesReferencing(store, recordId).filter {
             it.optString(SyncQueue.SOUP_NAME) == soupName && it.optString(SyncQueue.RECORD_ID) == recordId &&
-                it.optLong(SyncQueue.SEQUENCE) >= entry.optLong(SyncQueue.SEQUENCE) &&
-                it.optJSONObject(SyncQueue.CHANGES)?.has(extField) == true
+                it.getLong(SmartStore.SOUP_ENTRY_ID) != entryId
         }
-        if (assignsExternalId || (extValue != null && SyncQueue.parkedEntries(store).any {
-                it.optLong(SyncQueue.SEQUENCE) < entry.optLong(SyncQueue.SEQUENCE) &&
-                    it.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name &&
-                    it.optString(SyncQueue.SOBJECT_TYPE) == sobjectType &&
-                    target.entryUpsertExternalId(it).equals(extValue, ignoreCase = true)
-            })
-        ) {
+        val otherParked = recordEntries.any { it.optString(SyncQueue.STATUS) == SyncQueue.Status.PARKED.name }
+        val assignsExternalId = extField != null && recordEntries.any {
+            it.optLong(SyncQueue.SEQUENCE) >= entry.optLong(SyncQueue.SEQUENCE) && it.optJSONObject(SyncQueue.CHANGES)?.has(extField) == true
+        }
+        val rawKey = extField?.let { SmartStore.project(record, it) }?.takeIf { it != JSONObject.NULL && it.toString().isNotEmpty() }
+        val key = rawKey?.let { target.upsertExternalId(JSONObject().put(extField, it)) }
+        // A value that has no canonical key (a number that cannot be written exactly) cannot be compared: park
+        val matchesParkedUpsert = rawKey != null && (key == null || SyncQueue.parkedEntries(store).any {
+            it.optLong(SyncQueue.SEQUENCE) < entry.optLong(SyncQueue.SEQUENCE) &&
+                it.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name &&
+                it.optString(SyncQueue.SOBJECT_TYPE) == sobjectType &&
+                target.entryUpsertExternalId(it).equals(key, ignoreCase = true)
+        })
+        if (otherParked || assignsExternalId || matchesParkedUpsert) {
             permanentError(target, entryId, entry, soupName, recordId, recordEntryId, NOT_RECREATED_ERROR, forcePark = true)
             return
         }
@@ -532,6 +543,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         serverId: String?
     ) {
         SyncQueue.inTransaction(store, soupName) {
+            // A sync down may have dropped the entry while it was in flight (and the app queued new edits since)
+            val stillQueued = SyncQueue.readEntry(store, entryId) != null
             store.delete(SyncQueue.QUEUE_SOUP, entryId)
             val record = store.retrieve(soupName, recordEntryId).optJSONObject(0)
             when (kind) {
@@ -584,8 +597,11 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 SyncQueue.Kind.DELETE -> {
                     // The record is gone: its other entries (a rejected CREATE or UPDATE, for instance)
                     // have nothing left to apply to
-                    SyncQueue.deleteEntriesForRecord(store, soupName, recordId)
-                    if (record != null) store.delete(soupName, recordEntryId)
+                    // Unless a sync down dropped the DELETE meanwhile: the record is the one it saved, the entries are new edits
+                    if (stillQueued) {
+                        SyncQueue.deleteEntriesForRecord(store, soupName, recordId)
+                        if (record != null) store.delete(soupName, recordEntryId)
+                    }
                 }
             }
         }
@@ -887,7 +903,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
     companion object {
         private const val TAG = "QueueSyncUpTask"
-        private const val NOT_RECREATED_ERROR = "404 on update: not re-created, an older parked upsert has the same external id or an entry of the record assigns it"
+        private const val NOT_RECREATED_ERROR = "404 on update: not re-created, the record has other parked entries, an older parked upsert has its external id or an entry assigns it"
         private const val NO_FIELDLIST_ERROR = "404 on update: no fieldlist to re-create the record"
 
         private val locks = ConcurrentHashMap<String, ReentrantLock>()

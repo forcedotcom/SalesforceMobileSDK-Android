@@ -517,6 +517,88 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_given404OnUpdate_whenLaterEditOfTheRecordWasParkedAsDependant_thenNoRecreate() {
+        insertCleanRecord(ACCOUNTS, "001A", "Account")
+        insertCleanRecord(ACCOUNTS, "001B", "Account")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "a1")) // rejected
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "First"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "Second").put("ParentId", "001A")) // parked: depends on A
+        client.responder = {
+            when {
+                it.path.endsWith("Account/001A") -> Reply(400, REJECTED)
+                it.path.endsWith("Account/001B") -> Reply(404, NOT_FOUND)
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name", "ParentId"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // The row holds the fields of the parked edit: posting it would send what the queue did not validate
+        assertEquals(client.requestLines().toString(), 0, client.requestLines().count { it.startsWith("POST") })
+        assertEquals(listOf("PARKED", "PARKED", "PARKED"), statuses())
+    }
+
+    @Test
+    fun test_given404OnUpdate_whenNumericExternalIdMatchesOlderParkedUpsertKey_thenNoRecreate() {
+        // Cached as the double 1.0E-5, the key of the upsert is its canonical form 0.00001
+        insertCleanRecord(ACCOUNTS, "001U", "Account", mapOf("ExtId__c" to 1.0E-5))
+        manager.createLocal(ACCOUNTS, account("local_u").put("ExtId__c", java.math.BigDecimal("0.00001"))) // older upsert, rejected
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "newer")) // record deleted on the server
+        client.responder = {
+            when {
+                it.path.contains("ExtId__c/") && it.method == RestMethod.PATCH -> Reply(400, REJECTED)
+                it.method == RestMethod.GET -> Reply(404, NOT_FOUND)
+                it.path.endsWith("Account/001U") -> Reply(404, NOT_FOUND)
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"), SyncOptions.optionsForSyncUp(listOf("Name", "ExtId__c"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(client.requestLines().toString(), 0, client.requestLines().count { it.startsWith("POST") })
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+    }
+
+    @Test
+    fun test_givenDeleteDroppedByASyncDownWhileInFlight_whenAnEditWasQueuedMeanwhile_thenDeleteSuccessKeepsRecordAndEdit() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account")
+        manager.deleteLocal(ACCOUNTS, "001U")
+        client.responder = { Reply(204, "") }
+        var done = false
+        client.onRequest = {
+            if (!done) {
+                done = true
+                SyncQueue.dropEntries(store, ACCOUNTS, listOf("001U")) // OVERWRITE sync down saved the record, clean
+                findRecord(ACCOUNTS, "001U")!!.let {
+                    store.update(ACCOUNTS, it.put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_DELETED, false), it.getLong(SmartStore.SOUP_ENTRY_ID))
+                }
+                manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "edited")) // the app edits it again
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertNotNull(findRecord(ACCOUNTS, "001U"))
+        assertEquals(1, queueEntries().length())
+        assertEquals("UPDATE", queueEntries().getJSONObject(0).getString(SyncQueue.KIND))
+    }
+
+    @Test
+    fun test_givenMaxAttemptsReachedByUpsert_whenLaterEditOfOtherRecordAssignsItsKeyWithOtherFields_thenParkedAsDependant() {
+        insertCleanRecord(ACCOUNTS, "001B", "Account")
+        manager.createLocal(ACCOUNTS, account("local_u").put("ExtId__c", "K"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "n").put("ExtId__c", "K"))
+        client.responder = { if (it.method == RestMethod.GET) Reply(404, NOT_FOUND) else Reply(503, "[]") }
+
+        runQueueSync(QueueSyncUpTarget("ExtId__c", maxAttempts = 1))
+
+        assertEquals(listOf("PARKED", "PARKED"), statuses())
+    }
+
+    @Test
     fun test_given404OnUpdateWithOverwriteWithoutFieldlist_whenSyncUp_thenParkedWithExplicitError() {
         insertCleanRecord(ACCOUNTS, "001U", "Account")
         manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
@@ -989,7 +1071,7 @@ class QueueErrorPolicyTest {
         0
     )
 
-    private fun insertCleanRecord(soup: String, id: String, type: String, extra: Map<String, String> = emptyMap()) {
+    private fun insertCleanRecord(soup: String, id: String, type: String, extra: Map<String, Any> = emptyMap()) {
         val record = JSONObject()
             .put("Id", id)
             .put("Name", "name-$id")
