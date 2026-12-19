@@ -267,6 +267,12 @@ open class LoginViewModel(
     private var authorizationUsesWebServerFlow: Boolean? = null
 
     /**
+     * The OAuth login server for the published authorization URL, or null
+     * before an authorization URL has been generated.
+     */
+    private var authorizationServer: String? = null
+
+    /**
      * Determines whether OAuth authorization requires Web Server Flow using
      * [capturedAppAttestationEnabled] and [sdkManager]'s authentication
      * settings.
@@ -616,6 +622,7 @@ open class LoginViewModel(
         // callback URL match and doCodeExchange's consumerKey/redirectUri) use the
         // migration config rather than the default boot config.
         oAuthConfig = migrationOAuthConfig
+        authorizationServer = server
 
         val codeVerifier = getRandom128ByteKey().also { codeVerifier = it }
         appAttestationTransaction = captureAppAttestationTransaction(sdkManager)
@@ -649,6 +656,7 @@ open class LoginViewModel(
     /**
      * OAuth authorization URLs and their matching token-exchange state.
      *
+     * @property server The OAuth login server for these URLs and code exchange.
      * @property config The OAuth client configuration for these URLs.
      * @property codeVerifier The PKCE verifier for these URLs' code challenge.
      * @property attestationTransaction The App Attestation transaction.
@@ -657,6 +665,7 @@ open class LoginViewModel(
      * @property webViewUrl The URL for the selected WebView OAuth flow.
      */
     private class AuthorizationUrls(
+        val server: String,
         val config: OAuthConfig,
         val codeVerifier: String,
         val attestationTransaction: AppAttestationTransaction,
@@ -730,7 +739,7 @@ open class LoginViewModel(
             loginHint = null
 
             AuthorizationUrls(
-                config, codeVerifier, attestationTransaction, webServerFlow,
+                server, config, codeVerifier, attestationTransaction, webServerFlow,
                 browserTabUrlValue, webViewUrlValue,
             )
         }
@@ -739,6 +748,7 @@ open class LoginViewModel(
                 && !isUsingFrontDoorBridge
 
         // Publish matching token-exchange state before notifying URL observers.
+        authorizationServer = urls.server
         oAuthConfig = urls.config
         codeVerifier = urls.codeVerifier
         appAttestationTransaction = urls.attestationTransaction
@@ -767,7 +777,7 @@ open class LoginViewModel(
             val server = when {
                 loginServer != null -> loginServer
                 isUsingFrontDoorBridge -> frontdoorBridgeServer
-                else -> selectedServer.value
+                else -> authorizationServer ?: selectedServer.value
             }
             val verifier = if (isUsingFrontDoorBridge) frontdoorBridgeCodeVerifier else codeVerifier
 

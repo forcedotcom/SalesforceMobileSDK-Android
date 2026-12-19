@@ -69,6 +69,14 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import okhttp3.Call
+import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol.HTTP_1_1
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1583,7 +1591,8 @@ class LoginViewModelTest {
 
     /**
      * Verifies pending and cancelled OAuth URL replacements retain the flow,
-     * OAuth configuration and PKCE verifier of the published authorization URL.
+     * OAuth configuration, PKCE verifier and token server of the published
+     * authorization URL.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -1607,6 +1616,7 @@ class LoginViewModelTest {
                     )
                 }
                 val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+                model.selectedServer.value = "https://original.example"
                 model.generateAuthorizationUrl("https://original.example", manager, Unconfined)
                 val originalUrl = model.loginUrl.value
                 val originalBrowserUrl = model.browserCustomTabUrl.value
@@ -1614,6 +1624,7 @@ class LoginViewModelTest {
                 val originalVerifier = model.codeVerifier
                 val background = StandardTestDispatcher(TestCoroutineScheduler())
                 gate = !initialGate
+                model.selectedServer.value = "https://replacement.example"
                 val replacement = CoroutineScope(testDispatcher).launch {
                     model.generateAuthorizationUrl("https://replacement.example", manager, background)
                 }
@@ -1627,6 +1638,7 @@ class LoginViewModelTest {
                     assertEquals(initialGate, model.useWebServerFlow(manager))
                     assertSame(originalConfig, model.oAuthConfig)
                     assertEquals(originalVerifier, model.codeVerifier)
+                    assertCodeExchangeDestination(model, "https://original.example")
                     if (cancelReplacement) replacement.cancel()
                     testDispatcher.scheduler.runCurrent()
                     if (cancelReplacement) {
@@ -1650,6 +1662,9 @@ class LoginViewModelTest {
                             model.browserCustomTabUrl.value?.toUri()?.getQueryParameter("code_challenge"))
                         assertNotEquals(originalVerifier, model.codeVerifier)
                     }
+                    assertCodeExchangeDestination(model, if (cancelReplacement) {
+                        "https://original.example"
+                    } else "https://replacement.example")
                 } finally {
                     replacement.cancel()
                     testDispatcher.scheduler.runCurrent()
@@ -2318,6 +2333,120 @@ class LoginViewModelTest {
         val result = "https://www.example.com" // IETF-Reserved Test Domain
 
         assertEquals(result, viewModel.getValidServerUrl(value))
+    }
+
+    /**
+     * Verifies explicit token server and front-door bridge routing take
+     * precedence over the published OAuth authorization server.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenPublishedAuthorization_whenExchangeOverridesServer_thenRoutingPrecedenceIsPreserved() = runBlocking {
+        val manager = mockk<SalesforceSDKManager>(relaxed = true)
+        every { manager.useDPoP } returns false
+        coEvery { manager.resolveOAuthConfigForLoginServer(any()) } returns OAuthConfig(bootConfig)
+        val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+        model.selectedServer.value = "https://selection.example"
+        model.generateAuthorizationUrl("https://published.example", manager, Unconfined)
+        assertCodeExchangeDestination(model, "https://override.example",
+            loginServerOverride = "https://override.example")
+        model.loginWithFrontDoorBridgeUrl(
+            "https://bridge.example/secur/frontdoor.jsp?sid=synthetic",
+            "synthetic-bridge-verifier",
+        )
+        assertCodeExchangeDestination(model, "https://bridge.example",
+            expectedVerifier = "synthetic-bridge-verifier")
+        assertCodeExchangeDestination(model, "https://override.example",
+            loginServerOverride = "https://override.example",
+            expectedVerifier = "synthetic-bridge-verifier")
+    }
+
+    /**
+     * Verifies migration code exchange retains the migration OAuth server
+     * when the selected login server differs.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenMigrationAuthorization_whenSelectionDiffers_thenExchangeUsesMigrationServer() = runBlocking {
+        val manager = mockk<SalesforceSDKManager>(relaxed = true)
+        every { manager.useDPoP } returns false
+        val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+        model.selectedServer.value = "https://selection.example"
+        model.generateMigrationAuthorizationPath(
+            "https://migration.example", OAuthConfig(bootConfig), manager,
+        )
+        assertCodeExchangeDestination(model, "https://migration.example")
+    }
+
+    /**
+     * Verifies code exchange without a generated authorization URL retains
+     * the selected login server as its destination.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenNoPublishedAuthorization_whenCodeIsExchanged_thenSelectedServerIsUsed() = runBlocking {
+        val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+        model.selectedServer.value = "https://selection.example"
+        model.codeVerifier = "synthetic-existing-verifier"
+        assertCodeExchangeDestination(model, "https://selection.example")
+    }
+
+    /**
+     * Verifies the HTTP token destination and OAuth form generated by
+     * [model]'s code exchange. Supplies a controlled OAuth failure response.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private suspend fun assertCodeExchangeDestination(
+        model: LoginViewModel,
+        expectedServer: String,
+        loginServerOverride: String? = null,
+        expectedVerifier: String? = model.codeVerifier,
+    ) {
+        val request = slot<Request>()
+        val call = mockk<Call> {
+            every { execute() } answers {
+                Response.Builder()
+                    .request(request.captured)
+                    .protocol(HTTP_1_1)
+                    .code(400)
+                    .message("Synthetic invalid grant")
+                    .body("{\"error\":\"invalid_grant\"}".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+        }
+        val client = mockk<OkHttpClient> {
+            every { newCall(capture(request)) } returns call
+        }
+        mockkObject(HttpAccess.DEFAULT)
+        every { HttpAccess.DEFAULT.okHttpClient } returns client
+        try {
+            var failure: Throwable? = null
+            model.doCodeExchange(
+                code = "synthetic-code",
+                onAuthFlowError = { _, _, error -> failure = error },
+                onAuthFlowSuccess = { error("Expected the synthetic OAuth failure") },
+                loginServer = loginServerOverride,
+            )
+            assertTrue(failure is OAuth2.OAuthFailedException)
+            verify(exactly = 1) { client.newCall(any()) }
+            // Preserve the token endpoint's existing device_id query.
+            assertEquals(SalesforceSDKManager.getInstance().deviceId,
+                request.captured.url.queryParameter("device_id"))
+            assertEquals("$expectedServer/services/oauth2/token",
+                request.captured.url.newBuilder().query(null).build().toString())
+            val form = request.captured.body as FormBody
+            val values = (0 until form.size).associate { form.name(it) to form.value(it) }
+            assertEquals("synthetic-code", values["code"])
+            assertEquals(model.consumerKey, values["client_id"])
+            assertEquals(model.oAuthConfig.redirectUri, values["redirect_uri"])
+            assertEquals(expectedVerifier, values["code_verifier"])
+        } finally {
+            unmockkObject(HttpAccess.DEFAULT)
+        }
     }
 
     private fun generateExpectedAuthorizationUrl(
