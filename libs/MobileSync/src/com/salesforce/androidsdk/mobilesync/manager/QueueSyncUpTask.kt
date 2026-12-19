@@ -492,31 +492,29 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         //   retried, would land on the re-created record and overwrite this newer edit). Both sides are
         //   compared in the canonical form of the upsert key (a Double cached as 1.0E-5 is key 0.00001).
         val extField = target.externalIdFieldName
-        val recordEntries = SyncQueue.findEntriesReferencing(store, recordId).filter {
-            it.optString(SyncQueue.SOUP_NAME) == soupName && it.optString(SyncQueue.RECORD_ID) == recordId
-        }
-        // The current entry counts for the external id (its own change may assign it), not for the parked ones
-        val otherParked = recordEntries.any { it.getLong(SmartStore.SOUP_ENTRY_ID) != entryId && it.optString(SyncQueue.STATUS) == SyncQueue.Status.PARKED.name }
-        val assignsExternalId = extField != null && recordEntries.any {
-            it.optLong(SyncQueue.SEQUENCE) >= entry.optLong(SyncQueue.SEQUENCE) && it.optJSONObject(SyncQueue.CHANGES)?.has(extField) == true
-        }
-        val rawKey = extField?.let { SmartStore.project(record, it) }?.takeIf { it != JSONObject.NULL && it.toString().isNotEmpty() }
-        val key = rawKey?.let { target.upsertExternalId(JSONObject().put(extField, it)) }
-        // A value that has no canonical key (a number that cannot be written exactly) cannot be compared: park
-        val matchesParkedUpsert = rawKey != null && (key == null || SyncQueue.parkedEntries(store).any {
-            it.optLong(SyncQueue.SEQUENCE) < entry.optLong(SyncQueue.SEQUENCE) &&
-                it.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name &&
-                it.optString(SyncQueue.SOBJECT_TYPE) == sobjectType &&
-                target.entryUpsertExternalId(it).equals(key, ignoreCase = true)
-        })
-        // (d) a reference field of the body points to a record that is not safe: a local id (not created yet), a record with a
-        // parked entry or a blocked destination of this run, or an id a parked upsert's destination may still resolve to
-        // (the lookup is stale after a write, or inconclusive). The body is what the replay would send, nothing is left out.
-        // The body is built from the entry and the record as they are now, in one transaction: a sync down may have
-        // rewritten a reference (a local id replaced by the server id) since the snapshots of this replay were read
+        // The checks and the body come from the same reads, in one transaction: a sync down may have rewritten a reference (a
+        // local id replaced by the server id), and an update may have queued a new external id, since the snapshots of this
+        // replay were read. A change queued after this commits is validated by its own replay, not posted here
         val built = SyncQueue.inTransaction(store, soupName) {
             val freshEntry = SyncQueue.readEntry(store, entryId) ?: return@inTransaction null
             val freshRecord = store.retrieve(soupName, recordEntryId).optJSONObject(0) ?: return@inTransaction null
+            val recordEntries = SyncQueue.findEntriesReferencing(store, recordId).filter {
+                it.optString(SyncQueue.SOUP_NAME) == soupName && it.optString(SyncQueue.RECORD_ID) == recordId
+            }
+            // The current entry counts for the external id (its own change may assign it), not for the parked ones
+            val otherParked = recordEntries.any { it.getLong(SmartStore.SOUP_ENTRY_ID) != entryId && it.optString(SyncQueue.STATUS) == SyncQueue.Status.PARKED.name }
+            val assignsExternalId = extField != null && recordEntries.any {
+                it.optLong(SyncQueue.SEQUENCE) >= freshEntry.optLong(SyncQueue.SEQUENCE) && it.optJSONObject(SyncQueue.CHANGES)?.has(extField) == true
+            }
+            val rawKey = extField?.let { SmartStore.project(freshRecord, it) }?.takeIf { it != JSONObject.NULL && it.toString().isNotEmpty() }
+            val key = rawKey?.let { target.upsertExternalId(JSONObject().put(extField, it)) }
+            // A value that has no canonical key (a number that cannot be written exactly) cannot be compared: park
+            val matchesParkedUpsert = rawKey != null && (key == null || SyncQueue.parkedEntries(store).any {
+                it.optLong(SyncQueue.SEQUENCE) < freshEntry.optLong(SyncQueue.SEQUENCE) &&
+                    it.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name &&
+                    it.optString(SyncQueue.SOBJECT_TYPE) == sobjectType &&
+                    target.entryUpsertExternalId(it).equals(key, ignoreCase = true)
+            })
             val body = HashMap<String, Any>()
             val unsafeIds = SyncQueue.parkedEntries(store).map { orderKey(it.optString(SyncQueue.RECORD_ID)) }.toSet() + blockedIds
             var unsafeReference = false
@@ -541,12 +539,12 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 // A cleared field (JSON null) is sent as null, like any CREATE or PATCH does: the server must not apply its default
                 body[field] = mapped
             }
-            body to unsafeReference
+            body to (otherParked || assignsExternalId || matchesParkedUpsert || unsafeReference)
         }
         // Dropped by a sync down meanwhile: nothing to recover
         if (built == null) return
-        val (body, unsafeReference) = built
-        if (otherParked || assignsExternalId || matchesParkedUpsert || unsafeReference) {
+        val (body, mustPark) = built
+        if (mustPark) {
             permanentError(target, entryId, entry, soupName, recordId, recordEntryId, NOT_RECREATED_ERROR, forcePark = true)
             return
         }

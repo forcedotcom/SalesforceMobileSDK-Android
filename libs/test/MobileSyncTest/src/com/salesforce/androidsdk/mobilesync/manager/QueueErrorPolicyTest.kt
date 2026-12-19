@@ -1117,6 +1117,27 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_given404OnUpdate_whenEditAssignsExternalIdWhileInFlight_thenNotRecreatedWithTheNewKey() {
+        insertCleanRecord(ACCOUNTS, "001W", "Account", mapOf("Secret" to "no"))
+        manager.updateLocal(ACCOUNTS, "001W", JSONObject().put("Name", "w1"))
+        client.responder = { if (it.method == RestMethod.PATCH) Reply(404, NOT_FOUND) else null }
+        var edited = false
+        client.onRequest = {
+            if (!edited && it.method == RestMethod.PATCH) {
+                edited = true
+                // A newer edit, queued while the update is in flight, gives the record an external id
+                manager.updateLocal(ACCOUNTS, "001W", JSONObject().put("ExtId__c", "NEWKEY"))
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"), SyncOptions.optionsForSyncUp(listOf("Name", "ExtId__c"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertTrue(client.requestLines().toString(), client.requestLines().none { it.startsWith("POST") })
+        assertTrue(statuses().toString(), statuses().contains("PARKED"))
+    }
+
+    @Test
     fun test_givenRejectedUpsertAndRecordGone_whenEditAssignsItsExternalId_thenNoRecreateAndLaterEditWinsAfterRetry() {
         insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Secret" to "no"))
         // U: a local upsert that will be rejected, its destination lookup answers 404 (nothing there yet)

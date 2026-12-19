@@ -351,7 +351,9 @@ abstract class SyncDownTarget : SyncTarget {
             val record = records.getJSONObject(i)
             // The save replaces the row of the soup entry id the record carries: that row's key counts too
             val rowId = savedRowId(smartStore, soupName, record, idField)
-            if (savedKeys(smartStore, soupName, record, idField).none { it in idsToSkip } && rowId.toString() !in dirtyRows) arr.put(record)
+            // An override is compared as dev141 did: the incoming key only, no replaced-row key
+            val keys = if (overridden) listOfNotNull(SmartStore.project(record, idField)?.toString()) else savedKeys(smartStore, soupName, record, idField)
+            if (keys.none { it in idsToSkip } && rowId.toString() !in dirtyRows) arr.put(record)
         }
         return arr
     }

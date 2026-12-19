@@ -153,7 +153,7 @@ This section covers the Android API and the behavior of the queue.
 
 - The queue is the `mobilesync_queue` soup (`SyncQueue.QUEUE_SOUP`), one per store.
 - `SyncQueue.setupQueueSoupIfNeeded(store)` creates it, empty, when a `SyncManager` is created (right after `SyncState.setupSyncsSoupIfNeeded`).
-- Apps that never call the write API only see an empty soup. Only a sync up with a `QueueSyncUpTarget` reads it, so sync-up behavior is unchanged for everyone else.
+- Apps that never call the write API only see an empty soup. Only a sync up with a `QueueSyncUpTarget` replays it, and a sync down reads it: an `OVERWRITE` sync down drops the queued edits of the records it saves (see the sync down section). Sync-up behavior is unchanged for everyone else.
 - The name is not reserved: if the store already has a soup named `mobilesync_queue` whose index specs differ from the expected ones, setup assumes it is an older queue and alters it (re-indexes it). Do not use that name for an app soup (see Known Limitations).
 
 #### Write calls
