@@ -372,7 +372,10 @@ class NativeLoginManagerTest {
     @Test
     fun nativeLoginManager_login_collectsAppAttestation() = runTest {
 
-        installAppAttestationClient(attestation = TEST_APP_ATTESTATION)
+        installAppAttestationClient(
+            attestation = TEST_APP_ATTESTATION,
+            googlePlayAppIntegrityClientMock = mockk(relaxed = true),
+        )
         val restClient = createRestClientStubbingFailedLoginResponse()
         mgr = createNativeLoginManagerForTest(restClient = restClient)
 
@@ -1670,11 +1673,28 @@ class NativeLoginManagerTest {
      * The controlled App Attestation client returns a synthetic Salesforce App
      * Attestation ECA Plug-In challenge and [attestation]. Preserves the
      * original SDK singleton's other behavior.
+     * [googlePlayAppIntegrityClientMock], when supplied, provides Google Play
+     * Integrity Token Provider state.
      *
      * This is for test purposes only and not intended for production use.
      */
-    private fun installAppAttestationClient(attestation: String?) {
+    private fun installAppAttestationClient(
+        attestation: String?,
+        googlePlayAppIntegrityClientMock: GooglePlayAppIntegrityClient? = null,
+    ) {
         val mockAppAttestationClient = mockk<AppAttestationClient>(relaxed = true).apply {
+            if (googlePlayAppIntegrityClientMock != null) {
+                every { googlePlayAppIntegrityClient } returns googlePlayAppIntegrityClientMock
+
+                /*
+                 * Populate the Google Play App Integrity client field read by
+                 * createAppAttestation's default argument before interception.
+                 */
+                AppAttestationClient::class.java
+                    .getDeclaredField("googlePlayAppIntegrityClient")
+                    .apply { isAccessible = true }
+                    .set(this, googlePlayAppIntegrityClientMock)
+            }
             coEvery { fetchMobileAppAttestationChallenge() } returns TEST_CHALLENGE_VALUE
             coEvery {
                 createAppAttestation(appAttestationChallenge = TEST_CHALLENGE_VALUE)
