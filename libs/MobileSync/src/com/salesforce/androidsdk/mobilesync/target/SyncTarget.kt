@@ -216,8 +216,8 @@ abstract class SyncTarget @JvmOverloads constructor(
     ): String? {
         // A soup entry id naming a row whose Id differs from the incoming one, while another row already holds the incoming
         // Id, cannot be honored (two rows would end up with the same Id and the queued edit could not replay): the save
-        // goes by the Id lookup, to the row that holds it
-        if (record.has(SmartStore.SOUP_ENTRY_ID) && carriedRowClashes(smartStore, soupName, record)) record.remove(SmartStore.SOUP_ENTRY_ID)
+        // targets the row that holds the Id, whatever the configured key of the target
+        if (record.has(SmartStore.SOUP_ENTRY_ID)) clashingHolderRow(smartStore, soupName, record)?.let { record.put(SmartStore.SOUP_ENTRY_ID, it) }
         val queueId = queueIdBeforeSave(smartStore, soupName, record, idFieldName)
         // Read before the save: a local id used by rows of several soups (legacy data) cannot be attributed to one record
         val ambiguous = queueId != null && isLocalId(queueId) && SyncQueue.soupsUsingId(smartStore, null, queueId).size >= 2
@@ -257,7 +257,7 @@ abstract class SyncTarget @JvmOverloads constructor(
      */
     @Throws(JSONException::class)
     internal fun savedRowId(smartStore: SmartStore, soupName: String, record: JSONObject, idField: String): Long {
-        if (record.has(SmartStore.SOUP_ENTRY_ID) && !carriedRowClashes(smartStore, soupName, record)) return record.getLong(SmartStore.SOUP_ENTRY_ID)
+        if (record.has(SmartStore.SOUP_ENTRY_ID)) return clashingHolderRow(smartStore, soupName, record) ?: record.getLong(SmartStore.SOUP_ENTRY_ID)
         val incoming = SmartStore.project(record, idField) ?: return -1L
         if (!smartStore.hasSoup(soupName) || !smartStore.hasIndexForPath(soupName, idField)) return -1L
         return try {
@@ -268,23 +268,24 @@ abstract class SyncTarget @JvmOverloads constructor(
     }
 
     /**
-     * True when [record] carries the soup entry id of a row whose `Id` is not the incoming one while another row of the soup
-     * already holds the incoming `Id`: honoring the soup entry id would leave two rows with the same `Id`.
+     * When [record] carries the soup entry id of a row whose `Id` is not the incoming one while another row of the soup
+     * already holds the incoming `Id`, the soup entry id of that other row (honoring the carried one would leave two rows
+     * with the same `Id`); null otherwise.
      */
     @Throws(JSONException::class)
-    private fun carriedRowClashes(smartStore: SmartStore, soupName: String, record: JSONObject): Boolean {
-        val incomingId = record.optString(Constants.ID).takeIf { it.isNotEmpty() } ?: return false
-        if (!smartStore.hasSoup(soupName) || !smartStore.hasIndexForPath(soupName, Constants.ID)) return false
+    private fun clashingHolderRow(smartStore: SmartStore, soupName: String, record: JSONObject): Long? {
+        val incomingId = record.optString(Constants.ID).takeIf { it.isNotEmpty() } ?: return null
+        if (!smartStore.hasSoup(soupName) || !smartStore.hasIndexForPath(soupName, Constants.ID)) return null
         val carried = record.getLong(SmartStore.SOUP_ENTRY_ID)
         // A row that does not exist is a failed write (reported by the save), not a clash
-        val carriedRow = smartStore.retrieve(soupName, carried).optJSONObject(0) ?: return false
-        if (carriedRow.optString(Constants.ID) == incomingId) return false
+        val carriedRow = smartStore.retrieve(soupName, carried).optJSONObject(0) ?: return null
+        if (carriedRow.optString(Constants.ID) == incomingId) return null
         val holder = try {
             smartStore.lookupSoupEntryId(soupName, Constants.ID, incomingId)
         } catch (e: SmartStore.SmartStoreException) {
             -1L
         }
-        return holder != -1L && holder != carried
+        return holder.takeIf { it != -1L && it != carried }
     }
 
     /** Soup entry ids of the dirty rows of [soupName], as [getDirtyRecordIdsSql] of this target defines them */

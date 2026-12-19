@@ -495,9 +495,14 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         // The checks and the body come from the same reads, in one transaction: a sync down may have rewritten a reference (a
         // local id replaced by the server id), and an update may have queued a new external id, since the snapshots of this
         // replay were read. A change queued after this commits is validated by its own replay, not posted here
+        var rowGone = false
         val built = SyncQueue.inTransaction(store, soupName) {
             val freshEntry = SyncQueue.readEntry(store, entryId) ?: return@inTransaction null
-            val freshRecord = store.retrieve(soupName, recordEntryId).optJSONObject(0) ?: return@inTransaction null
+            val freshRecord = store.retrieve(soupName, recordEntryId).optJSONObject(0)
+            if (freshRecord == null) {
+                rowGone = true
+                return@inTransaction null
+            }
             val recordEntries = SyncQueue.findEntriesReferencing(store, recordId).filter {
                 it.optString(SyncQueue.SOUP_NAME) == soupName && it.optString(SyncQueue.RECORD_ID) == recordId
             }
@@ -519,9 +524,24 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             val unsafeIds = SyncQueue.parkedEntries(store).map { orderKey(it.optString(SyncQueue.RECORD_ID)) }.toSet() + blockedIds
             var unsafeReference = false
             val entryChanges = freshEntry.optJSONObject(SyncQueue.CHANGES)
+            fun unsafe(mapped: Any?) = mapped is String && (SyncTarget.isLocalId(mapped) || orderKey(mapped) in unsafeIds ||
+                (looksLikeServerId(mapped) && (staleUpserts.isNotEmpty() || blockedTypes.isNotEmpty())))
+            // The row holds the fields of the later edits too: a later edit of the record whose change has an unsafe reference
+            // will be parked, and the fields of the row it changed must not reach the server before it is validated
+            for (later in recordEntries) {
+                if (later.optLong(SyncQueue.SEQUENCE) <= freshEntry.optLong(SyncQueue.SEQUENCE)) continue
+                val laterChanges = later.optJSONObject(SyncQueue.CHANGES) ?: continue
+                for (name in laterChanges.keys()) {
+                    if (name == extField || name == target.idFieldName || name == Constants.ID || name == Constants.ATTRIBUTES ||
+                        name.startsWith("__") || name.startsWith("_soup")
+                    ) continue
+                    val v = laterChanges.get(name)
+                    if (unsafe(if (v is String) mapRef(v) else v)) unsafeReference = true
+                }
+            }
             for (field in fieldlist) {
-                // Never sent: the id, the attributes, the sync bookkeeping fields and the SmartStore fields
-                if (field == target.idFieldName || field == Constants.ID || field == Constants.ATTRIBUTES ||
+                // Never sent: the id, the modification date (read-only, left out by the normal field builder too), the attributes, the sync bookkeeping fields and the SmartStore fields
+                if (field == target.idFieldName || field == target.modificationDateFieldName || field == Constants.ID || field == Constants.ATTRIBUTES ||
                     field.startsWith("__") || field.startsWith("_soup") || !freshRecord.has(field)
                 ) continue
                 // The external id is a key, not a reference: it is sent as it is stored (the id map must not change it)
@@ -541,7 +561,12 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             }
             body to (otherParked || assignsExternalId || matchesParkedUpsert || unsafeReference)
         }
-        // Dropped by a sync down meanwhile: nothing to recover
+        if (rowGone) {
+            // The record was evicted meanwhile: its entries cannot be replayed, report it like the same case before the lookup
+            permanentError(target, entryId, entry, soupName, recordId, recordEntryId, "Record $recordId does not exist in $soupName")
+            return
+        }
+        // The entry was dropped by a sync down meanwhile: nothing to recover
         if (built == null) return
         val (body, mustPark) = built
         if (mustPark) {

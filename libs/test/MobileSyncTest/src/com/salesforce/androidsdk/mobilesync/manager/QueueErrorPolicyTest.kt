@@ -1138,6 +1138,60 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_given404OnEdit_whenLaterEditOfRecordReferencesParkedAccount_thenNotRecreatedAndNothingSent() {
+        insertCleanRecord(ACCOUNTS, "001A", "Account")
+        insertCleanRecord(CONTACTS, "003C", "Contact", mapOf("LastName" to "old", "AccountId" to "001X"))
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "u"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync() // the Account update is rejected and parked, in an earlier run
+        client.requests.clear()
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("Description", "d"))
+        // The later edit changes a field of the fieldlist and a reference that is not: it will be parked
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("LastName", "renamed").put("AccountId", "001A"))
+        client.responder = {
+            when {
+                it.path.endsWith("Account/001A") -> Reply(400, REJECTED)
+                it.path.endsWith("Contact/003C") && it.method.name == "PATCH" -> Reply(404, NOT_FOUND)
+                else -> null
+            }
+        }
+
+        runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Description", "LastName"), MergeMode.OVERWRITE))
+
+        assertEquals(client.requestLines().toString(), -1, client.requestLines().indexOf("POST Contact"))
+        assertTrue(statuses().contains("PARKED"))
+    }
+
+    @Test
+    fun test_given404OnUpdate_whenFieldlistHasModificationDate_thenRecreateBodyOmitsIt() {
+        insertCleanRecord(ACCOUNTS, "001M", "Account", mapOf("LastModifiedDate" to "2026-01-01T00:00:00.000+0000"))
+        manager.updateLocal(ACCOUNTS, "001M", JSONObject().put("Name", "m1"))
+        client.nextIds.add("001NEW")
+        client.responder = { if (it.method == RestMethod.PATCH) Reply(404, NOT_FOUND) else null }
+
+        runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name", "LastModifiedDate"), MergeMode.OVERWRITE))
+
+        val post = client.requests.first { it.method == RestMethod.POST }.getRequestBodyAsJson()
+        assertEquals("m1", post.getString("Name"))
+        assertFalse(post.has("LastModifiedDate"))
+    }
+
+    @Test
+    fun test_given404OnUpdate_whenRowEvictedWhileInFlight_thenEditReportedNotLeftSilentlyPending() {
+        insertCleanRecord(ACCOUNTS, "001V", "Account")
+        manager.updateLocal(ACCOUNTS, "001V", JSONObject().put("Name", "v1"))
+        client.responder = { if (it.method == RestMethod.PATCH) Reply(404, NOT_FOUND) else null }
+        client.onRequest = {
+            if (it.method == RestMethod.PATCH) store.delete(ACCOUNTS, findRecord(ACCOUNTS, "001V")!!.getLong(SmartStore.SOUP_ENTRY_ID))
+        }
+
+        runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name"), MergeMode.OVERWRITE))
+
+        assertTrue(client.requestLines().toString(), client.requestLines().none { it.startsWith("POST") })
+        assertFalse(statuses().toString(), statuses().contains("PENDING"))
+    }
+
+    @Test
     fun test_givenRejectedUpsertAndRecordGone_whenEditAssignsItsExternalId_thenNoRecreateAndLaterEditWinsAfterRetry() {
         insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Secret" to "no"))
         // U: a local upsert that will be rejected, its destination lookup answers 404 (nothing there yet)

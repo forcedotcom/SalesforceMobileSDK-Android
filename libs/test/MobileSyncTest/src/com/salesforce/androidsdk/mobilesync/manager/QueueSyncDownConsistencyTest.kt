@@ -708,6 +708,52 @@ class QueueSyncDownConsistencyTest {
         assertEquals(0, queueEntries().length())
     }
 
+    private fun clashSetup(): Pair<Long, SoqlSyncDownTarget> {
+        store.registerSoup(
+            "ext",
+            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("ExtId__c", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+        )
+        fun row(id: String, ext: String) = store.create(
+            "ext",
+            JSONObject().put("Id", id).put("ExtId__c", ext).put("Name", "n-$id").put("attributes", JSONObject().put("type", "Account"))
+                .put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_CREATED, false).put(SyncTarget.LOCALLY_UPDATED, false).put(SyncTarget.LOCALLY_DELETED, false)
+        )
+        val a = row("001A", "A")
+        row("001B", "B")
+        manager.updateLocal("ext", "001B", JSONObject().put("Name", "local-b"))
+        return a.getLong(SmartStore.SOUP_ENTRY_ID) to SoqlSyncDownTarget("ExtId__c", "LastModifiedDate", "SELECT ExtId__c FROM Account")
+    }
+
+    private fun clashRecord(rowA: Long) = JSONObject().put("Id", "001B").put("ExtId__c", "NEW").put("Name", "server").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000")
+        .put("attributes", JSONObject().put("type", "Account")).put(SmartStore.SOUP_ENTRY_ID, rowA)
+
+    private fun rowsWithId(id: String) = store.query(QuerySpec.buildExactQuerySpec("ext", "Id", id, null, null, 10), 0).length()
+
+    @Test
+    fun test_givenTargetKeyedByOtherFieldAndClashingRow_whenOverwriteSave_thenNoDuplicateId() {
+        val (a, target) = clashSetup()
+
+        target.saveRecordsToLocalStore(manager, "ext", JSONArray().put(clashRecord(a)), 1L)
+
+        assertEquals(1, rowsWithId("001B"))
+        assertEquals(1, rowsWithId("001A"))
+    }
+
+    @Test
+    fun test_givenTargetKeyedByOtherFieldAndClashingRow_whenLeaveIfChangedSaveThenSyncUp_thenDirtyRowSkippedAndEditReplays() {
+        val (a, target) = clashSetup()
+
+        target.saveRecordsToLocalStore(manager, "ext", JSONArray().put(clashRecord(a)), 1L, MergeMode.LEAVE_IF_CHANGED)
+
+        assertEquals(1, rowsWithId("001B"))
+        assertEquals(1, queueEntries().length())
+        val sync = manager.createSyncUp(QueueSyncUpTarget(), SyncOptions.optionsForSyncUp(emptyList()), SyncQueue.QUEUE_SOUP, null)
+        val callbacks = SyncUpdateCallbackQueue(sync.id)
+        manager.runSync(sync, callbacks)
+        assertEquals(SyncState.Status.DONE, waitTerminal(callbacks, sync.id).status)
+        assertEquals(0, queueEntries().length())
+    }
+
     @Test
     fun test_givenOverrideReturningOldKey_whenIncomingNewKeyNamesOldRow_thenSaved() {
         store.registerSoup(
