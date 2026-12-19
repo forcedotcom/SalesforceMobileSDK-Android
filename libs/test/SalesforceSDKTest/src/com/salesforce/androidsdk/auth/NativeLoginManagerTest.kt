@@ -512,7 +512,7 @@ class NativeLoginManagerTest {
 
     @Test
     fun test_givenEnabledDPoP_whenNamedUserAuthorize_thenBindsCodeToBothProofs() = runTest {
-        verifyNativeCodeBinding(0, true)
+        verifyNativeCodeBinding(0, true, mockk(relaxed = true))
     }
 
     @Test
@@ -530,8 +530,22 @@ class NativeLoginManagerTest {
         for (flow in 0..2) verifyNativeCodeBinding(flow, false)
     }
 
-    private suspend fun verifyNativeCodeBinding(flow: Int, enabled: Boolean) {
-        installAppAttestationClient(attestation = null)
+    /**
+     * Verifies native authorization code binding for [flow] and [enabled].
+     * [googlePlayAppIntegrityClientMock] supplies Google Play App Integrity
+     * Token Provider state for App Attestation default arguments.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private suspend fun verifyNativeCodeBinding(
+        flow: Int,
+        enabled: Boolean,
+        googlePlayAppIntegrityClientMock: GooglePlayAppIntegrityClient? = null,
+    ) {
+        installAppAttestationClient(
+            attestation = null,
+            googlePlayAppIntegrityClientMock = googlePlayAppIntegrityClientMock,
+        )
         SalesforceSDKManager.getInstance().useDPoP = enabled
         val requests = mutableListOf<RestRequest>()
         val client = scriptedNativeClient(requests, listOf(
