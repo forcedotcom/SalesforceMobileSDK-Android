@@ -268,7 +268,14 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         }
         if (remaining > 0) blockDestination(target, entryId, entry, counted = false)
         entry.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
-        updateOrThrow(SyncQueue.QUEUE_SOUP, entry, entryId, handleTx = true)
+        // Only the status is written, into the row as it is now: a sync down may have rewritten its references (remapped a
+        // local id) since this snapshot was read, and it may have dropped the entry
+        SyncQueue.inTransaction(store, soupName) {
+            SyncQueue.readEntry(store, entryId)?.let { fresh ->
+                fresh.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
+                updateOrThrow(SyncQueue.QUEUE_SOUP, fresh, entryId)
+            }
+        }
     }
 
     /**
@@ -705,7 +712,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         if (isGone(entryId)) return
         // forcePark: the record is gone on the server, the app must see it (parked) whatever the policy
         if (target.onPermanentError == PermanentErrorPolicy.STOP && !forcePark) {
-            recordFailure(target, entryId, entry, error)
+            // Dropped by a sync down meanwhile: nothing was recorded, nothing to stop for
+            if (!recordFailure(target, entryId, entry, error)) return
             throw MobileSyncException("Sync up of queue entry $entryId stopped: $error")
         }
         // The run goes on: the dependants that need no request are parked in the same transaction; the upsert
@@ -737,10 +745,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         recordEntryId: Long,
         error: String,
         parkDependants: Boolean = true
-    ) {
-        SyncQueue.inTransaction(store, soupName) {
+    ): Boolean {
+        return SyncQueue.inTransaction(store, soupName) {
             // Checked under the lock of the save paths of a sync down: one that commits later cannot drop the entry under the write
-            if (isGone(entryId)) return@inTransaction
+            if (isGone(entryId)) return@inTransaction false
             block(target, soupName, recordId, entry)
             if (recordEntryId != -1L && store.hasSoup(soupName)) {
                 store.retrieve(soupName, recordEntryId).optJSONObject(0)?.let { record ->
@@ -753,6 +761,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             entry.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
             updateOrThrow(SyncQueue.QUEUE_SOUP, entry, entryId)
             if (parkDependants) parkDependants(target, entry)
+            true
         }
     }
 
@@ -885,19 +894,19 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
      * fails the sync), unless [QueueSyncUpTarget.maxAttempts] is reached: then it is parked with its dependants.
      */
     @Throws(JSONException::class)
-    private fun recordFailure(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject, error: String) {
+    private fun recordFailure(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject, error: String): Boolean {
         val attempts = entry.optInt(SyncQueue.ATTEMPTS) + 1
         if (target.maxAttempts > 0 && attempts >= target.maxAttempts) {
             val soupName = entry.optString(SyncQueue.SOUP_NAME)
             val recordId = mapId(soupName, entry.optString(SyncQueue.RECORD_ID))
-            parkEntry(target, entryId, entry, soupName, recordId, findRecordEntryId(target, soupName, recordId), error)
-            return
+            return parkEntry(target, entryId, entry, soupName, recordId, findRecordEntryId(target, soupName, recordId), error)
         }
-        SyncQueue.inTransaction(store, entry.optString(SyncQueue.SOUP_NAME)) {
-            if (isGone(entryId)) return@inTransaction
+        return SyncQueue.inTransaction(store, entry.optString(SyncQueue.SOUP_NAME)) {
+            if (isGone(entryId)) return@inTransaction false
             entry.put(SyncQueue.LAST_ERROR, error)
             entry.put(SyncQueue.ATTEMPTS, attempts)
             updateOrThrow(SyncQueue.QUEUE_SOUP, entry, entryId)
+            true
         }
     }
 

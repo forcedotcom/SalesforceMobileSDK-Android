@@ -364,12 +364,18 @@ open class ParentChildrenSyncDownTarget(
                     syncManager,
                     "SELECT {${childrenInfo.soupName}:${childrenInfo.idFieldName}} FROM {${childrenInfo.soupName}} WHERE {${childrenInfo.soupName}:${SyncTarget.LOCAL}} = 'true'"
                 )
+                val dirtyChildRows = getIdsWithQuery(
+                    syncManager,
+                    "SELECT {${childrenInfo.soupName}:${SmartStore.SOUP_ENTRY_ID}} FROM {${childrenInfo.soupName}} WHERE {${childrenInfo.soupName}:${SyncTarget.LOCAL}} = 'true'"
+                )
                 val toSave = JSONArray()
                 for (i in 0 until records.length()) {
                     val tree = records.getJSONObject(i)
                     val children = tree.optJSONArray(childrenInfo.sobjectTypePlural)
                     val hasDirtyChild = (0 until (children?.length() ?: 0)).any {
-                        savedKeys(smartStore, childrenInfo.soupName, children!!.getJSONObject(it), childrenInfo.idFieldName).any { key -> key in dirtyChildIds }
+                        val child = children!!.getJSONObject(it)
+                        savedKeys(smartStore, childrenInfo.soupName, child, childrenInfo.idFieldName).any { key -> key in dirtyChildIds } ||
+                            savedRowId(smartStore, childrenInfo.soupName, child, childrenInfo.idFieldName).toString() in dirtyChildRows
                     }
                     if (!hasDirtyChild) toSave.put(tree)
                 }

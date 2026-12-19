@@ -185,6 +185,7 @@ open class BriefcaseSyncDownTarget internal constructor(
                 // below is the precise one for the dirty records
                 val extraIdsToSkip = if (overridesGetIdsToSkip()) getIdsToSkip(syncManager, soupName) else emptySet()
                 val dirtyBySoup = HashMap<Pair<String, String>, Set<String>>()
+                val dirtyRowsBySoup = HashMap<String, Set<String>>()
                 val toSave = JSONArray()
                 for (i in 0 until records.length()) {
                     val record = records.getJSONObject(i)
@@ -193,7 +194,9 @@ open class BriefcaseSyncDownTarget internal constructor(
                     val dirty = info?.let {
                         dirtyBySoup.getOrPut(it.soupName to it.idFieldName) { getDirtyRecordIds(syncManager, it.soupName, it.idFieldName) }
                     }
-                    if (ids.none { dirty?.contains(it) == true || extraIdsToSkip.contains(it) }) toSave.put(record)
+                    val rowId = info?.let { savedRowId(smartStore, it.soupName, record, it.idFieldName) } ?: -1L
+                    val dirtyRows = info?.let { dirtyRowsBySoup.getOrPut(it.soupName) { dirtyRowIds(syncManager, it.soupName) } }
+                    if (ids.none { dirty?.contains(it) == true || extraIdsToSkip.contains(it) } && dirtyRows?.contains(rowId.toString()) != true) toSave.put(record)
                 }
                 saveRecordsToLocalStore(syncManager, soupName, toSave, syncId)
                 smartStore.setTransactionSuccessful()

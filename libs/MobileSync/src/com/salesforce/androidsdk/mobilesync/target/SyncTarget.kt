@@ -235,20 +235,36 @@ abstract class SyncTarget @JvmOverloads constructor(
     @Throws(JSONException::class)
     internal fun savedKeys(smartStore: SmartStore, soupName: String, record: JSONObject, idField: String): List<String> {
         val keys = ArrayList<String>(2)
-        val incoming = SmartStore.project(record, idField)
-        incoming?.toString()?.let { keys.add(it) }
-        val rowId = when {
-            record.has(SmartStore.SOUP_ENTRY_ID) -> record.getLong(SmartStore.SOUP_ENTRY_ID)
-            incoming != null && smartStore.hasSoup(soupName) && smartStore.hasIndexForPath(soupName, idField) ->
-                try { smartStore.lookupSoupEntryId(soupName, idField, incoming.toString() + "") } catch (e: SmartStore.SmartStoreException) { -1L }
-            else -> -1L
-        }
+        SmartStore.project(record, idField)?.toString()?.let { keys.add(it) }
+        val rowId = savedRowId(smartStore, soupName, record, idField)
         if (rowId != -1L) {
             smartStore.retrieve(soupName, rowId).optJSONObject(0)
                 ?.let { SmartStore.project(it, idField)?.toString() }?.let { keys.add(it) }
         }
         return keys
     }
+
+    /**
+     * The soup entry id of the row a save of [record] replaces (-1 if none): the soup entry id the record carries, else the
+     * row the typed lookup of the upsert on [idField] finds. The identity of the row, not a key string: a dirty row is
+     * recognized by it even when the key of its JSON and the one of its index differ (`42.5` in an integer index is `42`).
+     */
+    @Throws(JSONException::class)
+    internal fun savedRowId(smartStore: SmartStore, soupName: String, record: JSONObject, idField: String): Long {
+        if (record.has(SmartStore.SOUP_ENTRY_ID)) return record.getLong(SmartStore.SOUP_ENTRY_ID)
+        val incoming = SmartStore.project(record, idField) ?: return -1L
+        if (!smartStore.hasSoup(soupName) || !smartStore.hasIndexForPath(soupName, idField)) return -1L
+        return try {
+            smartStore.lookupSoupEntryId(soupName, idField, incoming.toString() + "")
+        } catch (e: SmartStore.SmartStoreException) {
+            -1L
+        }
+    }
+
+    /** Soup entry ids of the dirty rows of [soupName], as [getDirtyRecordIdsSql] of this target defines them */
+    @Throws(JSONException::class)
+    internal fun dirtyRowIds(syncManager: SyncManager, soupName: String): Set<String> =
+        getDirtyRecordIds(syncManager, soupName, SmartStore.SOUP_ENTRY_ID)
 
     @Throws(JSONException::class)
     private fun queueIdBeforeSave(smartStore: SmartStore, soupName: String, record: JSONObject, idFieldName: String?): String? {
@@ -369,7 +385,9 @@ abstract class SyncTarget @JvmOverloads constructor(
     private fun toSortedSet(jsonArray: JSONArray): SortedSet<String> {
         val set: SortedSet<String> = TreeSet()
         for (i in 0 until jsonArray.length()) {
-            set.add(jsonArray.getJSONArray(i).getString(0))
+            // A dirty row may have no value for the key (a record created offline, optional custom key)
+            val row = jsonArray.getJSONArray(i)
+            if (!row.isNull(0)) set.add(row.getString(0))
         }
         return set
     }

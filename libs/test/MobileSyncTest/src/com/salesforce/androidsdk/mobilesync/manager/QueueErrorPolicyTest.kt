@@ -678,6 +678,34 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_givenUpsertDeferredAfterItsLookup_whenQueuedEntryRewrittenMeanwhile_thenParkingKeepsTheRewrite() {
+        manager.createLocal(ACCOUNTS, account("local_u").put("ExtId__c", "X")) // rejected, its destination is 001E
+        manager.createLocal(ACCOUNTS, account("local_c").put("Name", "original").put("ExtId__c", "Y")) // also lands on 001E: deferred
+        client.responder = {
+            when {
+                it.method == RestMethod.GET -> Reply(200, """{"Id":"001E"}""")
+                else -> Reply(400, REJECTED)
+            }
+        }
+        client.onRequest = {
+            if (it.method == RestMethod.GET && it.path.contains("ExtId__c/Y")) {
+                // A sync down remapped a reference of the queued entry while the lookup was in flight
+                val row = queueEntries().let { entries -> (0 until entries.length()).map { i -> entries.getJSONObject(i) } }
+                    .first { e -> e.getJSONObject(SyncQueue.CHANGES).optString("ExtId__c") == "Y" }
+                row.getJSONObject(SyncQueue.CHANGES).put("Name", "rewritten")
+                store.update(SyncQueue.QUEUE_SOUP, row, row.getLong(SmartStore.SOUP_ENTRY_ID))
+            }
+        }
+
+        runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        val entry = (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }
+            .first { it.getJSONObject(SyncQueue.CHANGES).optString("ExtId__c") == "Y" }
+        assertEquals("PARKED", entry.getString(SyncQueue.STATUS))
+        assertEquals("rewritten", entry.getJSONObject(SyncQueue.CHANGES).getString("Name"))
+    }
+
+    @Test
     fun test_given404OnUpdateWithOverwriteWithoutFieldlist_whenSyncUp_thenParkedWithExplicitError() {
         insertCleanRecord(ACCOUNTS, "001U", "Account")
         manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))

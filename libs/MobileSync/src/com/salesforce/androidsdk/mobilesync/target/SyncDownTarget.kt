@@ -327,7 +327,7 @@ abstract class SyncDownTarget : SyncTarget {
                 saveRecordsToLocalStore(
                     syncManager,
                     soupName,
-                    removeWithIds(smartStore, soupName, records, idsToSkip, idFieldName),
+                    removeWithIds(syncManager, soupName, records, idsToSkip, idFieldName),
                     syncId
                 )
                 smartStore.setTransactionSuccessful()
@@ -338,12 +338,17 @@ abstract class SyncDownTarget : SyncTarget {
     }
 
     @Throws(JSONException::class)
-    private fun removeWithIds(smartStore: SmartStore, soupName: String, records: JSONArray, idsToSkip: Set<String>, idField: String): JSONArray {
+    private fun removeWithIds(syncManager: SyncManager, soupName: String, records: JSONArray, idsToSkip: Set<String>, idField: String): JSONArray {
+        val smartStore = syncManager.smartStore
+        // Dirty rows are recognized by identity (the row the save replaces), unless an override of the hook is the policy of the app
+        val overridden = javaClass.getMethod("getIdsToSkip", SyncManager::class.java, String::class.java).declaringClass != SyncDownTarget::class.java
+        val dirtyRows = if (overridden) emptySet() else dirtyRowIds(syncManager, soupName)
         val arr = JSONArray()
         for (i in 0 until records.length()) {
             val record = records.getJSONObject(i)
             // The save replaces the row of the soup entry id the record carries: that row's key counts too
-            if (savedKeys(smartStore, soupName, record, idField).none { it in idsToSkip }) arr.put(record)
+            val rowId = savedRowId(smartStore, soupName, record, idField)
+            if (savedKeys(smartStore, soupName, record, idField).none { it in idsToSkip } && rowId.toString() !in dirtyRows) arr.put(record)
         }
         return arr
     }

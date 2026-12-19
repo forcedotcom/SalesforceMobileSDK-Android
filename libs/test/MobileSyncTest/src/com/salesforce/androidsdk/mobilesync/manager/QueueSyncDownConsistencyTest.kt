@@ -527,6 +527,51 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenDirtyRowWhoseJsonKeyDiffersFromItsIntegerIndex_whenSaveRecordsLeaveIfChanged_thenRowSkippedByIdentity() {
+        store.registerSoup(
+            "kint",
+            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("Key__c", SmartStore.Type.integer), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+        )
+        manager.createLocal("kint", JSONObject().put("Id", "local_k").put("Key__c", 42.5).put("Name", "local").put("attributes", JSONObject().put("type", "Account")))
+        val target = SoqlSyncDownTarget("Key__c", "LastModifiedDate", "SELECT Key__c FROM Account")
+
+        target.saveRecordsToLocalStore(
+            manager, "kint",
+            JSONArray().put(serverRecord("001S", "server").put("Key__c", 42.0)),
+            1L, MergeMode.LEAVE_IF_CHANGED
+        )
+
+        assertEquals(1, queueEntries().length())
+        assertEquals("local", store.query(QuerySpec.buildAllQuerySpec("kint", "Id", QuerySpec.Order.ascending, 10), 0).getJSONObject(0).getString("Name"))
+    }
+
+    @Test
+    fun test_givenDirtyChildWithoutTheCustomKey_whenParentChildrenSaveLeaveIfChanged_thenSaveGoesOn() {
+        store.registerSoup(
+            "ckids",
+            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("Key__c", SmartStore.Type.string), IndexSpec("AccountId", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+        )
+        manager.createLocal("ckids", JSONObject().put("Id", "local_c").put("LastName", "l").put("AccountId", "001B").put("attributes", JSONObject().put("type", "Contact")))
+        val target = ParentChildrenSyncDownTarget(
+            ParentInfo("Account", ACCOUNTS),
+            listOf("Id", "Name"),
+            "",
+            ChildrenInfo("Contact", "Contacts", "ckids", "AccountId", "Key__c"),
+            listOf("Id", "Name", "Key__c"),
+            ParentChildrenSyncTargetHelper.RelationshipType.LOOKUP
+        )
+
+        target.saveRecordsToLocalStore(
+            manager, ACCOUNTS,
+            JSONArray().put(serverRecord("001A", "server-a").put("Contacts", JSONArray().put(serverRecord("003C", "server-c", "Contact").put("Key__c", "k1")))),
+            1L, MergeMode.LEAVE_IF_CHANGED
+        )
+
+        assertEquals("server-a", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
     fun test_givenChildMovedToOtherParentLocally_whenParentChildrenSaveLeaveIfChanged_thenIncomingTreeOfOldParentSkipped() {
         insertCleanRecord(ACCOUNTS, "001A")
         insertCleanRecord(ACCOUNTS, "001B")
