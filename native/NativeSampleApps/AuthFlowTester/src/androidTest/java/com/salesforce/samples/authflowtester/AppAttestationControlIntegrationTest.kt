@@ -30,6 +30,7 @@ import android.Manifest.permission.POST_NOTIFICATIONS
 import android.app.Application
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE
 import android.os.Build.VERSION.SDK_INT
 import android.os.Build.VERSION_CODES.TIRAMISU
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -58,6 +59,7 @@ import com.salesforce.samples.authflowtester.AppAttestationControls.install
 import com.salesforce.samples.authflowtester.AppAttestationControls.installTestHttpAccess
 import com.salesforce.samples.authflowtester.AppAttestationControls.report
 import com.salesforce.samples.authflowtester.AppAttestationControls.reset
+import com.salesforce.samples.authflowtester.BuildConfig.DEBUG
 import com.salesforce.samples.authflowtester.pageObjects.AppAttestationControlsPageObject
 import kotlinx.coroutines.Dispatchers.Unconfined
 import kotlinx.coroutines.Job
@@ -281,13 +283,15 @@ class AppAttestationControlIntegrationTest {
      * This is for test purposes only and not intended for production use.
      */
     @Test fun test_givenLaunchFaults_whenResetExtraApplied_thenBothPhasesAreDisarmed() {
-        withControlledAccounts { manager, accounts ->
+        withControlledAccounts { _, accounts ->
             val selected = accounts.selected
             val credential = selected?.credentialsIdentifier
             applyLaunch(Intent().putExtra(AppAttestationControls.EXTRA_RESET, true)
                 .putExtra(AppAttestationControls.EXTRA_CODE, "app_attest_failed")
                 .putExtra(AppAttestationControls.EXTRA_REFRESH, "app_attest_failed_retry"))
-            assertEquals(if (manager.isUiTesting) 2 else 0, JSONObject(report()).getJSONArray("armed").length())
+            val armed = JSONObject(report()).getJSONArray("armed")
+            if (DEBUG) assertEquals(2, armed.length())
+            else assertEquals(0, armed.length())
             applyLaunch(Intent().putExtra(AppAttestationControls.EXTRA_RESET, true))
             val result = JSONObject(report())
             assertEquals(0, result.getJSONArray("armed").length())
@@ -316,15 +320,15 @@ class AppAttestationControlIntegrationTest {
      * This is for test purposes only and not intended for production use.
      */
     @Test fun test_givenLaunchRefreshWithoutAccount_whenApplied_thenOnlyCodeFaultIsArmed() {
-        withControlledAccounts { manager, accounts ->
+        withControlledAccounts { _, accounts ->
             accounts.selected = null
             applyLaunch(Intent().putExtra(AppAttestationControls.EXTRA_CODE, "app_attest_failed")
                 .putExtra(AppAttestationControls.EXTRA_REFRESH, "app_attest_failed_retry"))
             val armed = JSONObject(report()).getJSONArray("armed")
-            assertEquals(if (manager.isUiTesting) 1 else 0, armed.length())
-            if (manager.isUiTesting) {
+            if (DEBUG) {
+                assertEquals(1, armed.length())
                 assertEquals("code_exchange", armed.getJSONObject(0).getString("phase"))
-            }
+            } else assertEquals(0, armed.length())
             assertEquals(null, accounts.currentUser)
         }
     }
@@ -337,6 +341,7 @@ class AppAttestationControlIntegrationTest {
     @Test fun test_givenOrdinaryLaunch_whenFaultExtrasPresent_thenExtrasAreIgnored() {
         withControlledAccounts { manager, _ ->
             manager.isUiTesting = false
+            assertFalse(manager.isUiTesting)
             applyLaunch(Intent().putExtra(AppAttestationControls.EXTRA_CODE, "app_attest_failed"))
             assertEquals(0, JSONObject(report()).getJSONArray("armed").length())
         }
@@ -377,6 +382,10 @@ class AppAttestationControlIntegrationTest {
             reset()
             manager.appAttestationEnabled = false
             manager.isUiTesting = true
+            assertEquals("Installed app debuggability must match its build",
+                DEBUG, getInstrumentation().targetContext.applicationInfo.flags and FLAG_DEBUGGABLE != 0)
+            assertEquals("UI-test mode must match the app's debug capability",
+                DEBUG, manager.isUiTesting)
             manager.isBrowserLoginEnabled = false
             manager.useDPoP = false
             field.set(null, accounts)
