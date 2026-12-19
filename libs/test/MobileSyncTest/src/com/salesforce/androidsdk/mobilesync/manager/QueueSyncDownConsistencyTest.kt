@@ -508,6 +508,25 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenNumericCustomKeyWrittenAsDouble_whenSaveRecordsLeaveIfChanged_thenDirtyRowSkipped() {
+        store.registerSoup(
+            "kint",
+            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("Key__c", SmartStore.Type.integer), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+        )
+        manager.createLocal("kint", JSONObject().put("Id", "local_k").put("Key__c", 42).put("Name", "local").put("attributes", JSONObject().put("type", "Account")))
+        val target = SoqlSyncDownTarget("Key__c", "LastModifiedDate", "SELECT Key__c FROM Account")
+
+        target.saveRecordsToLocalStore(
+            manager, "kint",
+            JSONArray().put(serverRecord("001S", "server").put("Key__c", 42.0)),
+            1L, MergeMode.LEAVE_IF_CHANGED
+        )
+
+        assertEquals(1, queueEntries().length())
+        assertEquals("local", store.query(QuerySpec.buildAllQuerySpec("kint", "Id", QuerySpec.Order.ascending, 10), 0).getJSONObject(0).getString("Name"))
+    }
+
+    @Test
     fun test_givenChildMovedToOtherParentLocally_whenParentChildrenSaveLeaveIfChanged_thenIncomingTreeOfOldParentSkipped() {
         insertCleanRecord(ACCOUNTS, "001A")
         insertCleanRecord(ACCOUNTS, "001B")

@@ -227,15 +227,24 @@ abstract class SyncTarget @JvmOverloads constructor(
     }
 
     /**
-     * The keys a save of [record] writes over: its own value of [idField] and, when it carries a soup entry id (the save then
-     * replaces that row, whatever the incoming value), the value of the row. Used to leave dirty rows alone.
+     * The keys a save of [record] writes over: its own value of [idField] and the value of the row the save replaces,
+     * found the way the save finds it (the soup entry id the record carries, else the same typed lookup as the upsert on
+     * [idField]), so that a value written differently (`42.0` for a stored `42` in an integer index) is the same row.
+     * Used to leave dirty rows alone.
      */
     @Throws(JSONException::class)
     internal fun savedKeys(smartStore: SmartStore, soupName: String, record: JSONObject, idField: String): List<String> {
         val keys = ArrayList<String>(2)
-        SmartStore.project(record, idField)?.toString()?.let { keys.add(it) }
-        if (record.has(SmartStore.SOUP_ENTRY_ID)) {
-            smartStore.retrieve(soupName, record.getLong(SmartStore.SOUP_ENTRY_ID)).optJSONObject(0)
+        val incoming = SmartStore.project(record, idField)
+        incoming?.toString()?.let { keys.add(it) }
+        val rowId = when {
+            record.has(SmartStore.SOUP_ENTRY_ID) -> record.getLong(SmartStore.SOUP_ENTRY_ID)
+            incoming != null && smartStore.hasSoup(soupName) && smartStore.hasIndexForPath(soupName, idField) ->
+                try { smartStore.lookupSoupEntryId(soupName, idField, incoming.toString() + "") } catch (e: SmartStore.SmartStoreException) { -1L }
+            else -> -1L
+        }
+        if (rowId != -1L) {
+            smartStore.retrieve(soupName, rowId).optJSONObject(0)
                 ?.let { SmartStore.project(it, idField)?.toString() }?.let { keys.add(it) }
         }
         return keys

@@ -513,10 +513,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 // A sync down may have saved the record and dropped the entry while the POST was in flight: the row
                 // (and the edits queued since) belong to the old id and are left as they are. The record just created
                 // stays on the server, orphaned: a POST cannot be undone
-                if (isGone(entryId)) {
-                    MobileSyncLogger.w(TAG, "Queue entry $entryId was dropped while its re-create was in flight: $sobjectType ${result.serverId} is not linked to a local row")
-                    return
-                }
+                // (onSuccess checks it inside its transaction, nothing is changed locally if the entry is gone)
                 // The answer is handled like the one of a CREATE for the old id: the UPDATE entry goes, the record
                 // gets the new id, the entries that name the old id are rewritten
                 onSuccess(target, entryId, entry, SyncQueue.Kind.CREATE, soupName, recordId, recordEntryId, result.serverId)
@@ -552,6 +549,13 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         SyncQueue.inTransaction(store, soupName) {
             // A sync down may have dropped the entry while it was in flight (and the app queued new edits since)
             val stillQueued = SyncQueue.readEntry(store, entryId) != null
+            if (!stillQueued) {
+                // Dropped by a sync down (the server version won) while the request was in flight, the row and the edits
+                // queued since are the ones the sync down left: nothing is changed locally. What the request created on
+                // the server stays there, not linked to any local row: a request cannot be undone
+                MobileSyncLogger.w(TAG, "Queue entry $entryId was dropped while its request was in flight: not applied to $soupName $recordId")
+                return@inTransaction
+            }
             store.delete(SyncQueue.QUEUE_SOUP, entryId)
             val record = store.retrieve(soupName, recordEntryId).optJSONObject(0)
             when (kind) {
@@ -604,11 +608,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 SyncQueue.Kind.DELETE -> {
                     // The record is gone: its other entries (a rejected CREATE or UPDATE, for instance)
                     // have nothing left to apply to
-                    // Unless a sync down dropped the DELETE meanwhile: the record is the one it saved, the entries are new edits
-                    if (stillQueued) {
-                        SyncQueue.deleteEntriesForRecord(store, soupName, recordId)
-                        if (record != null) store.delete(soupName, recordEntryId)
-                    }
+                    SyncQueue.deleteEntriesForRecord(store, soupName, recordId)
+                    if (record != null) store.delete(soupName, recordEntryId)
                 }
             }
         }
@@ -737,9 +738,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         error: String,
         parkDependants: Boolean = true
     ) {
-        if (isGone(entryId)) return
-        block(target, soupName, recordId, entry)
         SyncQueue.inTransaction(store, soupName) {
+            // Checked under the lock of the save paths of a sync down: one that commits later cannot drop the entry under the write
+            if (isGone(entryId)) return@inTransaction
+            block(target, soupName, recordId, entry)
             if (recordEntryId != -1L && store.hasSoup(soupName)) {
                 store.retrieve(soupName, recordEntryId).optJSONObject(0)?.let { record ->
                     record.put(SyncTarget.LAST_ERROR, error)
@@ -884,7 +886,6 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
      */
     @Throws(JSONException::class)
     private fun recordFailure(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject, error: String) {
-        if (isGone(entryId)) return
         val attempts = entry.optInt(SyncQueue.ATTEMPTS) + 1
         if (target.maxAttempts > 0 && attempts >= target.maxAttempts) {
             val soupName = entry.optString(SyncQueue.SOUP_NAME)
@@ -892,9 +893,12 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             parkEntry(target, entryId, entry, soupName, recordId, findRecordEntryId(target, soupName, recordId), error)
             return
         }
-        entry.put(SyncQueue.LAST_ERROR, error)
-        entry.put(SyncQueue.ATTEMPTS, attempts)
-        updateOrThrow(SyncQueue.QUEUE_SOUP, entry, entryId, handleTx = true)
+        SyncQueue.inTransaction(store, entry.optString(SyncQueue.SOUP_NAME)) {
+            if (isGone(entryId)) return@inTransaction
+            entry.put(SyncQueue.LAST_ERROR, error)
+            entry.put(SyncQueue.ATTEMPTS, attempts)
+            updateOrThrow(SyncQueue.QUEUE_SOUP, entry, entryId)
+        }
     }
 
     /** Safety net: maps the id of a record created (or re-created) earlier in this run, unknown ids are kept */

@@ -650,6 +650,34 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_givenCreateInFlight_whenSyncDownReplacesTheRowAndDropsTheEntry_thenRowKeepsTheSyncDownIdAndNewEdit() {
+        manager.createLocal(ACCOUNTS, account("local_a"))
+        client.nextIds.add("001T")
+        client.onRequest = {
+            if (it.method == RestMethod.POST) {
+                // OVERWRITE sync down matched the record by another key: the row is the server record, the CREATE is dropped
+                SyncQueue.dropEntries(store, ACCOUNTS, listOf("local_a"))
+                findRecord(ACCOUNTS, "local_a")!!.let { row ->
+                    store.update(
+                        ACCOUNTS,
+                        row.put("Id", "001S").put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_CREATED, false),
+                        row.getLong(SmartStore.SOUP_ENTRY_ID)
+                    )
+                }
+                manager.updateLocal(ACCOUNTS, "001S", JSONObject().put("Name", "edited"))
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertNotNull(findRecord(ACCOUNTS, "001S"))
+        assertNull(findRecord(ACCOUNTS, "001T"))
+        assertEquals(1, queueEntries().length())
+        assertEquals("001S", queueEntries().getJSONObject(0).getString(SyncQueue.RECORD_ID))
+    }
+
+    @Test
     fun test_given404OnUpdateWithOverwriteWithoutFieldlist_whenSyncUp_thenParkedWithExplicitError() {
         insertCleanRecord(ACCOUNTS, "001U", "Account")
         manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
