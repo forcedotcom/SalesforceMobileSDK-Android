@@ -243,20 +243,6 @@ abstract class SyncDownTarget : SyncTarget {
     }
 
     /**
-     * The earliest modification time stamp of the records a save skipped because another row with local changes holds their
-     * unique key (`Long.MAX_VALUE` if none). The max time stamp of the sync must stay below it, or once the local change is
-     * synced up the next re-sync would not fetch the skipped record again.
-     */
-    @Volatile
-    internal var heldBackTimeStamp: Long = Long.MAX_VALUE
-
-    override fun recordSkipped(record: JSONObject) {
-        val timeStamp = getLatestModificationTimeStamp(JSONArray().put(record), modificationDateFieldName)
-        // Without a readable time stamp nothing can be held back: the record is refetched only by a full sync
-        if (timeStamp > 0) heldBackTimeStamp = minOf(heldBackTimeStamp, timeStamp)
-    }
-
-    /**
      * When sync down fetches records from older to newer, the maxTimeStamp for the sync
      * can be updated throughout the sync, and as a result running a paused (or killed) sync
      * does not refetch all records.
@@ -302,9 +288,8 @@ abstract class SyncDownTarget : SyncTarget {
 
     /**
      * Return ids of records that should not be written over
-     * during a sync down with merge mode leave-if-changed. An override replaces the default policy (the dirty
-     * records, found by key and by row identity, and for the compound targets the dirty children): the ids it
-     * returns are the only ones skipped, so it should include [getDirtyRecordIds] if dirty records must stay.
+     * during a sync down with merge mode leave-if-changed. An override is the whole policy of the app and is applied
+     * on the incoming key only, as before the change queue.
      * @return set of ids
      * @throws JSONException
      */
@@ -317,11 +302,10 @@ abstract class SyncDownTarget : SyncTarget {
      * Save the records of a page according to the merge mode of the sync.
      *
      * With [MergeMode.LEAVE_IF_CHANGED] the records to leave alone ([getIdsToSkip]) are read again inside the
-     * same SmartStore transaction that saves the page and drops the queue entries. With the default skip policy
-     * (no override of [getIdsToSkip]) an edit made while the sync down runs (`updateLocal`) is not overwritten:
-     * either it committed first and the record and its queue entries are skipped, or it applies after the save
-     * and its entry survives; parent-children syncs then skip a whole tree when the parent or any child is dirty.
-     * An override replaces that policy: only the ids it returns are skipped.
+     * same SmartStore transaction that saves the page and drops the queue entries, so an edit made while the
+     * sync down runs (`updateLocal`) is never overwritten: either it committed first and the record and its
+     * queue entries are skipped, or it applies after the save and its entry survives. Parent-children syncs
+     * skip a whole tree when the parent or any child is dirty.
      * With [MergeMode.OVERWRITE] this is [saveRecordsToLocalStore] unchanged.
      */
     @Throws(JSONException::class)
@@ -357,17 +341,21 @@ abstract class SyncDownTarget : SyncTarget {
     @Throws(JSONException::class)
     private fun removeWithIds(syncManager: SyncManager, soupName: String, records: JSONArray, idsToSkip: Set<String>, idField: String): JSONArray {
         val smartStore = syncManager.smartStore
-        // Dirty rows are recognized by identity (the row the save replaces), unless an override of the hook is the policy of the app
+        // An override of the hook is the whole policy of the app, applied as before the queue (incoming key only); without
+        // one, dirty rows are also recognized by identity (the row the save replaces)
         val overridden = javaClass.getMethod("getIdsToSkip", SyncManager::class.java, String::class.java).declaringClass != SyncDownTarget::class.java
         val dirtyRows = if (overridden) emptySet() else dirtyRowIds(syncManager, soupName)
         val arr = JSONArray()
         for (i in 0 until records.length()) {
             val record = records.getJSONObject(i)
+            if (overridden) {
+                val id = JSONObjectHelper.optString(record, idField)
+                if (id == null || id !in idsToSkip) arr.put(record)
+                continue
+            }
             // The save replaces the row of the soup entry id the record carries: that row's key counts too
             val rowId = savedRowId(smartStore, soupName, record, idField)
-            // An override is compared as dev141 did: the incoming key only, no replaced-row key
-            val keys = if (overridden) listOfNotNull(SmartStore.project(record, idField)?.toString()) else savedKeys(smartStore, soupName, record, idField)
-            if (keys.none { it in idsToSkip } && rowId.toString() !in dirtyRows) arr.put(record)
+            if (savedKeys(smartStore, soupName, record, idField).none { it in idsToSkip } && rowId.toString() !in dirtyRows) arr.put(record)
         }
         return arr
     }

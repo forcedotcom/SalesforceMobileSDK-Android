@@ -229,14 +229,6 @@ object SyncQueue {
         }
     }
 
-    /** The record ids ([RECORD_ID]) of the queue entries of [soupName], any status: exact match on the soup, unlike [findEntriesReferencing] */
-    @Throws(JSONException::class)
-    internal fun queuedRecordIds(store: SmartStore, soupName: String): Set<String> {
-        if (!store.hasSoup(QUEUE_SOUP)) return emptySet()
-        val sql = "SELECT DISTINCT {$QUEUE_SOUP:$RECORD_ID} FROM {$QUEUE_SOUP} WHERE {$QUEUE_SOUP:$SOUP_NAME} = '${sqlEscape(soupName)}'"
-        return queryAll(store, sql) { row -> row.getString(0) }.toSet()
-    }
-
     /**
      * Returns the soups, other than [soupName], that have a record or a queue entry with the given
      * id, plus [soupName] itself when one of its queue entries has it (its row may be gone while the
@@ -379,14 +371,20 @@ object SyncQueue {
         // The raw JSON of an id made of simple characters appears verbatim in the entry, so a LIKE
         // narrows the scan (`_` in the pattern is a wildcard, which can only widen the result)
         val sql = if (SIMPLE_ID.matches(id)) {
-            // (a server id is searched by its 15 characters: the entries may hold it in either form)
-            "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} WHERE {$QUEUE_SOUP:_soup} LIKE '%${canonicalId(id)}%'"
+            "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} WHERE {$QUEUE_SOUP:_soup} LIKE '%$id%'"
         } else {
             "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP}"
         }
         return queryAll(store, "$sql ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC") { row ->
             row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) }
         }
+    }
+
+    /** The record ids of all the queue entries (any soup, any status) */
+    @Throws(JSONException::class)
+    internal fun queuedRecordIds(store: SmartStore): Set<String> {
+        if (!store.hasSoup(QUEUE_SOUP)) return emptySet()
+        return queryAll(store, "SELECT DISTINCT {$QUEUE_SOUP:$RECORD_ID} FROM {$QUEUE_SOUP}") { row -> row.getString(0) }.toSet()
     }
 
     /** Returns the entries with status [Status.PARKED], ordered by [SEQUENCE] */
@@ -497,7 +495,7 @@ object SyncQueue {
         var modified = false
         val fields = if (entry.opt(SOUP_NAME) == soupName) listOf(RECORD_ID, PARENT_REF) else listOf(PARENT_REF)
         for (field in fields) {
-            if (sameId(entry.opt(field), localId)) {
+            if (entry.opt(field) == localId) {
                 entry.put(field, serverId)
                 modified = true
             }
@@ -505,7 +503,7 @@ object SyncQueue {
         val changes = entry.optJSONObject(CHANGES)
         if (changes != null) {
             for (key in changes.keys().asSequence().toList()) {
-                if (key != keepField && sameId(changes.opt(key), localId)) {
+                if (key != keepField && changes.opt(key) == localId) {
                     changes.put(key, serverId)
                     modified = true
                 }
@@ -513,12 +511,6 @@ object SyncQueue {
         }
         return modified
     }
-
-    /** A server id in its 15-character form (the 18-character form adds a checksum): both forms are the same record. Anything else is unchanged */
-    internal fun canonicalId(id: String): String =
-        if (id.length == 18 && !SyncTarget.isLocalId(id)) id.substring(0, 15) else id
-
-    private fun sameId(value: Any?, id: String): Boolean = value is String && canonicalId(value) == canonicalId(id)
 
     private fun <T> queryAll(store: SmartStore, sql: String, mapRow: (org.json.JSONArray) -> T): List<T> {
         val result = mutableListOf<T>()

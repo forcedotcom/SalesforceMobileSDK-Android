@@ -42,9 +42,6 @@ class SyncDownTask(syncManager: SyncManager, sync: SyncState, callback: SyncUpda
         val target = sync.target as SyncDownTarget
         val mergeMode = sync.mergeMode
         var maxTimeStamp = sync.maxTimeStamp
-        val initialTimeStamp = maxTimeStamp
-        // A record skipped because of a local change on the holder of its key must come back at the next re-sync
-        fun held(timeStamp: Long) = if (target.heldBackTimeStamp == Long.MAX_VALUE) timeStamp else minOf(timeStamp, max(initialTimeStamp, target.heldBackTimeStamp - 1))
         var records = target.startFetch(syncManager, maxTimeStamp)
         var countSaved = 0
         val totalSize = target.totalSize
@@ -63,7 +60,7 @@ class SyncDownTask(syncManager: SyncManager, sync: SyncState, callback: SyncUpda
 
             // Updating maxTimeStamp as we go if records are ordered by latest modification
             if (target.isSyncDownSortedByLatestModification) {
-                sync.maxTimeStamp = held(maxTimeStamp)
+                sync.maxTimeStamp = maxTimeStamp
             }
 
             // Update sync status.
@@ -77,7 +74,7 @@ class SyncDownTask(syncManager: SyncManager, sync: SyncState, callback: SyncUpda
 
         // Updating maxTimeStamp once at the end if records are NOT ordered by latest modification
         if (!target.isSyncDownSortedByLatestModification) {
-            sync.maxTimeStamp = held(maxTimeStamp)
+            sync.maxTimeStamp = maxTimeStamp
         }
     }
 }

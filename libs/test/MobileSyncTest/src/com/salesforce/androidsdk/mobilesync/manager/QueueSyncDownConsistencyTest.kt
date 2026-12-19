@@ -667,130 +667,6 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
-    fun test_givenIncomingRecordCarriesPlaceholderRowIdAndIdOfAnotherRow_whenSave_thenSavedToTheRowThatHoldsTheId() {
-        insertCleanRecord(ACCOUNTS, "001A")
-        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "local"))
-        val placeholder = store.create(ACCOUNTS, JSONObject().put("Name", "placeholder").put("attributes", JSONObject().put("type", "Account")))
-        val target = SoqlSyncDownTarget("SELECT Id FROM Account")
-
-        target.saveRecordsToLocalStore(
-            manager, ACCOUNTS,
-            JSONArray().put(serverRecord("001A", "server").put(SmartStore.SOUP_ENTRY_ID, placeholder.getLong(SmartStore.SOUP_ENTRY_ID))),
-            1L
-        )
-
-        // The save went to the row that holds the Id (the server wins under OVERWRITE, its edit is dropped): no two rows share the Id
-        assertEquals(0, queueEntries().length())
-        assertEquals("server", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
-        assertEquals(1, store.query(QuerySpec.buildExactQuerySpec(ACCOUNTS, "Id", "001A", null, null, 10), 0).length())
-    }
-
-    @Test
-    fun test_givenPlaceholderRowIdAndIdOfAnotherRow_whenSaveThenSyncUp_thenEditReplays() {
-        insertCleanRecord(ACCOUNTS, "001A")
-        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "local"))
-        val placeholder = store.create(ACCOUNTS, JSONObject().put("Name", "placeholder").put("attributes", JSONObject().put("type", "Account")))
-        SoqlSyncDownTarget("SELECT Id FROM Account").saveRecordsToLocalStore(
-            manager, ACCOUNTS,
-            JSONArray().put(serverRecord("001A", "server").put(SmartStore.SOUP_ENTRY_ID, placeholder.getLong(SmartStore.SOUP_ENTRY_ID))),
-            1L, MergeMode.LEAVE_IF_CHANGED
-        )
-        // The row that holds the Id has an edit: left alone, its entry kept
-        assertEquals(1, queueEntries().length())
-        assertEquals(1, store.query(QuerySpec.buildExactQuerySpec(ACCOUNTS, "Id", "001A", null, null, 10), 0).length())
-
-        val sync = manager.createSyncUp(QueueSyncUpTarget(), SyncOptions.optionsForSyncUp(emptyList()), SyncQueue.QUEUE_SOUP, null)
-        val callbacks = SyncUpdateCallbackQueue(sync.id)
-        manager.runSync(sync, callbacks)
-        val result = waitTerminal(callbacks, sync.id)
-
-        assertEquals(SyncState.Status.DONE, result.status)
-        assertEquals(0, queueEntries().length())
-    }
-
-    private fun clashSetup(): Pair<Long, SoqlSyncDownTarget> {
-        store.registerSoup(
-            "ext",
-            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("ExtId__c", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
-        )
-        fun row(id: String, ext: String) = store.create(
-            "ext",
-            JSONObject().put("Id", id).put("ExtId__c", ext).put("Name", "n-$id").put("attributes", JSONObject().put("type", "Account"))
-                .put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_CREATED, false).put(SyncTarget.LOCALLY_UPDATED, false).put(SyncTarget.LOCALLY_DELETED, false)
-        )
-        val a = row("001A", "A")
-        row("001B", "B")
-        manager.updateLocal("ext", "001B", JSONObject().put("Name", "local-b"))
-        return a.getLong(SmartStore.SOUP_ENTRY_ID) to SoqlSyncDownTarget("ExtId__c", "LastModifiedDate", "SELECT ExtId__c FROM Account")
-    }
-
-    private fun clashRecord(rowA: Long) = JSONObject().put("Id", "001B").put("ExtId__c", "NEW").put("Name", "server").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000")
-        .put("attributes", JSONObject().put("type", "Account")).put(SmartStore.SOUP_ENTRY_ID, rowA)
-
-    private fun rowsWithId(id: String) = store.query(QuerySpec.buildExactQuerySpec("ext", "Id", id, null, null, 10), 0).length()
-
-    @Test
-    fun test_givenTargetKeyedByOtherFieldAndClashingRow_whenOverwriteSave_thenNoDuplicateId() {
-        val (a, target) = clashSetup()
-
-        target.saveRecordsToLocalStore(manager, "ext", JSONArray().put(clashRecord(a)), 1L)
-
-        assertEquals(1, rowsWithId("001B"))
-        assertEquals(1, rowsWithId("001A"))
-    }
-
-    @Test
-    fun test_givenTargetKeyedByOtherFieldAndClashingRow_whenLeaveIfChangedSaveThenSyncUp_thenDirtyRowSkippedAndEditReplays() {
-        val (a, target) = clashSetup()
-
-        target.saveRecordsToLocalStore(manager, "ext", JSONArray().put(clashRecord(a)), 1L, MergeMode.LEAVE_IF_CHANGED)
-
-        assertEquals(1, rowsWithId("001B"))
-        assertEquals(1, queueEntries().length())
-        val sync = manager.createSyncUp(QueueSyncUpTarget(), SyncOptions.optionsForSyncUp(emptyList()), SyncQueue.QUEUE_SOUP, null)
-        val callbacks = SyncUpdateCallbackQueue(sync.id)
-        manager.runSync(sync, callbacks)
-        assertEquals(SyncState.Status.DONE, waitTerminal(callbacks, sync.id).status)
-        assertEquals(0, queueEntries().length())
-    }
-
-    @Test
-    fun test_givenTargetKeyedByOtherFieldAndNoCarriedRowId_whenOverwriteSave_thenNoDuplicateId() {
-        val (_, target) = clashSetup()
-
-        target.saveRecordsToLocalStore(manager, "ext", JSONArray().put(clashRecord(0L).also { it.remove(SmartStore.SOUP_ENTRY_ID) }), 1L)
-
-        assertEquals(1, rowsWithId("001B"))
-    }
-
-    @Test
-    fun test_givenTargetKeyedByOtherFieldAndNoCarriedRowId_whenLeaveIfChangedSaveThenSyncUp_thenDirtyRowSkippedAndEditReplays() {
-        val (_, target) = clashSetup()
-
-        target.saveRecordsToLocalStore(manager, "ext", JSONArray().put(clashRecord(0L).also { it.remove(SmartStore.SOUP_ENTRY_ID) }), 1L, MergeMode.LEAVE_IF_CHANGED)
-
-        assertEquals(1, rowsWithId("001B"))
-        assertEquals(1, queueEntries().length())
-        val sync = manager.createSyncUp(QueueSyncUpTarget(), SyncOptions.optionsForSyncUp(emptyList()), SyncQueue.QUEUE_SOUP, null)
-        val callbacks = SyncUpdateCallbackQueue(sync.id)
-        manager.runSync(sync, callbacks)
-        assertEquals(SyncState.Status.DONE, waitTerminal(callbacks, sync.id).status)
-        assertEquals(0, queueEntries().length())
-    }
-
-    @Test
-    fun test_givenUniqueKeyMovedToIdHolderRow_whenOverwriteSave_thenNoTwoRowsShareKeyOrId() {
-        val (_, target) = clashSetup()
-        // The server moved the key of 001A to 001B (the incoming record has no soup entry id)
-        val moved = clashRecord(0L).also { it.remove(SmartStore.SOUP_ENTRY_ID); it.put("ExtId__c", "A") }
-
-        target.saveRecordsToLocalStore(manager, "ext", JSONArray().put(moved), 1L)
-
-        assertEquals(1, rowsWithId("001B"))
-        assertEquals(1, store.query(QuerySpec.buildExactQuerySpec("ext", "ExtId__c", "A", null, null, 10), 0).length())
-    }
-
-    @Test
     fun test_givenBriefcaseCustomKeyAndOverrideSkippingSalesforceId_whenSaveLeaveIfChanged_thenRecordSkipped() {
         store.registerSoup(
             "custom",
@@ -847,36 +723,6 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
-    fun test_givenDottedKeyMovedToIdHolderRow_whenOverwriteSave_thenNoTwoRowsShareKey() {
-        registerSoupWith("dot", IndexSpec("Parent.Id", SmartStore.Type.string))
-        cleanRow("dot", "001A") { put("Parent", JSONObject().put("Id", "P1")) }
-        cleanRow("dot", "001B") { put("Parent", JSONObject().put("Id", "P2")) }
-        val target = SoqlSyncDownTarget("Parent.Id", "LastModifiedDate", "SELECT Parent.Id FROM Account")
-
-        target.saveRecordsToLocalStore(
-            manager, "dot",
-            JSONArray().put(JSONObject().put("Id", "001B").put("Parent", JSONObject().put("Id", "P1")).put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Account"))),
-            1L
-        )
-
-        assertEquals(1, store.query(QuerySpec.buildExactQuerySpec("dot", "Parent.Id", "P1", null, null, 10), 0).length())
-        assertEquals(1, store.query(QuerySpec.buildExactQuerySpec("dot", "Id", "001B", null, null, 10), 0).length())
-    }
-
-    @Test
-    fun test_givenRowAndEditUnderFifteenCharId_whenOverwriteSaveCarriesEighteenCharId_thenOneRowAndEditDropped() {
-        insertCleanRecord(ACCOUNTS, "001A00000000001")
-        manager.updateLocal(ACCOUNTS, "001A00000000001", JSONObject().put("Name", "local"))
-
-        SoqlSyncDownTarget("SELECT Id FROM Account").saveRecordsToLocalStore(
-            manager, ACCOUNTS, JSONArray().put(serverRecord("001A00000000001IAA", "server")), 1L
-        )
-
-        assertEquals(1, store.query(QuerySpec.buildAllQuerySpec(ACCOUNTS, "Id", QuerySpec.Order.ascending, 10), 0).length())
-        assertEquals(0, queueEntries().length())
-    }
-
-    @Test
     fun test_givenOverrideReturningOldKey_whenIncomingNewKeyNamesOldRow_thenSaved() {
         store.registerSoup(
             "ext",
@@ -923,6 +769,35 @@ class QueueSyncDownConsistencyTest {
         val ref = (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }
             .first { it.getString(SyncQueue.RECORD_ID) == "local_c" }
         assertEquals("local_a", ref.getJSONObject(SyncQueue.CHANGES).getString("ReportsToId"))
+    }
+
+    @Test
+    fun test_givenIncomingRecordCarriesPlaceholderRowId_whenSave_thenQueueEntriesOfTheIncomingIdKept() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "local"))
+        val placeholder = store.create(ACCOUNTS, JSONObject().put("Name", "placeholder").put("attributes", JSONObject().put("type", "Account")))
+
+        SoqlSyncDownTarget("SELECT Id FROM Account").saveRecordsToLocalStore(
+            manager, ACCOUNTS,
+            JSONArray().put(serverRecord("001B", "server").put(SmartStore.SOUP_ENTRY_ID, placeholder.getLong(SmartStore.SOUP_ENTRY_ID))),
+            1L
+        )
+
+        // The replaced row (the placeholder) has no Id, so nothing is dropped from the queue
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenSubclassOverridingGetIdsToSkipToRelaxIt_whenPlainSaveLeaveIfChanged_thenOverrideUsedAsIs() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "local"))
+        val target = object : SoqlSyncDownTarget("SELECT Id FROM Account") {
+            override fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> = emptySet()
+        }
+
+        target.saveRecordsToLocalStore(manager, ACCOUNTS, JSONArray().put(serverRecord("001A", "server")), 1L, MergeMode.LEAVE_IF_CHANGED)
+
+        assertEquals("server", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
     }
 
     @Test
@@ -986,38 +861,6 @@ class QueueSyncDownConsistencyTest {
         assertEquals("001S", entry.getJSONObject(SyncQueue.CHANGES).getString("ExtId__c"))
         // Not an upsert on 001S: it could modify an existing record
         assertNull(QueueSyncUpTarget("ExtId__c").entryUpsertExternalId(entry))
-    }
-
-    @Test
-    fun test_givenSubclassOverridingGetIdsToSkipAndSameKeyDirtyInOtherSoup_whenBriefcaseSaveLeaveIfChanged_thenExplicitSkipKept() {
-        for (soup in listOf("bacc", "bcon")) {
-            store.registerSoup(
-                soup,
-                arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("Key", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
-            )
-        }
-        fun row(id: String, type: String) = JSONObject().put("Id", id).put("Key", "42").put("Name", "n").put("attributes", JSONObject().put("type", type))
-            .put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_CREATED, false)
-            .put(SyncTarget.LOCALLY_UPDATED, false).put(SyncTarget.LOCALLY_DELETED, false)
-        store.create("bacc", row("001A", "Account"))
-        store.create("bcon", row("003C", "Contact"))
-        manager.updateLocal("bacc", "001A", JSONObject().put("Name", "local")) // dirty Account with Key 42
-        val infos = listOf(
-            BriefcaseObjectInfo("bacc", "Account", listOf("Id", "Key", "Name"), "Key"),
-            BriefcaseObjectInfo("bcon", "Contact", listOf("Id", "Key", "Name"), "Key")
-        )
-        val target = object : BriefcaseSyncDownTarget(infos) {
-            override fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> = super.getIdsToSkip(syncManager, soupName) + "42"
-        }
-
-        target.saveRecordsToLocalStore(
-            manager, "bacc",
-            JSONArray().put(JSONObject().put("Id", "003C").put("Key", "42").put("Name", "server").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Contact"))),
-            1L, MergeMode.LEAVE_IF_CHANGED
-        )
-
-        val con = store.query(QuerySpec.buildExactQuerySpec("bcon", "Key", "42", null, null, 10), 0).getJSONObject(0)
-        assertEquals("n", con.getString("Name"))
     }
 
     @Test
@@ -1306,92 +1149,6 @@ class QueueSyncDownConsistencyTest {
         manager.runSync(sync, callbacks)
         return waitTerminal(callbacks, sync.id)
     }
-
-    // region round 21
-
-    private fun keyed(soup: String) {
-        registerSoupWith(soup, IndexSpec("ExtId__c", SmartStore.Type.string))
-        cleanRow(soup, "001A") { put("ExtId__c", "A") }
-        cleanRow(soup, "001B") { put("ExtId__c", "B") }
-    }
-
-    private fun extTarget() = SoqlSyncDownTarget("ExtId__c", "LastModifiedDate", "SELECT ExtId__c FROM Account")
-
-    private fun movedKey(soup: String, rowB: Long? = null) = JSONObject().put("Id", "001B").put("ExtId__c", "A").put("Name", "server")
-        .put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Account"))
-        .also { if (rowB != null) it.put(SmartStore.SOUP_ENTRY_ID, rowB) }
-
-    private fun rowsWithKey(soup: String, key: String) = store.query(QuerySpec.buildExactQuerySpec(soup, "ExtId__c", key, null, null, 10), 0)
-
-    @Test
-    fun test_givenIntegerIndexedLocalFlag_whenLeaveIfChangedSaveOfEditedRecord_thenEditAndEntryKept() {
-        store.registerSoup("intlocal", arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.integer)))
-        cleanRow("intlocal", "001A") {}
-        manager.updateLocal("intlocal", "001A", JSONObject().put("Name", "local"))
-
-        SoqlSyncDownTarget("SELECT Id FROM Account").saveRecordsToLocalStore(manager, "intlocal", JSONArray().put(serverRecord("001A", "server")), 1L, MergeMode.LEAVE_IF_CHANGED)
-
-        assertEquals("local", findRecord("intlocal", "001A")!!.getString("Name"))
-        assertEquals(1, queueEntries().length())
-    }
-
-    @Test
-    fun test_givenCleanKeyHolderReferencedByQueuedContact_whenKeyMovesToOtherRow_thenKeyMovedAndRecordSaved() {
-        keyed("ext3")
-        insertCleanRecord(CONTACTS, "003C")
-        manager.updateLocal(CONTACTS, "003C", JSONObject().put("AccountId", "001A"))
-
-        extTarget().saveRecordsToLocalStore(manager, "ext3", JSONArray().put(movedKey("ext3")), 1L)
-
-        val rows = rowsWithKey("ext3", "A")
-        assertEquals(1, rows.length())
-        assertEquals("001B", rows.getJSONObject(0).getString("Id"))
-        assertEquals("server", rows.getJSONObject(0).getString("Name"))
-    }
-
-    @Test
-    fun test_givenPayloadCarriesOwnSoupEntryIdAndKeyHeldByCleanRow_whenOverwriteSave_thenNoDuplicateKey() {
-        keyed("ext3")
-        val rowB = store.query(QuerySpec.buildExactQuerySpec("ext3", "Id", "001B", null, null, 10), 0).getJSONObject(0).getLong(SmartStore.SOUP_ENTRY_ID)
-
-        extTarget().saveRecordsToLocalStore(manager, "ext3", JSONArray().put(movedKey("ext3", rowB)), 1L)
-
-        val rows = rowsWithKey("ext3", "A")
-        assertEquals(1, rows.length())
-        assertEquals("001B", rows.getJSONObject(0).getString("Id"))
-    }
-
-    @Test
-    fun test_givenPayloadCarriesOwnSoupEntryIdAndKeyHeldByDirtyRow_whenOverwriteSave_thenRecordSkipped() {
-        keyed("ext3")
-        manager.updateLocal("ext3", "001A", JSONObject().put("Name", "local-a"))
-        val rowB = store.query(QuerySpec.buildExactQuerySpec("ext3", "Id", "001B", null, null, 10), 0).getJSONObject(0).getLong(SmartStore.SOUP_ENTRY_ID)
-
-        extTarget().saveRecordsToLocalStore(manager, "ext3", JSONArray().put(movedKey("ext3", rowB)), 1L)
-
-        assertEquals("001A", rowsWithKey("ext3", "A").getJSONObject(0).getString("Id"))
-        assertEquals(1, rowsWithKey("ext3", "A").length())
-        assertEquals("B", findRecord("ext3", "001B")!!.getString("ExtId__c"))
-        assertEquals(1, queueEntries().length())
-    }
-
-    @Test
-    fun test_givenRecordSkippedForDirtyKeyHolder_whenSyncDown_thenMaxTimeStampStaysBelowIt() {
-        keyed("ext3")
-        manager.updateLocal("ext3", "001A", JSONObject().put("Name", "local-a"))
-        serve(movedKey("ext3"))
-        val sync = manager.createSyncDown(extTarget(), SyncOptions.optionsForSyncDown(MergeMode.OVERWRITE), "ext3", null)
-        val callbacks = SyncUpdateCallbackQueue(sync.id)
-        manager.runSync(sync, callbacks)
-
-        val result = waitTerminal(callbacks, sync.id)
-
-        assertEquals(SyncState.Status.DONE, result.status)
-        val stamp = com.salesforce.androidsdk.mobilesync.util.Constants.TIMESTAMP_FORMAT.parse("2026-01-01T00:00:00.000+0000")!!.time
-        assertTrue("maxTimeStamp ${result.maxTimeStamp}", result.maxTimeStamp < stamp)
-    }
-
-    // endregion
 
     private fun serve(vararg records: JSONObject) {
         val page = JSONObject().put("totalSize", records.size).put("done", true).put("records", JSONArray(records.toList()))

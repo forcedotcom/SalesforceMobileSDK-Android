@@ -485,18 +485,11 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             permanentError(target, entryId, entry, soupName, recordId, recordEntryId, "Record $recordId does not exist in $soupName")
             return
         }
-        // Re-create only when it is clearly safe, otherwise park the update. It is not safe when
-        // - another entry of the record is parked or was deferred (the row holds fields of edits that are not
-        //   validated yet, and the re-create would post them);
-        // - an entry of the record assigns the external id field (its value, maybe rounded, would be posted
-        //   from the row before that entry is validated);
-        // - the record's external id is the one of an older upsert that is parked (that upsert, once repaired and
-        //   retried, would land on the re-created record and overwrite this newer edit). Both sides are
-        //   compared in the canonical form of the upsert key (a Double cached as 1.0E-5 is key 0.00001).
+        // Re-create only when it is clearly safe, otherwise park the update: the replayed UPDATE must be the only queue entry of
+        // the record, the target must have no external id for it (an upsert key could match another record), and the body must
+        // hold no reference to a record that is queued, blocked, or not yet created. The checks and the body come from the same
+        // reads, in one transaction: a sync down may have rewritten a reference or dropped the entry since this replay read them
         val extField = target.externalIdFieldName
-        // The checks and the body come from the same reads, in one transaction: a sync down may have rewritten a reference (a
-        // local id replaced by the server id), and an update may have queued a new external id, since the snapshots of this
-        // replay were read. A change queued after this commits is validated by its own replay, not posted here
         var rowGone = false
         val built = SyncQueue.inTransaction(store, soupName) {
             val freshEntry = SyncQueue.readEntry(store, entryId) ?: return@inTransaction null
@@ -505,54 +498,23 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 rowGone = true
                 return@inTransaction null
             }
-            val recordEntries = SyncQueue.findEntriesReferencing(store, recordId).filter {
-                it.optString(SyncQueue.SOUP_NAME) == soupName && it.optString(SyncQueue.RECORD_ID) == recordId
+            val onlyEntry = SyncQueue.findEntriesReferencing(store, recordId).none {
+                it.optString(SyncQueue.SOUP_NAME) == soupName && it.optString(SyncQueue.RECORD_ID) == recordId &&
+                    it.getLong(SmartStore.SOUP_ENTRY_ID) != entryId
             }
-            // The current entry counts for the external id (its own change may assign it), not for the parked ones
-            val otherParked = recordEntries.any { it.getLong(SmartStore.SOUP_ENTRY_ID) != entryId && it.optString(SyncQueue.STATUS) == SyncQueue.Status.PARKED.name }
-            val assignsExternalId = extField != null && recordEntries.any {
-                it.optLong(SyncQueue.SEQUENCE) >= freshEntry.optLong(SyncQueue.SEQUENCE) && it.optJSONObject(SyncQueue.CHANGES)?.has(extField) == true
-            }
-            val rawKey = extField?.let { SmartStore.project(freshRecord, it) }?.takeIf { it != JSONObject.NULL && it.toString().isNotEmpty() }
-            val key = rawKey?.let { target.upsertExternalId(JSONObject().put(extField, it)) }
-            // A value that has no canonical key (a number that cannot be written exactly) cannot be compared: park
-            val matchesParkedUpsert = rawKey != null && (key == null || SyncQueue.parkedEntries(store).any {
-                it.optLong(SyncQueue.SEQUENCE) < freshEntry.optLong(SyncQueue.SEQUENCE) &&
-                    it.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name &&
-                    it.optString(SyncQueue.SOBJECT_TYPE) == sobjectType &&
-                    target.entryUpsertExternalId(it).equals(key, ignoreCase = true)
-            })
+            val hasKey = extField != null && SmartStore.project(freshRecord, extField)
+                ?.let { it != JSONObject.NULL && it.toString().isNotEmpty() } == true
+            // Compared by their 15 characters (a false match only parks)
+            val unsafeIds = SyncQueue.queuedRecordIds(store).map { orderKey(it) }.toSet() + blockedIds
             val body = HashMap<String, Any>()
-            val unsafeIds = SyncQueue.parkedEntries(store).map { orderKey(it.optString(SyncQueue.RECORD_ID)) }.toSet() + blockedIds
             var unsafeReference = false
             val entryChanges = freshEntry.optJSONObject(SyncQueue.CHANGES)
-            fun unsafe(mapped: Any?) = mapped is String && (SyncTarget.isLocalId(mapped) || orderKey(mapped) in unsafeIds ||
-                (looksLikeServerId(mapped) && (staleUpserts.isNotEmpty() || blockedTypes.isNotEmpty())))
-            // The row holds the fields of the later edits too: a later edit of the record whose change has an unsafe reference
-            // will be parked, and the fields of the row it changed must not reach the server before it is validated
-            for (later in recordEntries) {
-                if (later.optLong(SyncQueue.SEQUENCE) <= freshEntry.optLong(SyncQueue.SEQUENCE)) continue
-                val laterChanges = later.optJSONObject(SyncQueue.CHANGES) ?: continue
-                for (name in laterChanges.keys()) {
-                    if (name == extField || name == target.idFieldName || name == Constants.ID || name == Constants.ATTRIBUTES ||
-                        name.startsWith("__") || name.startsWith("_soup")
-                    ) continue
-                    val v = laterChanges.get(name)
-                    if (unsafe(if (v is String) mapRef(v) else v)) unsafeReference = true
-                }
-            }
             for (field in fieldlist) {
-                // Never sent: the id, the modification date (read-only, left out by the normal field builder too), the attributes, the sync bookkeeping fields and the SmartStore fields
+                // Never sent: the id, the modification date (read-only), the attributes, the sync bookkeeping fields and the SmartStore fields
                 if (field == target.idFieldName || field == target.modificationDateFieldName || field == Constants.ID || field == Constants.ATTRIBUTES ||
                     field.startsWith("__") || field.startsWith("_soup") || !freshRecord.has(field)
                 ) continue
-                // The external id is a key, not a reference: it is sent as it is stored (the id map must not change it)
-                if (field == extField) {
-                    body[field] = freshRecord.get(field)
-                    continue
-                }
-                // The value of the replayed entry (rewritten by the creates before it) wins over the cached one, which is mapped to
-                // the ids of the records created earlier in this run
+                // The value of the replayed entry wins over the row's, mapped to the ids of the records created earlier in this run
                 val value = if (entryChanges?.has(field) == true) entryChanges.get(field) else freshRecord.get(field)
                 val mapped = if (value is String) mapRef(value) else value
                 if (mapped is String && (SyncTarget.isLocalId(mapped) || orderKey(mapped) in unsafeIds ||
@@ -561,7 +523,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 // A cleared field (JSON null) is sent as null, like any CREATE or PATCH does: the server must not apply its default
                 body[field] = mapped
             }
-            body to (otherParked || assignsExternalId || matchesParkedUpsert || unsafeReference)
+            body to (!onlyEntry || hasKey || unsafeReference)
         }
         if (rowGone) {
             // The record was evicted meanwhile: its entries cannot be replayed, report it like the same case before the lookup
@@ -620,7 +582,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     private fun rowOfRecord(target: QueueSyncUpTarget, soupName: String, recordEntryId: Long, recordId: String): JSONObject? {
         if (recordEntryId == -1L || !store.hasSoup(soupName)) return null
         val row = store.retrieve(soupName, recordEntryId).optJSONObject(0) ?: return null
-        return row.takeIf { orderKey(it.optString(target.idFieldName)) == orderKey(recordId) }
+        return row.takeIf { it.optString(target.idFieldName) == recordId }
     }
 
     @Throws(JSONException::class)
@@ -651,8 +613,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             when (kind) {
                 SyncQueue.Kind.CREATE -> {
                     if (serverId.isNullOrBlank()) throw MobileSyncException("No id returned for $recordId")
-                    idMap[soupName to orderKey(recordId)] = serverId
-                    refMap[orderKey(recordId)] = serverId
+                    idMap[soupName to recordId] = serverId
+                    refMap[recordId] = serverId
                     // Rewrite the entries first: the check below must see them under the server id
                     rewritePendingEntries(target, soupName, recordId, serverId)
                     if (record != null) {
@@ -1011,10 +973,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     }
 
     /** Safety net: maps the id of a record created (or re-created) earlier in this run, unknown ids are kept */
-    private fun mapId(soupName: String, id: String): String = idMap[soupName to orderKey(id)] ?: id
+    private fun mapId(soupName: String, id: String): String = idMap[soupName to id] ?: id
 
     /** Same for a reference to a record, whatever its soup */
-    private fun mapRef(id: String): String = refMap[orderKey(id)] ?: id
+    private fun mapRef(id: String): String = refMap[id] ?: id
 
     @Throws(JSONException::class)
     private fun mapChanges(changes: JSONObject, externalIdField: String? = null): JSONObject {
@@ -1032,7 +994,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
     companion object {
         private const val TAG = "QueueSyncUpTask"
-        private const val NOT_RECREATED_ERROR = "404 on update: not re-created, the record has other parked entries, an older parked upsert has its external id, an entry assigns it, or it references a record that is parked or not yet created"
+        private const val NOT_RECREATED_ERROR = "404 on update: not re-created, the record has other queue entries, has an external id, or references a queued or unsent record"
         private const val NO_FIELDLIST_ERROR = "404 on update: no fieldlist to re-create the record"
 
         private val locks = ConcurrentHashMap<String, ReentrantLock>()

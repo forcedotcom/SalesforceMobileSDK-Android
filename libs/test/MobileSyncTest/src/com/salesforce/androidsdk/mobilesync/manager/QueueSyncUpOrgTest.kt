@@ -382,9 +382,10 @@ class QueueSyncUpOrgTest : SyncManagerTestCase() {
 
         assertEquals(SyncState.Status.DONE, sync.status)
         val entries = queueEntries()
-        assertEquals(listOf("CREATE", "CREATE", "CREATE", "UPDATE"), (0 until entries.length()).map { entries.getJSONObject(it).getString(SyncQueue.KIND) })
-        assertEquals(listOf(1, 0, 0, 0), (0 until entries.length()).map { entries.getJSONObject(it).optInt(SyncQueue.ATTEMPTS, 0) })
-        assertEquals(listOf(idB), idsByName("Account", field, value))
+        // B's edit that gives it X is deferred too (it assigns the key of a blocked upsert), like the newer edit after it
+        assertEquals(listOf("CREATE", "CREATE", "UPDATE", "CREATE", "UPDATE"), (0 until entries.length()).map { entries.getJSONObject(it).getString(SyncQueue.KIND) })
+        assertEquals(1, entries.getJSONObject(0).optInt(SyncQueue.ATTEMPTS, 0))
+        assertTrue(idsByName("Account", field, value).isEmpty())
         assertEquals("$prefix-b", serverField("Account", idB, "Name")) // the newer edit of B was not sent
     }
 

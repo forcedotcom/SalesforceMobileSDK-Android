@@ -164,8 +164,8 @@ open class BriefcaseSyncDownTarget internal constructor(
 
     /**
      * With [MergeMode.LEAVE_IF_CHANGED] each record is checked against the dirty rows of its own object's soup,
-     * by that object's id field (the same soup and id field the record is saved with), (the default policy). An override of [getIdsToSkip]
-     * replaces that default (it is not added to it): only the ids it returns are skipped (compared on that id field).
+     * by that object's id field (the same soup and id field the record is saved with). An override of [getIdsToSkip] replaces
+     * that default: it is the policy of the app, applied as before the change queue (the incoming key of the target only).
      * Either is read again inside the transaction that saves the page.
      */
     @Throws(JSONException::class)
@@ -181,31 +181,28 @@ open class BriefcaseSyncDownTarget internal constructor(
         synchronized(smartStore.database) {
             try {
                 smartStore.beginTransaction()
-                // An override of the hook is the policy of the app, used as is. Without one, the default (the dirty ids
-                // of all the soups, mixed up when two objects share a key value) is not used: the per-object check
-                // below is the precise one for the dirty records
-                val overrides = overridesGetIdsToSkip()
-                val extraIdsToSkip = if (overrides) getIdsToSkip(syncManager, soupName) else emptySet()
+                // An override of the hook is the policy of the app, used as is. Without one, the per-object check below
+                // is the precise one for the dirty records (the default hook mixes up the soups)
+                val overridden = overridesGetIdsToSkip()
+                val idsToSkip = if (overridden) getIdsToSkip(syncManager, soupName) else emptySet()
                 val dirtyBySoup = HashMap<Pair<String, String>, Set<String>>()
                 val dirtyRowsBySoup = HashMap<String, Set<String>>()
                 val toSave = JSONArray()
                 for (i in 0 until records.length()) {
                     val record = records.getJSONObject(i)
+                    if (overridden) {
+                        val id = JSONObjectHelper.optString(record, idFieldName)
+                        if (id == null || id !in idsToSkip) toSave.put(record)
+                        continue
+                    }
                     val info = getMatchingBriefcaseInfo(record)
-                    // An override is compared as it was before the row-key check existed: on the incoming Id, and on the incoming key
-                    val ids = info?.let {
-                        if (overrides) listOfNotNull(record.optString(Constants.ID).takeIf { id -> id.isNotEmpty() }, SmartStore.project(record, it.idFieldName)?.toString()).distinct()
-                        else savedKeys(smartStore, it.soupName, record, it.idFieldName)
-                    }.orEmpty()
+                    val ids = info?.let { savedKeys(smartStore, it.soupName, record, it.idFieldName) }.orEmpty()
                     val dirty = info?.let {
                         dirtyBySoup.getOrPut(it.soupName to it.idFieldName) { getDirtyRecordIds(syncManager, it.soupName, it.idFieldName) }
                     }
                     val rowId = info?.let { savedRowId(smartStore, it.soupName, record, it.idFieldName) } ?: -1L
                     val dirtyRows = info?.let { dirtyRowsBySoup.getOrPut(it.soupName) { dirtyRowIds(syncManager, it.soupName) } }
-                    // An override of the hook is the whole policy, used as is (it can relax the default); else the per-object dirty check
-                    val skip = if (overrides) ids.any { extraIdsToSkip.contains(it) }
-                    else ids.any { dirty?.contains(it) == true } || dirtyRows?.contains(rowId.toString()) == true
-                    if (!skip) toSave.put(record)
+                    if (ids.none { dirty?.contains(it) == true } && dirtyRows?.contains(rowId.toString()) != true) toSave.put(record)
                 }
                 saveRecordsToLocalStore(syncManager, soupName, toSave, syncId)
                 smartStore.setTransactionSuccessful()
