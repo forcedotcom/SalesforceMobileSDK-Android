@@ -1,0 +1,397 @@
+/*
+ * Copyright (c) 2026-present, salesforce.com, inc.
+ * All rights reserved.
+ * Redistribution and use of this software in source and binary forms, with or
+ * without modification, are permitted provided that the following conditions
+ * are met:
+ * - Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ * - Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ * - Neither the name of salesforce.com, inc. nor the names of its contributors
+ * may be used to endorse or promote products derived from this software without
+ * specific prior written permission of salesforce.com, inc.
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+package com.salesforce.androidsdk.auth
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.salesforce.androidsdk.app.Features
+import com.salesforce.androidsdk.app.SalesforceSDKManager
+import okhttp3.ConnectionSpec
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.TlsVersion
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import org.conscrypt.Conscrypt
+import org.junit.After
+import org.junit.Before
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.security.Provider
+import java.security.Security
+import java.security.cert.CertPathValidatorException
+import java.security.cert.CertificateException
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
+
+/**
+ * Tests for the (default-on, opt-out) bundled Conscrypt TLS provider used by [HttpAccess] clients.
+ */
+@RunWith(AndroidJUnit4::class)
+class HttpAccessConscryptTest {
+
+    private val httpAccess = HttpAccess(null, "test-user-agent")
+
+    private var originalEnabled = true
+    private var originalProcessWide = true
+    private var originalProviders: List<Provider> = emptyList()
+
+    @Before
+    fun setUp() {
+        originalEnabled = HttpAccess.isBundledConscryptEnabled()
+        originalProcessWide = HttpAccess.isBundledConscryptProcessWide()
+        originalProviders = Security.getProviders().toList()
+        // Start every test without any Conscrypt provider installed.
+        Security.removeProvider(CONSCRYPT)
+    }
+
+    @After
+    fun tearDown() {
+        HttpAccess.forceBundledSetupFailure = false
+        HttpAccess.setBundledConscryptEnabled(originalEnabled)
+        HttpAccess.setBundledConscryptProcessWide(originalProcessWide)
+        // Restore the exact provider objects in their original order (identity, not names).
+        val current = Security.getProviders()
+        if (current.size != originalProviders.size || current.indices.any { current[it] !== originalProviders[it] }) {
+            current.forEach { Security.removeProvider(it.name) }
+            originalProviders.forEachIndexed { index, provider -> Security.insertProviderAt(provider, index + 1) }
+        }
+        // The providers were changed directly: reconcile the feature flags (CP) with the restored state.
+        HttpAccess.refreshFeatureFlags()
+    }
+
+    @Test
+    fun test_givenDefaults_whenChecked_thenBundledConscryptIsEnabledAndProcessWide() {
+        assertTrue(HttpAccess.isBundledConscryptEnabled())
+        assertTrue(HttpAccess.isBundledConscryptProcessWide())
+    }
+
+    @Test
+    fun test_givenDefaults_whenBuilderCreated_thenConfiguredWithBundledConscrypt() {
+        assertTrue(usesBundledConscrypt())
+    }
+
+    @Test
+    fun test_givenAppInstalledSameNameProvider_whenBuilderCreated_thenStillConfiguredWithBundledConscrypt() {
+        Security.insertProviderAt(Conscrypt.newProvider(), 1)
+        assertTrue(usesBundledConscrypt())
+    }
+
+    @Test
+    fun test_givenBundledSetupFails_whenBuilderCreated_thenFallsBackAndProviderIsNotPromoted() {
+        HttpAccess.forceBundledSetupFailure = true
+        assertFalse(usesBundledConscrypt())
+        assertNull(Security.getProvider(CONSCRYPT))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+    }
+
+    @Test
+    fun test_givenProviderAlreadyPromoted_whenBundledSetupFails_thenClientUsesDeviceProviderExplicitly() {
+        httpAccess.createNewClientBuilder()
+        assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
+        HttpAccess.forceBundledSetupFailure = true
+        // Not the bundled factory, and not an implicit pick of the promoted provider: the builder
+        // got an SSLContext from a provider other than the SDK's Conscrypt.
+        assertFalse(usesBundledConscrypt())
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+    }
+
+    @Test
+    fun test_givenPromotedProvider_whenBundledSetupFailsAndNoDeviceProvider_thenSdkProviderIsRemoved() {
+        httpAccess.createNewClientBuilder()
+        val sdkProvider = HttpAccess.getConscryptProvider()
+        assertSame(sdkProvider, Security.getProvider(CONSCRYPT))
+        HttpAccess.forceBundledSetupFailure = true
+        // Make every non-SDK TLS provider ineligible (tearDown restores them).
+        Security.getProviders("SSLContext.TLS").filter { it !== sdkProvider }
+            .forEach { Security.removeProvider(it.name) }
+        // Not built: with no TLS provider left, OkHttp itself could not create a default context.
+        httpAccess.createNewClientBuilder()
+        // The failed SDK provider must not stay installed, or the builder would pick it implicitly.
+        assertNull(Security.getProvider(CONSCRYPT))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+    }
+
+    @Test
+    fun test_givenOptedOut_whenBuilderCreated_thenNotConfiguredWithBundledConscrypt() {
+        httpAccess.createNewClientBuilder()
+        HttpAccess.setBundledConscryptEnabled(false)
+        assertFalse(usesBundledConscrypt())
+    }
+
+    @Test
+    fun test_givenProcessWideTurnedOff_whenBuilderCreated_thenSecurityProvidersUnchanged() {
+        HttpAccess.setBundledConscryptProcessWide(false)
+        val before = Security.getProviders().map { it.name }
+        httpAccess.createNewClientBuilder()
+        assertEquals(before, Security.getProviders().map { it.name })
+        assertTrue(usesBundledConscrypt())
+    }
+
+    @Test
+    fun test_givenDefaults_whenBuilderCreated_thenConscryptIsTopProviderForOtherLibraries() {
+        httpAccess.createNewClientBuilder()
+        assertSame(HttpAccess.getConscryptProvider(), Security.getProviders().first())
+        assertSame(HttpAccess.getConscryptProvider(), SSLContext.getInstance("TLS").provider)
+    }
+
+    @Test
+    fun test_givenSdkInstalledProvider_whenProcessWideTurnedOff_thenProviderIsRemoved() {
+        httpAccess.createNewClientBuilder()
+        assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
+        HttpAccess.setBundledConscryptProcessWide(false)
+        assertNull(Security.getProvider(CONSCRYPT))
+    }
+
+    @Test
+    fun test_givenOptedOut_whenBuilderCreated_thenProviderIsNotInstalled() {
+        HttpAccess.setBundledConscryptEnabled(false)
+        httpAccess.createNewClientBuilder()
+        assertNull(Security.getProvider(CONSCRYPT))
+    }
+
+    @Test
+    fun test_givenSdkInstalledProvider_whenOptedOut_thenProviderIsRemoved() {
+        httpAccess.createNewClientBuilder()
+        assertNotNull(Security.getProvider(CONSCRYPT))
+        HttpAccess.setBundledConscryptEnabled(false)
+        assertNull(Security.getProvider(CONSCRYPT))
+    }
+
+    @Test
+    fun test_givenAppInstalledSameNameProvider_whenBuilderCreated_thenAppProviderIsKept() {
+        val appProvider = Conscrypt.newProvider()
+        Security.insertProviderAt(appProvider, 1)
+        httpAccess.createNewClientBuilder()
+        assertSame(appProvider, Security.getProvider(CONSCRYPT))
+        // The SDK did not install it, so it must not remove it either.
+        HttpAccess.setBundledConscryptProcessWide(false)
+        assertSame(appProvider, Security.getProvider(CONSCRYPT))
+        HttpAccess.setBundledConscryptEnabled(false)
+        assertSame(appProvider, Security.getProvider(CONSCRYPT))
+    }
+
+    @Test
+    fun test_givenDefaults_whenBuilderCreated_thenBothConscryptFeatureFlagsAreRegistered() {
+        httpAccess.createNewClientBuilder()
+        assertTrue(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        assertTrue(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+    }
+
+    @Test
+    fun test_givenProcessWideTurnedOff_whenBuilderCreated_thenOnlyScopedFeatureFlagIsRegistered() {
+        HttpAccess.setBundledConscryptProcessWide(false)
+        httpAccess.createNewClientBuilder()
+        assertTrue(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+    }
+
+    @Test
+    fun test_givenOptedOut_whenBuilderCreated_thenNoConscryptFeatureFlagIsRegistered() {
+        httpAccess.createNewClientBuilder()
+        HttpAccess.setBundledConscryptEnabled(false)
+        httpAccess.createNewClientBuilder()
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+    }
+
+    private fun isFeatureRegistered(code: String) =
+        SalesforceSDKManager.getInstance().isGlobalFeatureRegistered(code)
+
+    @Test
+    fun test_givenDefaults_whenBuilderCreated_thenStillOffersTls13WithTls12Fallback() {
+        val spec = httpAccess.createNewClientBuilder().build().connectionSpecs.single()
+        assertEquals(ConnectionSpec.MODERN_TLS.tlsVersions, spec.tlsVersions)
+    }
+
+    @Test
+    fun test_givenConscryptSocketFactory_whenTls13Server_thenNegotiatesTls13() {
+        assertEquals(TlsVersion.TLS_1_3, negotiatedTlsVersion(arrayOf("TLSv1.3")))
+    }
+
+    @Test
+    fun test_givenConscryptSocketFactory_whenTls12OnlyServer_thenFallsBackToTls12() {
+        assertEquals(TlsVersion.TLS_1_2, negotiatedTlsVersion(arrayOf("TLSv1.2")))
+    }
+
+    @Test
+    fun test_givenDefaults_whenServerCertificateNotTrusted_thenHandshakeFails() {
+        val host = InetAddress.getByName("localhost").canonicalHostName
+        val certificate = HeldCertificate.Builder().addSubjectAlternativeName(host).build()
+        val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+        val server = MockWebServer()
+        server.useHttps(serverCertificates.sslSocketFactory(), false)
+        server.enqueue(MockResponse().setBody("ok"))
+        server.start(InetAddress.getByName(host), 0)
+        try {
+            // Default platform trust must not accept a self-signed certificate.
+            httpAccess.createNewClientBuilder().build()
+                .newCall(Request.Builder().url(server.url("/")).build()).execute().close()
+            fail("Expected the handshake to fail")
+        } catch (e: SSLException) {
+            // Must be a certificate validation failure, not a protocol or socket error.
+            assertTrue("Unexpected failure: $e", generateSequence<Throwable>(e) { it.cause }
+                .any { it is CertificateException || it is CertPathValidatorException })
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun test_givenServerCertTrustedByNetworkSecurityConfig_whenRequest_thenHandshakeSucceeds() {
+        val server = startLocalhostServer(loadNscServerCertificate())
+        try {
+            httpAccess.createNewClientBuilder().build()
+                .newCall(Request.Builder().url(server.url("/")).build()).execute().use {
+                    assertEquals(200, it.code)
+                }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun test_givenServerCertFromCaNotInNetworkSecurityConfig_whenRequest_thenHandshakeFails() {
+        val untrusted = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
+        val server = startLocalhostServer(untrusted)
+        try {
+            httpAccess.createNewClientBuilder().build()
+                .newCall(Request.Builder().url(server.url("/")).build()).execute().close()
+            fail("Expected the handshake to fail")
+        } catch (e: SSLException) {
+            assertTrue("Unexpected failure: $e", generateSequence<Throwable>(e) { it.cause }
+                .any { it is CertificateException || it is CertPathValidatorException })
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    private fun loadNscServerCertificate(): HeldCertificate {
+        val pem = InstrumentationRegistry.getInstrumentation().context.assets
+            .open("test_nsc_server.pem").bufferedReader().use { it.readText() }
+        return HeldCertificate.decode(pem)
+    }
+
+    private fun startLocalhostServer(certificate: HeldCertificate): MockWebServer {
+        val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+        return MockWebServer().apply {
+            useHttps(serverCertificates.sslSocketFactory(), false)
+            enqueue(MockResponse().setBody("ok"))
+            start(InetAddress.getByName("localhost"), 0)
+        }
+    }
+
+    @Test
+    fun test_givenDefaults_whenRequestToCloudflareTrace_thenOffersHybridMlKem() {
+        assumeTrue("Network unavailable", isCloudflareReachable())
+        // A successful handshake here also covers certificate validation through the production
+        // builder with the platform's trusted CAs; TLS failures fail the test.
+        val trace = fetchTrace()
+        assertTrue(trace, trace.contains("tls=TLSv1.3"))
+        assertTrue(trace, trace.contains("kex=X25519MLKEM768"))
+    }
+
+    @Test
+    fun test_givenOptedOut_whenRequestToCloudflareTrace_thenRequestSucceeds() {
+        HttpAccess.setBundledConscryptEnabled(false)
+        assumeTrue("Network unavailable", isCloudflareReachable())
+        val trace = fetchTrace()
+        assertTrue(trace, trace.contains("tls=TLSv1.3"))
+    }
+
+    /** True if the client built from a new builder uses a socket factory the SDK created from its bundled provider. */
+    @Suppress("DEPRECATION")
+    private fun usesBundledConscrypt() =
+        HttpAccess.isBundledSocketFactory(httpAccess.createNewClientBuilder().build().sslSocketFactory)
+
+    /** Separate from the TLS checks so that only a missing network skips a test, never a TLS failure. */
+    private fun isCloudflareReachable() = try {
+        Socket().use { it.connect(InetSocketAddress("cloudflare.com", 443), 5000) }
+        true
+    } catch (e: IOException) {
+        false
+    }
+
+    private fun fetchTrace(): String =
+        httpAccess.createNewClientBuilder().build()
+            .newCall(Request.Builder().url("https://cloudflare.com/cdn-cgi/trace").build())
+            .execute().use { it.body.string() }
+
+    /**
+     * Performs a real TLS handshake between a client using the bundled Conscrypt socket
+     * factory and a local server restricted to [serverProtocols]; returns the negotiated version.
+     */
+    private fun negotiatedTlsVersion(serverProtocols: Array<String>): TlsVersion? {
+        val host = InetAddress.getByName("localhost").canonicalHostName
+        val certificate = HeldCertificate.Builder().addSubjectAlternativeName(host).build()
+        val serverCertificates = HandshakeCertificates.Builder().heldCertificate(certificate).build()
+        val clientCertificates = HandshakeCertificates.Builder().addTrustedCertificate(certificate.certificate).build()
+
+        val server = MockWebServer()
+        server.useHttps(
+            HttpAccessTlsTest.RestrictedProtocolsSocketFactory(serverCertificates.sslSocketFactory(), serverProtocols),
+            false,
+        )
+        server.enqueue(MockResponse().setBody("ok"))
+        server.start(InetAddress.getByName(host), 0)
+        try {
+            val client = OkHttpClient.Builder()
+                .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS))
+                .sslSocketFactory(
+                    HttpAccess.createConscryptSocketFactory(clientCertificates.trustManager),
+                    clientCertificates.trustManager,
+                )
+                .build()
+            client.newCall(Request.Builder().url(server.url("/")).build()).execute().use { response ->
+                assertEquals(200, response.code)
+                return response.handshake?.tlsVersion
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    private companion object {
+        const val CONSCRYPT = "Conscrypt"
+    }
+}

@@ -32,13 +32,29 @@ import android.net.NetworkInfo;
 
 import androidx.annotation.Nullable;
 import androidx.annotation.RestrictTo;
+import androidx.annotation.VisibleForTesting;
 
 import com.salesforce.androidsdk.accounts.UserAccount;
+import com.salesforce.androidsdk.app.Features;
 import com.salesforce.androidsdk.app.SalesforceSDKManager;
+import com.salesforce.androidsdk.util.SalesforceSDKLogger;
+
+import org.conscrypt.Conscrypt;
 
 import java.io.IOException;
+import java.security.KeyStore;
+import java.security.Provider;
+import java.security.Security;
 import java.util.Collections;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.TimeUnit;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 
 import okhttp3.ConnectionSpec;
 import okhttp3.Interceptor;
@@ -65,8 +81,181 @@ public class HttpAccess {
     // Connection manager.
     private final ConnectivityManager conMgr;
 
+    private static final String TAG = "HttpAccess";
+
     // Singleton instance.
     public static HttpAccess DEFAULT;
+
+    // Whether MSDK's clients use the bundled Conscrypt TLS provider (see setBundledConscryptEnabled).
+    private static volatile boolean bundledConscryptEnabled = true;
+
+    // Whether the bundled provider is also installed process-wide (see setBundledConscryptProcessWide).
+    private static volatile boolean bundledConscryptProcessWide = true;
+
+    // Socket factories created from the bundled provider, so tests can assert what a client was configured with.
+    private static final Set<SSLSocketFactory> BUNDLED_SOCKET_FACTORIES =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
+    // Test seam: makes the bundled TLS setup fail, to exercise the fallback to the device's provider.
+    @VisibleForTesting
+    static volatile boolean forceBundledSetupFailure = false;
+
+    // Bundled Conscrypt provider; created lazily.
+    private static Provider conscryptProvider;
+
+    // Whether a client builder was last configured with the bundled provider (reported as feature flag CS).
+    private static volatile boolean bundledConscryptInUse = false;
+
+    /**
+     * Enables or disables the TLS stack bundled with the SDK (Conscrypt) for MSDK's own
+     * OkHttp clients. It is enabled by default: it adds the hybrid post-quantum key
+     * exchange X25519MLKEM768 to TLS 1.3 connections, which the device's TLS provider
+     * does not offer on current Android versions. Pass false to opt out and use the
+     * device's TLS provider.
+     * <p>
+     * Applies to clients created by {@link #createNewClientBuilder()} after the call, so
+     * call it before the SDK is initialized (for example in {@code Application.onCreate}).
+     * Called later, it does not reconfigure clients that already exist: cached
+     * {@code RestClient} clients keep the bundled provider until their caches are cleared
+     * (at logout).
+     * Certificate validation still uses the platform's default trust manager (system and
+     * user CAs, network security configuration). If the bundled provider cannot be
+     * initialized, clients silently use the device's TLS provider.
+     * <p>
+     * Disabling also disables the process-wide installation, see
+     * {@link #setBundledConscryptProcessWide(boolean)}.
+     *
+     * @param enabled False to opt out of the bundled Conscrypt provider.
+     */
+    public static synchronized void setBundledConscryptEnabled(boolean enabled) {
+        bundledConscryptEnabled = enabled;
+        if (!enabled) {
+            bundledConscryptInUse = false;
+        }
+        updateProcessWideProvider();
+    }
+
+    /**
+     * Returns the configured setting, not the actual state: it can be true before the SDK is
+     * initialized or after the bundled provider failed to initialize (clients then use the
+     * device's provider), and false while already cached clients still use the bundled provider.
+     *
+     * @return True if the app has not opted out of the bundled Conscrypt provider.
+     */
+    public static boolean isBundledConscryptEnabled() {
+        return bundledConscryptEnabled;
+    }
+
+    /**
+     * @return True if the last client builder was configured with the bundled provider.
+     */
+    @VisibleForTesting
+    static boolean isBundledConscryptInUse() {
+        return bundledConscryptInUse;
+    }
+
+    /**
+     * Controls whether the bundled Conscrypt provider is also installed as the app's top
+     * security provider ({@code Security.insertProviderAt(provider, 1)}), so that other
+     * libraries in the process that talk to Salesforce directly, without going through
+     * {@code RestClient}/{@code HttpAccess}, also get the hybrid post-quantum key
+     * exchange. On by default (when the bundled provider is enabled); the provider is
+     * installed when {@link #init(Context)} runs or the first client builder is created.
+     * <p>
+     * This changes TLS for every library in the process that creates its connections
+     * through the default JSSE providers afterwards, including libraries unrelated to
+     * Salesforce. Pass false to keep the bundled provider limited to MSDK's own clients.
+     * Call it early (for example in {@code Application.onCreate}, before the SDK is
+     * initialized): connections and factories that were created before the provider is
+     * installed keep the provider they were built with. Has no effect while
+     * {@link #setBundledConscryptEnabled(boolean)} is false. If another provider named
+     * "Conscrypt" is already installed, it is left in place.
+     *
+     * @param processWide False to keep the bundled provider limited to MSDK's clients.
+     */
+    public static synchronized void setBundledConscryptProcessWide(boolean processWide) {
+        bundledConscryptProcessWide = processWide;
+        updateProcessWideProvider();
+    }
+
+    /**
+     * @return True if the bundled Conscrypt provider is to be installed process-wide.
+     */
+    public static boolean isBundledConscryptProcessWide() {
+        return bundledConscryptProcessWide;
+    }
+
+    /**
+     * Installs or removes the bundled provider in the process-wide provider list to match
+     * the current settings. Only ever removes the provider instance MSDK installed.
+     * <p>
+     * The {@code java.security.Security} registry has no atomic compare-and-remove, so the
+     * ownership check and the removal are two steps: another writer that replaces the SDK's
+     * provider between them could have its replacement removed. This window is narrow and
+     * is not guarded against.
+     */
+    private static synchronized void updateProcessWideProvider() {
+        try {
+            if (bundledConscryptEnabled && bundledConscryptProcessWide) {
+                final Provider provider = getConscryptProvider();
+                if (Security.getProvider(provider.getName()) == null) {
+                    // Validate that the provider works before promoting it for the whole process.
+                    createConscryptSocketFactory(defaultTrustManager());
+                    Security.insertProviderAt(provider, 1);
+                }
+            } else {
+                removeOwnedProvider();
+            }
+        } catch (Exception | LinkageError e) {
+            SalesforceSDKLogger.w(TAG, "Could not update the process-wide Conscrypt provider", e);
+        }
+        updateFeatureFlags();
+    }
+
+    /** Removes the bundled provider from {@code Security} if (and only if) it is the instance MSDK installed. */
+    private static void removeOwnedProvider() {
+        if (conscryptProvider != null
+                && Security.getProvider(conscryptProvider.getName()) == conscryptProvider) {
+            Security.removeProvider(conscryptProvider.getName());
+        }
+    }
+
+    /** Re-publishes the feature flags from the current state. For tests that change providers directly. */
+    @VisibleForTesting
+    static void refreshFeatureFlags() {
+        updateFeatureFlags();
+    }
+
+    /** True if the socket factory was created from the bundled provider by the SDK. */
+    @VisibleForTesting
+    static boolean isBundledSocketFactory(SSLSocketFactory factory) {
+        return BUNDLED_SOCKET_FACTORIES.contains(factory);
+    }
+
+    /**
+     * Reports the state of the bundled Conscrypt provider in the user agent feature flags
+     * ({@link Features#FEATURE_CONSCRYPT_SCOPED} and {@link Features#FEATURE_CONSCRYPT_PROCESS_WIDE}).
+     * Does nothing until {@link SalesforceSDKManager} is initialized; the flags are registered
+     * by the next call after that (HttpAccess initialization or client creation).
+     */
+    private static synchronized void updateFeatureFlags() {
+        if (!SalesforceSDKManager.hasInstance()) {
+            return;
+        }
+        final SalesforceSDKManager sdkManager = SalesforceSDKManager.getInstance();
+        final boolean processWide = conscryptProvider != null
+                && Security.getProvider(conscryptProvider.getName()) == conscryptProvider;
+        if (bundledConscryptInUse) {
+            sdkManager.registerUsedAppFeature(Features.FEATURE_CONSCRYPT_SCOPED);
+        } else {
+            sdkManager.unregisterUsedAppFeature(Features.FEATURE_CONSCRYPT_SCOPED);
+        }
+        if (processWide) {
+            sdkManager.registerUsedAppFeature(Features.FEATURE_CONSCRYPT_PROCESS_WIDE);
+        } else {
+            sdkManager.unregisterUsedAppFeature(Features.FEATURE_CONSCRYPT_PROCESS_WIDE);
+        }
+    }
 
     /**
      * Initializes HttpAccess. Should be called from the application.
@@ -75,6 +264,7 @@ public class HttpAccess {
         if (DEFAULT == null) {
             DEFAULT = new HttpAccess(app, null /* user agent will be calculated at request time */);
         }
+        updateProcessWideProvider();
     }
 
     /**
@@ -133,11 +323,125 @@ public class HttpAccess {
      * @return the okHttpClient.Builder
      */
     public OkHttpClient.Builder createNewClientBuilder() {
-        return new OkHttpClient.Builder()
+        final OkHttpClient.Builder builder = new OkHttpClient.Builder()
                 .connectionSpecs(Collections.singletonList(ConnectionSpec.MODERN_TLS))
                 .connectTimeout(CONNECT_TIMEOUT, TimeUnit.SECONDS)
                 .readTimeout(READ_TIMEOUT, TimeUnit.SECONDS)
                 .addNetworkInterceptor(new UserAgentInterceptor());
+        if (bundledConscryptEnabled) {
+            applyBundledConscrypt(builder);
+            updateProcessWideProvider();
+        } else {
+            // Corrects the feature flags if a builder in flight published them before the opt-out.
+            updateFeatureFlags();
+        }
+        return builder;
+    }
+
+    /**
+     * Configures the builder to use the bundled Conscrypt provider, keeping the platform's
+     * default trust manager. Leaves the builder unchanged if initialization fails.
+     */
+    private static synchronized void applyBundledConscrypt(OkHttpClient.Builder builder) {
+        // Re-checked under the lock so that an opt-out cannot be overtaken by a builder in flight.
+        if (!bundledConscryptEnabled) {
+            bundledConscryptInUse = false;
+            updateFeatureFlags();
+            return;
+        }
+        try {
+            final X509TrustManager trustManager = defaultTrustManager();
+            builder.sslSocketFactory(createConscryptSocketFactory(trustManager), trustManager);
+            bundledConscryptInUse = true;
+        } catch (Exception | LinkageError e) {
+            bundledConscryptInUse = false;
+            SalesforceSDKLogger.w(TAG, "Bundled Conscrypt unavailable, using the device TLS provider", e);
+            if (!applyDeviceTls(builder)) {
+                // The builder would otherwise implicitly pick the promoted SDK provider that just failed.
+                removeOwnedProvider();
+            }
+        }
+        updateFeatureFlags();
+    }
+
+    /**
+     * Configures the builder explicitly with an SSL context from a TLS provider other than the
+     * SDK's bundled Conscrypt, so that the fallback does not depend on the process-wide provider
+     * order (the bundled provider may already be installed at position 1). Tries each eligible
+     * provider in turn.
+     *
+     * @return False if no provider could be configured, leaving the builder unchanged.
+     */
+    private static boolean applyDeviceTls(OkHttpClient.Builder builder) {
+        for (final Provider provider : Security.getProviders("SSLContext.TLS")) {
+            if (provider == conscryptProvider) {
+                continue;
+            }
+            try {
+                final X509TrustManager trustManager = defaultTrustManager();
+                final SSLContext sslContext = SSLContext.getInstance("TLS", provider);
+                sslContext.init(null, new TrustManager[]{trustManager}, null);
+                builder.sslSocketFactory(sslContext.getSocketFactory(), trustManager);
+                return true;
+            } catch (Exception e) {
+                SalesforceSDKLogger.w(TAG, "Could not configure TLS provider " + provider.getName(), e);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @return A socket factory from an SSL context of the bundled Conscrypt provider that
+     * validates certificates with the given trust manager.
+     */
+    @VisibleForTesting
+    static SSLSocketFactory createConscryptSocketFactory(X509TrustManager trustManager) throws Exception {
+        if (forceBundledSetupFailure) {
+            throw new IllegalStateException("Bundled TLS setup failure forced by a test");
+        }
+        final SSLContext sslContext = SSLContext.getInstance("TLS", getConscryptProvider());
+        sslContext.init(null, new TrustManager[]{trustManager}, null);
+        final SSLSocketFactory factory = sslContext.getSocketFactory();
+        BUNDLED_SOCKET_FACTORIES.add(factory);
+        return factory;
+    }
+
+    @VisibleForTesting
+    static synchronized Provider getConscryptProvider() {
+        if (conscryptProvider == null) {
+            conscryptProvider = Conscrypt.newProvider();
+        }
+        return conscryptProvider;
+    }
+
+    /**
+     * @return The platform's default trust manager (system and user CAs, network security configuration).
+     */
+    private static X509TrustManager defaultTrustManager() throws Exception {
+        // Looked up while skipping the SDK's own bundled provider instance: it may be at position 1 and
+        // its trust manager need not honor the app's network security configuration. A provider of the
+        // same name that the app installed is the app's choice and is not skipped.
+        final String algorithm = TrustManagerFactory.getDefaultAlgorithm();
+        TrustManagerFactory factory = null;
+        final Provider[] providers = Security.getProviders("TrustManagerFactory." + algorithm);
+        if (providers != null) {
+            for (final Provider provider : providers) {
+                if (provider != conscryptProvider) {
+                    factory = TrustManagerFactory.getInstance(algorithm, provider);
+                    break;
+                }
+            }
+        }
+        if (factory == null) {
+            factory = TrustManagerFactory.getInstance(algorithm);
+        }
+        factory.init((KeyStore) null);
+        for (final TrustManager trustManager : factory.getTrustManagers()) {
+            if (trustManager instanceof X509TrustManager) {
+                return (X509TrustManager) trustManager;
+            }
+        }
+        throw new IllegalStateException("No X509TrustManager available");
     }
 
     /**
