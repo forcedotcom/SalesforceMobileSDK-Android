@@ -273,8 +273,9 @@ abstract class SyncTarget @JvmOverloads constructor(
         // A record that carries the soup entry id replaces that row: the queue key is the id the row has now
         // (the incoming Id may differ, e.g. the server id replacing a local one)
         if (record.has(SmartStore.SOUP_ENTRY_ID)) {
-            smartStore.retrieve(soupName, record.getLong(SmartStore.SOUP_ENTRY_ID)).optJSONObject(0)
-                ?.optString(Constants.ID)?.takeIf { it.isNotEmpty() }?.let { return it }
+            // A row without an Id (a placeholder) has no queued edit; the incoming Id belongs to another row, if any
+            return smartStore.retrieve(soupName, record.getLong(SmartStore.SOUP_ENTRY_ID)).optJSONObject(0)
+                ?.optString(Constants.ID)?.takeIf { it.isNotEmpty() }
         }
         if (idFieldName == null || idFieldName == Constants.ID) return record.optString(Constants.ID).takeIf { it.isNotEmpty() }
         val soupEntryId = if (record.has(SmartStore.SOUP_ENTRY_ID)) record.getLong(SmartStore.SOUP_ENTRY_ID)

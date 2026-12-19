@@ -667,6 +667,23 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenIncomingRecordCarriesPlaceholderRowIdAndIdOfAnotherRow_whenSave_thenEditOfOtherRowKept() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "local"))
+        val placeholder = store.create(ACCOUNTS, JSONObject().put("Name", "placeholder").put("attributes", JSONObject().put("type", "Account")))
+        val target = SoqlSyncDownTarget("SELECT Id FROM Account")
+
+        target.saveRecordsToLocalStore(
+            manager, ACCOUNTS,
+            JSONArray().put(serverRecord("001A", "server").put(SmartStore.SOUP_ENTRY_ID, placeholder.getLong(SmartStore.SOUP_ENTRY_ID))),
+            1L
+        )
+
+        // The queued edit belongs to the other row, which the save did not touch
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
     fun test_givenLocalIdUsedInTwoSoups_whenCustomKeySaveReplacesOneRow_thenReferencesNotRemapped() {
         for (soup in listOf("ext", "ext2")) {
             store.registerSoup(

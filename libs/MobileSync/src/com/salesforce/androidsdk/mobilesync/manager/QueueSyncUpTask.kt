@@ -512,25 +512,40 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         // (d) a reference field of the body points to a record that is not safe: a local id (not created yet), a record with a
         // parked entry or a blocked destination of this run, or an id a parked upsert's destination may still resolve to
         // (the lookup is stale after a write, or inconclusive). The body is what the replay would send, nothing is left out.
-        val body = HashMap<String, Any>()
-        val unsafeIds = SyncQueue.parkedEntries(store).map { orderKey(it.optString(SyncQueue.RECORD_ID)) }.toSet() + blockedIds
-        var unsafeReference = false
-        val entryChanges = entry.optJSONObject(SyncQueue.CHANGES)
-        for (field in fieldlist) {
-            // Never sent: the id, the attributes, the sync bookkeeping fields and the SmartStore fields
-            if (field == target.idFieldName || field == Constants.ID || field == Constants.ATTRIBUTES ||
-                field.startsWith("__") || field.startsWith("_soup") || !record.has(field)
-            ) continue
-            // The value of the replayed entry (rewritten by the creates before it) wins over the cached one, which is mapped to
-            // the ids of the records created earlier in this run
-            val value = if (entryChanges?.has(field) == true) entryChanges.get(field) else record.get(field)
-            val mapped = if (value is String) mapRef(value) else value
-            if (mapped is String && (SyncTarget.isLocalId(mapped) || orderKey(mapped) in unsafeIds ||
-                    (looksLikeServerId(mapped) && (staleUpserts.isNotEmpty() || blockedTypes.isNotEmpty())))
-            ) unsafeReference = true
-            // A cleared field (JSON null) is sent as null, like any CREATE or PATCH does: the server must not apply its default
-            body[field] = mapped
+        // The body is built from the entry and the record as they are now, in one transaction: a sync down may have
+        // rewritten a reference (a local id replaced by the server id) since the snapshots of this replay were read
+        val built = SyncQueue.inTransaction(store, soupName) {
+            val freshEntry = SyncQueue.readEntry(store, entryId) ?: return@inTransaction null
+            val freshRecord = store.retrieve(soupName, recordEntryId).optJSONObject(0) ?: return@inTransaction null
+            val body = HashMap<String, Any>()
+            val unsafeIds = SyncQueue.parkedEntries(store).map { orderKey(it.optString(SyncQueue.RECORD_ID)) }.toSet() + blockedIds
+            var unsafeReference = false
+            val entryChanges = freshEntry.optJSONObject(SyncQueue.CHANGES)
+            for (field in fieldlist) {
+                // Never sent: the id, the attributes, the sync bookkeeping fields and the SmartStore fields
+                if (field == target.idFieldName || field == Constants.ID || field == Constants.ATTRIBUTES ||
+                    field.startsWith("__") || field.startsWith("_soup") || !freshRecord.has(field)
+                ) continue
+                // The external id is a key, not a reference: it is sent as it is stored (the id map must not change it)
+                if (field == extField) {
+                    body[field] = freshRecord.get(field)
+                    continue
+                }
+                // The value of the replayed entry (rewritten by the creates before it) wins over the cached one, which is mapped to
+                // the ids of the records created earlier in this run
+                val value = if (entryChanges?.has(field) == true) entryChanges.get(field) else freshRecord.get(field)
+                val mapped = if (value is String) mapRef(value) else value
+                if (mapped is String && (SyncTarget.isLocalId(mapped) || orderKey(mapped) in unsafeIds ||
+                        (looksLikeServerId(mapped) && (staleUpserts.isNotEmpty() || blockedTypes.isNotEmpty())))
+                ) unsafeReference = true
+                // A cleared field (JSON null) is sent as null, like any CREATE or PATCH does: the server must not apply its default
+                body[field] = mapped
+            }
+            body to unsafeReference
         }
+        // Dropped by a sync down meanwhile: nothing to recover
+        if (built == null) return
+        val (body, unsafeReference) = built
         if (otherParked || assignsExternalId || matchesParkedUpsert || unsafeReference) {
             permanentError(target, entryId, entry, soupName, recordId, recordEntryId, NOT_RECREATED_ERROR, forcePark = true)
             return

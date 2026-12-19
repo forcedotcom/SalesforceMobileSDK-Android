@@ -668,6 +668,46 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_given404OnUpdates_whenExternalKeyIsOldIdOfRecreatedRecord_thenKeySentAsStored() {
+        insertCleanRecord(ACCOUNTS, "001A", "Account")
+        insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("ExtId__c" to "001A"))
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "a"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "b"))
+        client.nextIds.add("001NEW")
+        client.nextIds.add("002NEW")
+        client.responder = { if (it.method.name == "PATCH" && (it.path.endsWith("Account/001A") || it.path.endsWith("Account/001B"))) Reply(404, NOT_FOUND) else null }
+
+        runQueueSync(QueueSyncUpTarget("ExtId__c"), SyncOptions.optionsForSyncUp(listOf("Name", "ExtId__c"), MergeMode.OVERWRITE))
+
+        val posts = client.requests.filter { it.method.name == "POST" }
+        assertEquals(2, posts.size)
+        // The external key of B is a value, not a reference: the old id of A is not mapped to the id of its re-creation
+        assertEquals("001A", posts[1].getRequestBodyAsJson().getString("ExtId__c"))
+    }
+
+    @Test
+    fun test_given404OnUpdate_whenReferenceRewrittenBySyncDownWhileInFlight_thenRecreateUsesTheCurrentReference() {
+        insertCleanRecord(CONTACTS, "003C", "Contact", mapOf("LastName" to "old"))
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("AccountId", "local_a"))
+        client.nextIds.add("003NEW")
+        client.onRequest = {
+            if (it.method.name == "PATCH" && it.path.endsWith("Contact/003C")) {
+                // A sync down replaced the local Account: the queued reference is the server id now
+                val row = (0 until queueEntries().length()).map { i -> queueEntries().getJSONObject(i) }.first()
+                row.getJSONObject(SyncQueue.CHANGES).put("AccountId", "001A00000000009")
+                store.update(SyncQueue.QUEUE_SOUP, row, row.getLong(SmartStore.SOUP_ENTRY_ID))
+            }
+        }
+        client.responder = { if (it.path.endsWith("Contact/003C") && it.method.name == "PATCH") Reply(404, NOT_FOUND) else null }
+
+        runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("LastName", "AccountId"), MergeMode.OVERWRITE))
+
+        val post = client.requestLines().indexOf("POST Contact")
+        assertTrue(client.requestLines().toString(), post >= 0)
+        assertEquals("001A00000000009", client.requests[post].getRequestBodyAsJson().optString("AccountId"))
+    }
+
+    @Test
     fun test_given404OnUpdateWithOverwrite_whenFieldClearedOffline_thenRecreateSendsExplicitNull() {
         insertCleanRecord(ACCOUNTS, "001U", "Account", mapOf("Phone" to "123"))
         manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1").put("Phone", JSONObject.NULL))
