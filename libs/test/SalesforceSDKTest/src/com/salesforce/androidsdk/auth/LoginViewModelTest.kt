@@ -61,8 +61,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Dispatchers.Unconfined
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -73,6 +75,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -1575,6 +1578,83 @@ class LoginViewModelTest {
             assertEquals(initialGate, model.useWebServerFlow(manager))
             model.generateAuthorizationUrl("https://token.example", manager, Unconfined)
             assertEquals(!initialGate, model.useWebServerFlow(manager))
+        }
+    }
+
+    /**
+     * Verifies pending and cancelled OAuth URL replacements retain the flow,
+     * OAuth configuration and PKCE verifier of the published authorization URL.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    @Suppress("DEPRECATION") // Pins the independent legacy flow preference.
+    fun test_givenPendingUrlReplacement_whenPublishedOrCancelled_thenAuthorizationStateMatchesUrl() = runBlocking {
+        for (initialGate in listOf(true, false)) {
+            for (cancelReplacement in listOf(false, true)) {
+                var gate = initialGate
+                val manager = mockk<SalesforceSDKManager>(relaxed = true)
+                every { manager.appAttestationEnabled } answers { gate }
+                every { manager.useWebServerAuthentication } returns false
+                every { manager.isBrowserLoginEnabled } returns false
+                every { manager.useDPoP } returns false
+                coEvery { manager.resolveOAuthConfigForLoginServer(any()) } answers {
+                    val host = firstArg<String>().toUri().host
+                    OAuthConfig(
+                        consumerKey = "synthetic-$host",
+                        redirectUri = "synthetic://$host",
+                        scopes = listOf("api"),
+                    )
+                }
+                val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+                model.generateAuthorizationUrl("https://original.example", manager, Unconfined)
+                val originalUrl = model.loginUrl.value
+                val originalBrowserUrl = model.browserCustomTabUrl.value
+                val originalConfig = model.oAuthConfig
+                val originalVerifier = model.codeVerifier
+                val background = StandardTestDispatcher(TestCoroutineScheduler())
+                gate = !initialGate
+                val replacement = CoroutineScope(testDispatcher).launch {
+                    model.generateAuthorizationUrl("https://replacement.example", manager, background)
+                }
+                try {
+                    testDispatcher.scheduler.runCurrent()
+                    background.scheduler.runCurrent()
+
+                    // Hold the replacement result before main publication.
+                    assertEquals(originalUrl, model.loginUrl.value)
+                    assertEquals(originalBrowserUrl, model.browserCustomTabUrl.value)
+                    assertEquals(initialGate, model.useWebServerFlow(manager))
+                    assertSame(originalConfig, model.oAuthConfig)
+                    assertEquals(originalVerifier, model.codeVerifier)
+                    if (cancelReplacement) replacement.cancel()
+                    testDispatcher.scheduler.runCurrent()
+                    if (cancelReplacement) {
+                        assertEquals(originalUrl, model.loginUrl.value)
+                        assertEquals(originalBrowserUrl, model.browserCustomTabUrl.value)
+                        assertEquals(initialGate, model.useWebServerFlow(manager))
+                        assertSame(originalConfig, model.oAuthConfig)
+                        assertEquals(originalVerifier, model.codeVerifier)
+                    } else {
+                        assertTrue(replacement.isCompleted)
+                        assertFalse(replacement.isCancelled)
+                        assertEquals(!initialGate, model.useWebServerFlow(manager))
+                        assertEquals("replacement.example", model.loginUrl.value?.toUri()?.host)
+                        assertEquals(
+                            if (initialGate) "token" else "code",
+                            model.loginUrl.value?.toUri()?.getQueryParameter("response_type"),
+                        )
+                        assertEquals(model.oAuthConfig.consumerKey,
+                            model.loginUrl.value?.toUri()?.getQueryParameter("client_id"))
+                        assertEquals(getSHA256Hash(model.codeVerifier),
+                            model.browserCustomTabUrl.value?.toUri()?.getQueryParameter("code_challenge"))
+                        assertNotEquals(originalVerifier, model.codeVerifier)
+                    }
+                } finally {
+                    replacement.cancel()
+                    testDispatcher.scheduler.runCurrent()
+                }
+            }
         }
     }
 

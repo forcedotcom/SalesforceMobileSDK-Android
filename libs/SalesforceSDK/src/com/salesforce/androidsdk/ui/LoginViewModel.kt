@@ -357,11 +357,13 @@ open class LoginViewModel(
 
     @VisibleForTesting
     internal val consumerKey: String
-        get() = if (clientId != bootConfig.remoteAccessConsumerKey) {
-            clientId
-        } else {
-            oAuthConfig.consumerKey
-        }
+        get() = consumerKeyFor(oAuthConfig)
+
+    /**
+     * Returns the legacy [clientId] override or [config]'s OAuth consumer key.
+     */
+    private fun consumerKeyFor(config: OAuthConfig) =
+        if (clientId != bootConfig.remoteAccessConsumerKey) clientId else config.consumerKey
 
     init {
         // When the login server manager selects a login server, first fetch its authentication configuration by setting the pending login server. Second, the selected login server will be set afterwards.
@@ -645,6 +647,25 @@ open class LoginViewModel(
     }
 
     /**
+     * OAuth authorization URLs and their matching token-exchange state.
+     *
+     * @property config The OAuth client configuration for these URLs.
+     * @property codeVerifier The PKCE verifier for these URLs' code challenge.
+     * @property attestationTransaction The App Attestation transaction.
+     * @property usesWebServerFlow The OAuth flow selected for the WebView URL.
+     * @property browserTabUrl The Web Server Flow URL for a custom tab.
+     * @property webViewUrl The URL for the selected WebView OAuth flow.
+     */
+    private class AuthorizationUrls(
+        val config: OAuthConfig,
+        val codeVerifier: String,
+        val attestationTransaction: AppAttestationTransaction,
+        val usesWebServerFlow: Boolean,
+        val browserTabUrl: String,
+        val webViewUrl: String,
+    )
+
+    /**
      * Generates an OAuth authorization URL for the provided server.
      * @param server The login server URL
      * @param sdkManager The Salesforce SDK manager.  This parameter is intended
@@ -661,14 +682,13 @@ open class LoginViewModel(
         loading.value = true
 
         // Perform heavy work (config fetch, URL generation) on the IO dispatcher.
-        val (browserTabUrl, webViewUrl) = withContext(coroutineContext) {
-            oAuthConfig = sdkManager.resolveOAuthConfigForLoginServer(server)
+        val urls = withContext(coroutineContext) {
+            val config = sdkManager.resolveOAuthConfigForLoginServer(server)
+            val consumerKey = consumerKeyFor(config)
 
-            val codeVerifier = getRandom128ByteKey().also { codeVerifier = it }
+            val codeVerifier = getRandom128ByteKey()
             val attestationTransaction = captureAppAttestationTransaction(sdkManager)
-            appAttestationTransaction = attestationTransaction
             val webServerFlow = useWebServerFlow(sdkManager, attestationTransaction.enabled)
-            authorizationUsesWebServerFlow = webServerFlow
             val codeChallenge = getSHA256Hash(codeVerifier)
 
             addDpopJktIfNeeded(server, sdkManager, additionalParameters)
@@ -678,8 +698,8 @@ open class LoginViewModel(
                 sdkManager.useHybridAuthentication,
                 URI(server),
                 consumerKey,
-                oAuthConfig.redirectUri,
-                oAuthConfig.scopes?.toTypedArray(),
+                config.redirectUri,
+                config.scopes?.toTypedArray(),
                 loginHint,
                 authorizationDisplayType,
                 codeChallenge,
@@ -696,8 +716,8 @@ open class LoginViewModel(
                     sdkManager.useHybridAuthentication,
                     URI(server),
                     consumerKey,
-                    oAuthConfig.redirectUri,
-                    oAuthConfig.scopes?.toTypedArray(),
+                    config.redirectUri,
+                    config.scopes?.toTypedArray(),
                     loginHint,
                     authorizationDisplayType,
                     codeChallenge,
@@ -709,20 +729,27 @@ open class LoginViewModel(
             // The Salesforce Welcome login hint is only used once.
             loginHint = null
 
-            Pair(browserTabUrlValue, webViewUrlValue)
+            AuthorizationUrls(
+                config, codeVerifier, attestationTransaction, webServerFlow,
+                browserTabUrlValue, webViewUrlValue,
+            )
         }
 
-        // Set LiveData values on the main thread.
-        browserCustomTabUrl.value = browserTabUrl
+        // Publish matching token-exchange state before notifying URL observers.
+        oAuthConfig = urls.config
+        codeVerifier = urls.codeVerifier
+        appAttestationTransaction = urls.attestationTransaction
+        authorizationUsesWebServerFlow = urls.usesWebServerFlow
+        browserCustomTabUrl.value = urls.browserTabUrl
 
         val launchingCustomTab = (sdkManager.isBrowserLoginEnabled || singleServerCustomTabActivity)
                 && !isUsingFrontDoorBridge
         // When a Custom Tab is the login surface the WebView is never used for login, so keep it blank.
-        loginUrl.value = if (launchingCustomTab) ABOUT_BLANK else webViewUrl
+        loginUrl.value = if (launchingCustomTab) ABOUT_BLANK else urls.webViewUrl
 
         // Launch the browser custom tab when applicable.
         if (launchingCustomTab) {
-            onBrowserCustomTabReady?.invoke(browserTabUrl)
+            onBrowserCustomTabReady?.invoke(urls.browserTabUrl)
         }
     }
 
