@@ -802,7 +802,11 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         // The run goes on: the dependants that need no request are parked in the same transaction; the upsert
         // CREATEs whose destination must be looked up are decided when the replay reaches them
         parkEntry(target, entryId, entry, soupName, recordId, recordEntryId, error)
-        if (sent && remaining > 0 && needsDestination(entry)) {
+        // An upsert parked before its request (its local row is gone, for instance) may still land on the record that owns its
+        // key once repaired: its destination is looked up too, so that later edits of that record wait behind it
+        val lookupPossible = entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name &&
+            entry.optString(SyncQueue.SOBJECT_TYPE).isNotEmpty() && target.entryUpsertExternalId(entry) != null
+        if ((sent || lookupPossible) && remaining > 0 && needsDestination(entry)) {
             // Tracked like a deferred upsert: a later write may move its external id to another record
             if (entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name && target.entryUpsertExternalId(entry) != null) {
                 deferredUpserts.add(entryId to entry)

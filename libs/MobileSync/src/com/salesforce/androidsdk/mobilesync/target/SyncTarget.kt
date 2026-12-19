@@ -220,13 +220,15 @@ abstract class SyncTarget @JvmOverloads constructor(
         clashingHolderRow(smartStore, soupName, record, idFieldName)?.let { holder ->
             // Another row may hold the incoming custom key (the server moved a unique key from that record to this one): its key
             // is stale, and left in place it would make the lookup on the key find two rows. It is cleared; the record comes
-            // back with its own key at its next sync down
+            // back with its own key at its next sync down. A row with local changes is never touched: the record is not saved
             if (idFieldName != null && idFieldName != Constants.ID && smartStore.hasIndexForPath(soupName, idFieldName)) {
                 SmartStore.project(record, idFieldName)?.let { key ->
                     val other = try { smartStore.lookupSoupEntryId(soupName, idFieldName, key.toString()) } catch (e: SmartStore.SmartStoreException) { -1L }
                     if (other != -1L && other != holder) {
-                        smartStore.retrieve(soupName, other).optJSONObject(0)?.let { stale ->
-                            stale.remove(idFieldName)
+                        val stale = smartStore.retrieve(soupName, other).optJSONObject(0)
+                        if (stale != null) {
+                            if (isDirtyRow(smartStore, stale)) return null
+                            removePath(stale, idFieldName)
                             smartStore.update(soupName, stale, other, false)
                         }
                     }
@@ -299,10 +301,10 @@ abstract class SyncTarget @JvmOverloads constructor(
             target = record.getLong(SmartStore.SOUP_ENTRY_ID)
             // A row that does not exist is a failed write (reported by the save), not a clash
             val carriedRow = smartStore.retrieve(soupName, target).optJSONObject(0) ?: return null
-            if (carriedRow.optString(Constants.ID) == incomingId) return null
+            val carriedIdValue = carriedRow.optString(Constants.ID)
+            if (carriedIdValue == incomingId || otherIdForm(incomingId) == carriedIdValue) return null
         } else {
-            if (idField == null || idField == Constants.ID) return null
-            val key = SmartStore.project(record, idField)
+            val key = if (idField == null || idField == Constants.ID) null else SmartStore.project(record, idField)
             target = if (key == null || !smartStore.hasIndexForPath(soupName, idField)) -1L else try {
                 smartStore.lookupSoupEntryId(soupName, idField, key.toString())
             } catch (e: SmartStore.SmartStoreException) {
@@ -314,7 +316,44 @@ abstract class SyncTarget @JvmOverloads constructor(
         } catch (e: SmartStore.SmartStoreException) {
             -1L
         }
-        return holder.takeIf { it != -1L && it != target }
+        // Keyed by Id, the save lands on the exact holder itself: nothing to redirect
+        if (holder != -1L) return if (!record.has(SmartStore.SOUP_ENTRY_ID) && (idField == null || idField == Constants.ID)) null else holder.takeIf { it != target }
+        // No row has this exact Id: a row may hold the same record under the other form of the Salesforce id (15 / 18 characters)
+        val other = otherIdForm(incomingId) ?: return null
+        val equivalent = try {
+            smartStore.lookupSoupEntryId(soupName, Constants.ID, other)
+        } catch (e: SmartStore.SmartStoreException) {
+            -1L
+        }
+        return equivalent.takeIf { it != -1L && it != target }
+    }
+
+    /** True if the row has local changes: a dirty flag set (boolean, `"true"` or 1), or a queued entry for its `Id` */
+    private fun isDirtyRow(smartStore: SmartStore, row: JSONObject): Boolean {
+        fun set(v: Any?) = v == true || v == "true" || (v is Number && v.toInt() == 1)
+        if (listOf(LOCAL, LOCALLY_CREATED, LOCALLY_UPDATED, LOCALLY_DELETED).any { set(row.opt(it)) }) return true
+        val id = row.optString(Constants.ID)
+        return id.isNotEmpty() && smartStore.hasSoup(SyncQueue.QUEUE_SOUP) && SyncQueue.findEntriesReferencing(smartStore, id).isNotEmpty()
+    }
+
+    /** Removes the value at [path] (dotted, like SmartStore's index paths) from [obj] */
+    private fun removePath(obj: JSONObject, path: String) {
+        var current: JSONObject = obj
+        val parts = path.split('.')
+        for (part in parts.dropLast(1)) current = current.optJSONObject(part) ?: return
+        current.remove(parts.last())
+    }
+
+    /** The other form (15 / 18 characters) of a Salesforce id, null for anything else */
+    private fun otherIdForm(id: String): String? = when {
+        isLocalId(id) -> null
+        id.length == 18 -> id.substring(0, 15)
+        id.length == 15 && id.all { it.code < 128 && it.isLetterOrDigit() } ->
+            id + (0 until 3).map { chunk ->
+                val bits = (0 until 5).sumOf { i -> if (id[chunk * 5 + i] in 'A'..'Z') 1 shl i else 0 }
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"[bits]
+            }.joinToString("")
+        else -> null
     }
 
     /** Soup entry ids of the dirty rows of [soupName], as [getDirtyRecordIdsSql] of this target defines them */

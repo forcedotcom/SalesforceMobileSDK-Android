@@ -2056,6 +2056,23 @@ class QueueSyncUpTaskTest {
     }
 
     @Test
+    fun test_givenUpsertParkedBeforeRequestBecauseRowEvicted_whenNewerUpdateOfKeyOwner_thenUpdateWaits() {
+        insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Name" to "b"))
+        manager.createLocal(ACCOUNTS, account("local_u").put("Name", "old").put("ExtId__c", "K"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "newer"))
+        // The app evicts the local row of the upsert: its entry is parked before any request
+        store.delete(ACCOUNTS, findRecord(ACCOUNTS, "local_u")!!.getLong(SmartStore.SOUP_ENTRY_ID))
+        client.responder = { if (it.method == RestRequest.RestMethod.GET) Reply(200, """{"Id":"001B"}""") else null }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // B owns the key: its newer edit must not go before the parked upsert (retried later, it would overwrite it)
+        assertTrue(client.requestLines().toString(), client.requestLines().none { it.startsWith("PATCH Account/001B") })
+        assertEquals(2, queueEntries().length())
+    }
+
+    @Test
     fun test_givenParkedUpsertAndEarlierEditSent_whenKeyOnlyUpdateGivesItsKey_thenKeyUpdateNotSent() {
         insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Name" to "b"))
         manager.createLocal(ACCOUNTS, account("local_u").put("Name", "old").put("ExtId__c", "K"))
