@@ -1055,6 +1055,28 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenOverrideOfGetIdsToSkip_whenRecordEditedAfterStartBeforeItsPageSaved_thenEditOverwrittenLikeDev141() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(ACCOUNTS, "001B")
+        servePages(listOf(serverRecord("001A", "server-a")), listOf(serverRecord("001B", "server-b"))) {
+            // Page 2 is requested: the app edits a record of that page before it is saved
+            manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "local-b"))
+        }
+        // The hook is read once at the start, when nothing is dirty: it replaces the default protection
+        val target = object : SoqlSyncDownTarget("SELECT Id, Name FROM Account") {
+            override fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> = emptySet()
+        }
+        val options = SyncOptions.optionsForSyncDown(MergeMode.LEAVE_IF_CHANGED)
+        val saved = manager.createSyncDown(target, options, ACCOUNTS, null)
+        val sync = SyncState(saved.id, SyncState.Type.syncDown, null, target, options, ACCOUNTS)
+        SyncDownTask(manager, sync, null).run()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals("server-b", findRecord(ACCOUNTS, "001B")!!.getString("Name"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
     fun test_givenRecordEditedAfterStartBeforeItsPageSaved_whenSyncDownOverwrite_thenServerWinsAndEntryDropped() {
         insertCleanRecord(ACCOUNTS, "001A")
         insertCleanRecord(ACCOUNTS, "001B")
