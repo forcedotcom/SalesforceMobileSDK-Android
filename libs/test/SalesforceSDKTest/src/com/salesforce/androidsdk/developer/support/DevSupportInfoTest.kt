@@ -808,7 +808,7 @@ class DevSupportInfoTest {
         return mockk<AppAttestationClient>(relaxed = true) {
             every { this@mockk.apiHostName } returns apiHostName
             every { this@mockk.googleCloudProjectId } returns googleCloudProjectId
-            every { integrityTokenProvider } returns if (integrityProviderReady) mockk(relaxed = true) else null
+            every { googlePlayAppIntegrityClient.integrityTokenProvider } returns if (integrityProviderReady) mockk(relaxed = true) else null
         }
     }
 

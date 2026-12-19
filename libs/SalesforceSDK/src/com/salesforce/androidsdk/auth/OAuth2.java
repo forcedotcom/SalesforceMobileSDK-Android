@@ -67,7 +67,6 @@ import java.util.TimeZone;
 import okhttp3.FormBody;
 import okhttp3.HttpUrl;
 import okhttp3.Request;
-import okhttp3.RequestBody;
 import okhttp3.Response;
 
 /**
@@ -832,6 +831,20 @@ public class OAuth2 {
                 isRefreshTokenGrant(formBodyBuilder));
     }
 
+    /**
+     * Returns the last value for {@code name} in an OAuth token request form,
+     * or null when the form omits that parameter.
+     */
+    @Nullable
+    static String getTokenRequestParameter(FormBody body, String name) {
+        for (int index = body.size() - 1; index >= 0; index--) {
+            if (name.equals(body.name(index))) {
+                return body.value(index);
+            }
+        }
+        return null;
+    }
+
     private static boolean isRefreshTokenGrant(FormBody.Builder formBodyBuilder) {
         final FormBody formBody = formBodyBuilder.build();
         for (int index = 0; index < formBody.size(); index++) {
@@ -895,13 +908,30 @@ public class OAuth2 {
                                                                   boolean isRefreshRequest)
             throws OAuthFailedException, IOException {
 
+        return AppAttestationOAuthTokenRequest.execute(httpAccessor, loginServer,
+                formBodyBuilder.build(), salesforceSdkManager, credentialsIdentifier,
+                tokenType, userAccount, isRefreshRequest);
+    }
+
+    /**
+     * Sends a prepared OAuth token request with App Attestation inclusion and
+     * DPoP nonce retry. The caller consumes the returned response body.
+     */
+    @WorkerThread
+    static Response sendTokenEndpointRequest(HttpAccess httpAccessor,
+                                             URI loginServer,
+                                             FormBody body,
+                                             SalesforceSDKManager salesforceSdkManager,
+                                             @Nullable String credentialsIdentifier,
+                                             @Nullable String tokenType,
+                                             @Nullable UserAccount userAccount,
+                                             boolean isRefreshRequest,
+                                             @Nullable String attestationValue)
+            throws OAuthFailedException, IOException {
         final StringBuilder sb = new StringBuilder(loginServer.toString());
         sb.append(OAUTH_TOKEN_PATH);
         sb.append(QUESTION).append(DEVICE_ID).append(EQUAL).append(salesforceSdkManager.getDeviceId());
 
-        final AppAttestationClient appAttestationClient = salesforceSdkManager.getAppAttestationClient();
-        final String challenge = appAttestationClient != null ? appAttestationClient.fetchMobileAppAttestationChallengeBlocking() : null;
-        final String attestationValue = challenge != null ? appAttestationClient.createAppAttestationBlocking(challenge) : null;
         if (attestationValue != null) {
             // Note: The attestation value is appended to the token endpoint
             // query string without Uri.encode by design. The value produced
@@ -914,7 +944,6 @@ public class OAuth2 {
 
         final String refreshPath = sb.toString();
         final String tokenHost = HttpUrl.get(refreshPath).host();
-        final RequestBody body = formBodyBuilder.build();
         final Request.Builder requestBuilder = new Request.Builder().url(refreshPath).post(body);
         if (userAccount != null) {
             requestBuilder.tag(UserAccount.class, userAccount);
@@ -998,6 +1027,18 @@ public class OAuth2 {
             response = httpAccessor.getOkHttpClient().newCall(retryRequest).execute();
         }
 
+        return response;
+    }
+
+    /**
+     * Parses an OAuth token response, assigning its credentials identifier on
+     * success or throwing an OAuthFailedException for an error response.
+     */
+    @NonNull
+    @WorkerThread
+    static TokenEndpointResponse parseTokenEndpointResponse(Response response,
+                                                          @Nullable String credentialsIdentifier)
+            throws OAuthFailedException {
         if (response.isSuccessful()) {
             final TokenEndpointResponse tokenResponse = new TokenEndpointResponse(response);
             tokenResponse.credentialsIdentifier = credentialsIdentifier;

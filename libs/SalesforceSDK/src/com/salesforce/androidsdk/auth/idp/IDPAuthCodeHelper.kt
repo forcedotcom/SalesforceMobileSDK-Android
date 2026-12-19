@@ -60,7 +60,12 @@ internal class IDPAuthCodeHelper @VisibleForTesting internal constructor(
     val spConfig: SPConfig,
     val codeChallenge: String,
     val onResult: (result: Result) -> Unit,
-    val appAttestationClient: AppAttestationClient? = SalesforceSDKManager.getInstance().appAttestationClient,
+
+    /**
+     * App Attestation client captured at helper creation; defaults to the SDK
+     * manager's appAttestationClientIfEnabled value.
+     */
+    val appAttestationClient: AppAttestationClient? = SalesforceSDKManager.getInstance().appAttestationClientIfEnabled,
 ) {
     data class Result(
         val success: Boolean,

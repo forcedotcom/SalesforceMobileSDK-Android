@@ -26,8 +26,8 @@
  */
 package com.salesforce.androidsdk.auth
 
-import android.accounts.AccountManager.KEY_INTENT
 import android.accounts.AccountManager
+import android.accounts.AccountManager.KEY_INTENT
 import android.content.Intent
 import android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
 import android.content.pm.PackageManager.FEATURE_FACE
@@ -72,8 +72,8 @@ import com.salesforce.androidsdk.auth.OAuth2.TokenEndpointResponse
 import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager
 import com.salesforce.androidsdk.auth.dpop.DPoPNonceCache
 import com.salesforce.androidsdk.auth.dpop.DPoPProofBuilder
-import com.salesforce.androidsdk.auth.dpop.DPoPURLHelper
 import com.salesforce.androidsdk.auth.dpop.DPoPRequestDecorator
+import com.salesforce.androidsdk.auth.dpop.DPoPURLHelper
 import com.salesforce.androidsdk.auth.interfaces.NativeLoginManager
 import com.salesforce.androidsdk.auth.interfaces.NativeLoginManager.StartRegistrationResult
 import com.salesforce.androidsdk.auth.interfaces.NativeLoginResult
@@ -98,24 +98,24 @@ import com.salesforce.androidsdk.security.SalesforceKeyGenerator.getRandom128Byt
 import com.salesforce.androidsdk.security.SalesforceKeyGenerator.getSHA256Hash
 import com.salesforce.androidsdk.util.SalesforceSDKLogger
 import com.salesforce.androidsdk.util.SalesforceSDKLogger.e
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers.Default
 import kotlinx.coroutines.Dispatchers.IO
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.jetbrains.annotations.VisibleForTesting
 import org.json.JSONObject
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import java.util.UUID
 import java.security.interfaces.ECPublicKey
+import java.util.UUID
 import kotlin.coroutines.resumeWithException
 
 /**
@@ -188,7 +188,7 @@ internal class NativeLoginManager(
             CONTENT_TYPE_HEADER_NAME to CONTENT_TYPE_VALUE_HTTP_POST,
             AUTHORIZATION to "$AUTH_AUTHORIZATION_VALUE_BASIC $encodedCreds",
         )
-        val attestationValue = SalesforceSDKManager.getInstance().appAttestationClient?.run {
+        val attestationValue = SalesforceSDKManager.getInstance().appAttestationClientIfEnabled?.run {
             val challenge = fetchMobileAppAttestationChallenge() ?: return@run null
             createAppAttestation(challenge) ?: return@run null
         }
