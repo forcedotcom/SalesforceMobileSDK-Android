@@ -445,6 +445,23 @@ object SyncQueue {
     }
 
     /**
+     * A sync down replaced the row of the local record [localId] (a created record, found by another key) by the
+     * server record [serverId]; its own entries are dropped ([dropEntries]), the others that reference it
+     * (`parentRef`, `changes` values, entries of other soups) are pointed to [serverId], as the success of its CREATE would.
+     */
+    @Throws(JSONException::class)
+    internal fun remapReferences(store: SmartStore, soupName: String, localId: String, serverId: String) {
+        if (!store.hasSoup(QUEUE_SOUP)) return
+        for (entry in findEntriesReferencing(store, localId)) {
+            if (entry.opt(SOUP_NAME) == soupName && entry.opt(RECORD_ID) == localId) continue
+            if (replaceId(entry, soupName, localId, serverId)) {
+                store.update(QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID), false)
+                    ?: throw SmartStore.SmartStoreException("Failed to update entry of $QUEUE_SOUP")
+            }
+        }
+    }
+
+    /**
      * Replaces [localId] by [serverId] in [entry]: `recordId` (only when the entry is for
      * [soupName], the soup of the record that was created), `parentRef`, and the top-level string
      * values of `changes` that are exactly [localId] (these are references to a record of any soup).

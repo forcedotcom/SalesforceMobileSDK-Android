@@ -449,6 +449,60 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenLocalAccountCreateMatchedByCustomKey_whenSaveRecords_thenDependantEntriesPointToServerId() {
+        store.registerSoup(
+            "ext",
+            arrayOf(IndexSpec("Id", SmartStore.Type.string), IndexSpec("ExtId__c", SmartStore.Type.string), IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string))
+        )
+        manager.createLocal("ext", JSONObject().put("Id", "local_a").put("ExtId__c", "X").put("attributes", JSONObject().put("type", "Account")))
+        manager.createLocal(CONTACTS, JSONObject().put("Id", "local_c").put("LastName", "l").put("AccountId", "local_a").put("attributes", JSONObject().put("type", "Contact")))
+        assertEquals(2, queueEntries().length())
+        val target = SoqlSyncDownTarget("ExtId__c", "LastModifiedDate", "SELECT ExtId__c FROM Account")
+
+        target.saveRecordsToLocalStore(
+            manager, "ext",
+            JSONArray().put(JSONObject().put("Id", "001S").put("ExtId__c", "X").put("LastModifiedDate", "2026-01-01T00:00:00.000+0000").put("attributes", JSONObject().put("type", "Account"))),
+            1L
+        )
+
+        val entries = queueEntries()
+        assertEquals(1, entries.length())
+        assertEquals("local_c", entries.getJSONObject(0).getString(SyncQueue.RECORD_ID))
+        assertEquals("001S", entries.getJSONObject(0).getJSONObject(SyncQueue.CHANGES).getString("AccountId"))
+    }
+
+    @Test
+    fun test_givenChildMovedToOtherParentLocally_whenParentChildrenSaveLeaveIfChanged_thenIncomingTreeOfOldParentSkipped() {
+        insertCleanRecord(ACCOUNTS, "001A")
+        insertCleanRecord(ACCOUNTS, "001B")
+        store.create(
+            CONTACTS,
+            JSONObject().put("Id", "003C").put("Name", "name-003C").put("AccountId", "001A").put("attributes", JSONObject().put("type", "Contact"))
+                .put(SyncTarget.LOCAL, false).put(SyncTarget.LOCALLY_CREATED, false)
+                .put(SyncTarget.LOCALLY_UPDATED, false).put(SyncTarget.LOCALLY_DELETED, false)
+        )
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("AccountId", "001B")) // reparented, not sent yet
+        val target = ParentChildrenSyncDownTarget(
+            ParentInfo("Account", ACCOUNTS),
+            listOf("Id", "Name"),
+            "",
+            ChildrenInfo("Contact", "Contacts", CONTACTS, "AccountId"),
+            listOf("Id", "Name"),
+            ParentChildrenSyncTargetHelper.RelationshipType.LOOKUP
+        )
+
+        target.saveRecordsToLocalStore(
+            manager, ACCOUNTS,
+            JSONArray().put(serverRecord("001A", "server-a").put("Contacts", JSONArray().put(serverRecord("003C", "server-c", "Contact")))),
+            1L, MergeMode.LEAVE_IF_CHANGED
+        )
+
+        assertEquals("001B", findRecord(CONTACTS, "003C")!!.getString("AccountId"))
+        assertEquals("name-001A", findRecord(ACCOUNTS, "001A")!!.getString("Name"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
     fun test_givenDirtyRecordWithEntry_whenCleanGhosts_thenRecordAndEntryKept() {
         insertCleanRecord(ACCOUNTS, "001A")
         insertCleanRecord(ACCOUNTS, "001B")

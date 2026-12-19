@@ -218,6 +218,11 @@ abstract class SyncTarget @JvmOverloads constructor(
         cleanRecord(record)
         writeToSmartStore(smartStore, soupName, record, idFieldName, false)
             ?: throw SmartStore.SmartStoreException("Failed to save record in soup $soupName")
+        // The server record replaced a local one found by its custom key: what depends on the local record follows it
+        val newId = record.optString(Constants.ID)
+        if (queueId != null && isLocalId(queueId) && newId.isNotEmpty() && newId != queueId) {
+            SyncQueue.remapReferences(smartStore, soupName, queueId, newId)
+        }
         return queueId
     }
 

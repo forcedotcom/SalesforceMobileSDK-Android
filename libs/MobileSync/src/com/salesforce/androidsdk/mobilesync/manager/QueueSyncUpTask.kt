@@ -454,6 +454,26 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             permanentError(target, entryId, entry, soupName, recordId, recordEntryId, "Record $recordId does not exist in $soupName")
             return
         }
+        // The record carries the external id of an older upsert that is parked: re-creating it would let that upsert,
+        // once repaired and retried, land on the re-created record and overwrite this newer edit (unless a later
+        // entry of the record stays queued: it applies the newer edit again after the upsert)
+        val laterEntryOfRecord = SyncQueue.findEntriesReferencing(store, recordId).any {
+            it.optString(SyncQueue.SOUP_NAME) == soupName && it.optString(SyncQueue.RECORD_ID) == recordId &&
+                it.optLong(SyncQueue.SEQUENCE) > entry.optLong(SyncQueue.SEQUENCE)
+        }
+        val extValue = target.externalIdFieldName?.let { SmartStore.project(record, it)?.toString() }?.takeIf { it.isNotEmpty() }
+        if (!laterEntryOfRecord && extValue != null && SyncQueue.parkedEntries(store).any {
+                it.optLong(SyncQueue.SEQUENCE) < entry.optLong(SyncQueue.SEQUENCE) &&
+                    it.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name &&
+                    it.optString(SyncQueue.SOBJECT_TYPE) == sobjectType &&
+                    target.entryUpsertExternalId(it).equals(extValue, ignoreCase = true)
+            }
+        ) {
+            permanentError(target, entryId, entry, soupName, recordId, recordEntryId, WAITS_FOR_UPSERT_ERROR, forcePark = true)
+            return
+        }
+        // The sync may have been stopped while the update was in flight: do not go on to the POST
+        checkIfStopRequested()
         val body = HashMap<String, Any>()
         for (field in fieldlist) {
             // Never sent: the id, the attributes, the sync bookkeeping fields and the SmartStore fields
@@ -861,6 +881,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
     companion object {
         private const val TAG = "QueueSyncUpTask"
+        private const val WAITS_FOR_UPSERT_ERROR = "404 on update: not re-created, an older parked upsert has the same external id"
         private const val NO_FIELDLIST_ERROR = "404 on update: no fieldlist to re-create the record"
 
         private val locks = ConcurrentHashMap<String, ReentrantLock>()

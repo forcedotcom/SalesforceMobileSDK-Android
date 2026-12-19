@@ -434,6 +434,42 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_given404OnUpdateWithOverwrite_whenStopRequestedDuringUpdate_thenNoRecreateAndSyncStopped() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account")
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
+        client.responder = { Reply(404, NOT_FOUND) }
+        client.onRequest = { manager.stop() }
+
+        val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.STOPPED, sync.status)
+        assertEquals(listOf("PATCH Account/001U"), client.requestLines())
+        assertEquals(listOf("PENDING"), statuses())
+    }
+
+    @Test
+    fun test_given404OnUpdate_whenCachedExternalIdMatchesOlderParkedUpsert_thenNoRecreate() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account", mapOf("ExtId__c" to "x1"))
+        manager.createLocal(ACCOUNTS, account("local_u").put("ExtId__c", "x1")) // older upsert, rejected
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "newer")) // record deleted on the server
+        client.responder = {
+            when {
+                it.path.endsWith("ExtId__c/x1") && it.method == RestMethod.PATCH -> Reply(400, REJECTED)
+                it.method == RestMethod.GET -> Reply(404, NOT_FOUND)
+                it.path.endsWith("Account/001U") -> Reply(404, NOT_FOUND)
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"), SyncOptions.optionsForSyncUp(listOf("Name", "ExtId__c"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // Re-creating the record would let the older upsert, once repaired, overwrite the newer edit
+        assertEquals(client.requestLines().toString(), 0, client.requestLines().count { it.startsWith("POST") })
+        assertEquals(client.requestLines().toString(), listOf("PARKED", "PARKED"), statuses())
+    }
+
+    @Test
     fun test_given404OnUpdateWithOverwriteWithoutFieldlist_whenSyncUp_thenParkedWithExplicitError() {
         insertCleanRecord(ACCOUNTS, "001U", "Account")
         manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
