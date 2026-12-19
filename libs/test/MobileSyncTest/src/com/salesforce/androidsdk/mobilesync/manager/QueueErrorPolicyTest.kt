@@ -455,7 +455,7 @@ class QueueErrorPolicyTest {
     }
 
     @Test
-    fun test_given404OnRename_whenLaterReparentToParkedAccount_thenRecreateOmitsTheParkedReference() {
+    fun test_given404OnRename_whenLaterReparentToParkedAccount_thenNotRecreatedAndParked() {
         insertCleanRecord(ACCOUNTS, "001A", "Account")
         insertCleanRecord(CONTACTS, "003C", "Contact", mapOf("LastName" to "old", "AccountId" to "001X"))
         manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "u"))
@@ -477,12 +477,13 @@ class QueueErrorPolicyTest {
 
         val lines = client.requestLines()
         val post = lines.indexOf("POST Contact")
-        assertTrue(lines.toString(), post >= 0)
-        assertFalse(client.requests[post].getRequestBodyAsJson().toString(), client.requests[post].getRequestBodyAsJson().has("AccountId"))
+        // Not re-created (nothing is lost or sent early): parked with the entries behind it
+        assertEquals(lines.toString(), -1, post)
+        assertTrue(statuses().contains("PARKED"))
     }
 
     @Test
-    fun test_given404OnRename_whenLaterReparentToLocalAccount_thenRecreateOmitsTheLocalId() {
+    fun test_given404OnRename_whenLaterReparentToLocalAccount_thenNotRecreatedAndParked() {
         insertCleanRecord(CONTACTS, "003C", "Contact", mapOf("LastName" to "old"))
         manager.updateLocal(CONTACTS, "003C", JSONObject().put("LastName", "renamed"))
         manager.createLocal(ACCOUNTS, account("local_a"))
@@ -494,13 +495,13 @@ class QueueErrorPolicyTest {
 
         val lines = client.requestLines()
         val post = lines.indexOf("POST Contact")
-        assertTrue(lines.toString(), post >= 0)
-        val body = client.requests[post].getRequestBodyAsJson()
-        assertFalse(body.toString(), body.has("AccountId"))
+        // Not re-created (nothing is lost or sent early): parked with the entries behind it
+        assertEquals(lines.toString(), -1, post)
+        assertTrue(statuses().contains("PARKED"))
     }
 
     @Test
-    fun test_given404OnRename_whenParkedAccountCachedIn18CharForm_thenRecreateOmitsIt() {
+    fun test_given404OnRename_whenParkedAccountCachedIn18CharForm_thenNotRecreatedAndParked() {
         insertCleanRecord(ACCOUNTS, "001A00000000001", "Account")
         insertCleanRecord(CONTACTS, "003C", "Contact", mapOf("LastName" to "old", "AccountId" to "001X"))
         manager.updateLocal(ACCOUNTS, "001A00000000001", JSONObject().put("Name", "u"))
@@ -516,8 +517,9 @@ class QueueErrorPolicyTest {
 
         val lines = client.requestLines()
         val post = lines.indexOf("POST Contact")
-        assertTrue(lines.toString(), post >= 0)
-        assertFalse(client.requests[post].getRequestBodyAsJson().has("AccountId"))
+        // Not re-created (nothing is lost or sent early): parked with the entries behind it
+        assertEquals(lines.toString(), -1, post)
+        assertTrue(statuses().contains("PARKED"))
     }
 
     @Test
@@ -554,7 +556,7 @@ class QueueErrorPolicyTest {
     }
 
     @Test
-    fun test_given404OnRename_whenReparentToDestinationOfParkedUpsert_thenRecreateOmitsIt() {
+    fun test_given404OnRename_whenReparentToDestinationOfParkedUpsert_thenNotRecreatedAndParked() {
         manager.createLocal(ACCOUNTS, account("local_a").put("ExtId__c", "X"))
         client.responder = { Reply(400, REJECTED) }
         runQueueSync(QueueSyncUpTarget("ExtId__c")) // the upsert is parked
@@ -575,8 +577,9 @@ class QueueErrorPolicyTest {
 
         val lines = client.requestLines()
         val post = lines.indexOf("POST Contact")
-        assertTrue(lines.toString(), post >= 0)
-        assertFalse(client.requests[post].getRequestBodyAsJson().toString(), client.requests[post].getRequestBodyAsJson().has("AccountId"))
+        // Not re-created (nothing is lost or sent early): parked with the entries behind it
+        assertEquals(lines.toString(), -1, post)
+        assertTrue(statuses().contains("PARKED"))
     }
 
     @Test
@@ -590,6 +593,78 @@ class QueueErrorPolicyTest {
         assertEquals(SyncState.Status.DONE, sync.status)
         assertEquals(0, client.requests.count { it.method == RestMethod.GET })
         assertNull(findRecord(ACCOUNTS, "local_a"))
+    }
+
+    @Test
+    fun test_given404OnRename_whenLinkedAccountHasParkedUpdate_thenNotRecreatedAndParked() {
+        insertCleanRecord(ACCOUNTS, "001A00000000001", "Account")
+        insertCleanRecord(CONTACTS, "003C", "Contact", mapOf("LastName" to "old", "AccountId" to "001A00000000001"))
+        manager.updateLocal(ACCOUNTS, "001A00000000001", JSONObject().put("Name", "u"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync() // an unrelated update of the Account is parked
+        client.requests.clear()
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("LastName", "renamed"))
+        client.responder = { if (it.path.endsWith("Contact/003C") && it.method.name == "PATCH") Reply(404, NOT_FOUND) else null }
+
+        runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("LastName", "AccountId"), MergeMode.OVERWRITE))
+
+        // Neither re-created unlinked (the relationship would be lost, the record marked clean) nor with the link
+        assertEquals(client.requestLines().toString(), -1, client.requestLines().indexOf("POST Contact"))
+        assertTrue(queueEntries().getJSONObject(1).getString(SyncQueue.LAST_ERROR).contains("not re-created"))
+    }
+
+    @Test
+    fun test_given404OnRename_whenReparentToAccountWhoseUpsertDestinationIsStale_thenNotRecreatedAndParked() {
+        manager.createLocal(ACCOUNTS, account("local_a").put("ExtId__c", "X"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync(QueueSyncUpTarget("ExtId__c")) // the upsert for key X is parked
+        client.requests.clear()
+        insertCleanRecord(ACCOUNTS, "001B00000000002", "Account", mapOf("ExtId__c" to "Y"))
+        insertCleanRecord(CONTACTS, "003C", "Contact", mapOf("LastName" to "old", "AccountId" to "001X"))
+        manager.updateLocal(ACCOUNTS, "001B00000000002", JSONObject().put("ExtId__c", "X")) // gives the key X to B
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("LastName", "renamed"))
+        manager.updateLocal(CONTACTS, "003C", JSONObject().put("AccountId", "001B00000000002"))
+        client.responder = {
+            when {
+                it.method == RestMethod.GET -> Reply(404, NOT_FOUND)
+                it.path.endsWith("Contact/003C") && it.method.name == "PATCH" -> Reply(404, NOT_FOUND)
+                else -> null
+            }
+        }
+
+        runQueueSync(QueueSyncUpTarget("ExtId__c"), SyncOptions.optionsForSyncUp(listOf("LastName", "AccountId", "ExtId__c"), MergeMode.OVERWRITE))
+
+        assertEquals(client.requestLines().toString(), -1, client.requestLines().indexOf("POST Contact"))
+    }
+
+    @Test
+    fun test_givenParkedUpsertOfLocalRecord_whenDeleteQueuedWhileEarlierUpdateInFlight_thenRefreshNeedsNoLookup() {
+        manager.createLocal(ACCOUNTS, account("local_a").put("ExtId__c", "X"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync(QueueSyncUpTarget("ExtId__c")) // parked
+        client.requests.clear()
+        insertCleanRecord(ACCOUNTS, "001A", "Account")
+        insertCleanRecord(ACCOUNTS, "001B", "Account")
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "a"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "b"))
+        var deleted = false
+        client.onRequest = {
+            if (it.method.name == "PATCH" && !deleted) {
+                deleted = true
+                manager.deleteLocal(ACCOUNTS, "local_a")
+            }
+        }
+        client.responder = {
+            when {
+                it.method == RestMethod.GET -> if (client.requests.count { r -> r.method == RestMethod.GET } > 1) Reply(503, "[]") else Reply(404, NOT_FOUND)
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(1, client.requests.count { it.method == RestMethod.GET })
     }
 
     @Test

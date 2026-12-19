@@ -509,32 +509,34 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 it.optString(SyncQueue.SOBJECT_TYPE) == sobjectType &&
                 target.entryUpsertExternalId(it).equals(key, ignoreCase = true)
         })
-        if (otherParked || assignsExternalId || matchesParkedUpsert) {
-            permanentError(target, entryId, entry, soupName, recordId, recordEntryId, NOT_RECREATED_ERROR, forcePark = true)
-            return
-        }
-        // The sync may have been stopped while the update was in flight: do not go on to the POST
-        checkIfStopRequested()
+        // (d) a reference field of the body points to a record that is not safe: a local id (not created yet), a record with a
+        // parked entry or a blocked destination of this run, or an id a parked upsert's destination may still resolve to
+        // (the lookup is stale after a write, or inconclusive). The body is what the replay would send, nothing is left out.
         val body = HashMap<String, Any>()
-        // A reference to a record that has a parked entry is not sent: the edit that set it (queued later, and a
-        // dependant of the parked entry) would otherwise be applied early, bypassing the park
-        val parkedRecordIds = SyncQueue.parkedEntries(store).map { orderKey(it.optString(SyncQueue.RECORD_ID)) }.toSet() + blockedIds
+        val unsafeIds = SyncQueue.parkedEntries(store).map { orderKey(it.optString(SyncQueue.RECORD_ID)) }.toSet() + blockedIds
+        var unsafeReference = false
+        val entryChanges = entry.optJSONObject(SyncQueue.CHANGES)
         for (field in fieldlist) {
             // Never sent: the id, the attributes, the sync bookkeeping fields and the SmartStore fields
             if (field == target.idFieldName || field == Constants.ID || field == Constants.ATTRIBUTES ||
                 field.startsWith("__") || field.startsWith("_soup") || !record.has(field)
             ) continue
-            // Nor a local id (a record not created yet: the edit that points to it waits for it, as in a normal replay), nor
-            // an id in its 15 or 18 character form that is the one of a parked record
             // The value of the replayed entry (rewritten by the creates before it) wins over the cached one, which is mapped to
-            // the ids of the records created earlier in this run; it is left out only if it is still a local id
-            val entryChanges = entry.optJSONObject(SyncQueue.CHANGES)
+            // the ids of the records created earlier in this run
             val value = if (entryChanges?.has(field) == true) entryChanges.get(field) else record.get(field)
             val mapped = if (value is String) mapRef(value) else value
-            if ((mapped as? String)?.let { SyncTarget.isLocalId(it) || orderKey(it) in parkedRecordIds } == true) continue
+            if (mapped is String && (SyncTarget.isLocalId(mapped) || orderKey(mapped) in unsafeIds ||
+                    (looksLikeServerId(mapped) && (staleUpserts.isNotEmpty() || blockedTypes.isNotEmpty())))
+            ) unsafeReference = true
             // A cleared field (JSON null) is sent as null, like any CREATE or PATCH does: the server must not apply its default
             body[field] = mapped
         }
+        if (otherParked || assignsExternalId || matchesParkedUpsert || unsafeReference) {
+            permanentError(target, entryId, entry, soupName, recordId, recordEntryId, NOT_RECREATED_ERROR, forcePark = true)
+            return
+        }
+        // The sync may have been stopped while the update was in flight: do not go on to the POST
+        checkIfStopRequested()
         val result = try {
             target.recreate(syncManager, sobjectType, body)
         } catch (e: Exception) {
@@ -820,16 +822,20 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 staleUpserts.remove(entryId)
                 // The snapshot taken when the upsert was deferred may predate a remap of its references: use the current row
                 val current = SyncQueue.readEntry(store, entryId) ?: continue
+                // Decided on the queue as it is now: a delete queued since needs no lookup
+                if (!needsDestination(current)) continue
                 blockDestination(target, entryId, current, counted = entryId in rejectedUpserts)
             }
         }
     }
 
+    private fun looksLikeServerId(value: String?) =
+        value != null && (value.length == 15 || value.length == 18) && !SyncTarget.isLocalId(value) &&
+            value.all { it.code < 128 && it.isLetterOrDigit() }
+
     /** Whether the parentRef or a string value of the changes of [entry] looks like a server id (15 or 18 alphanumerics, not a local id). */
     private fun refersToServerId(entry: JSONObject): Boolean {
-        fun isServerId(value: String?) =
-            value != null && (value.length == 15 || value.length == 18) && !SyncTarget.isLocalId(value) &&
-                value.all { it.code < 128 && it.isLetterOrDigit() }
+        fun isServerId(value: String?) = looksLikeServerId(value)
         if (isServerId(entry.optString(SyncQueue.PARENT_REF, null))) return true
         val changes = entry.optJSONObject(SyncQueue.CHANGES) ?: return false
         return changes.keys().asSequence().any { isServerId(changes.opt(it) as? String) }
@@ -971,7 +977,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
     companion object {
         private const val TAG = "QueueSyncUpTask"
-        private const val NOT_RECREATED_ERROR = "404 on update: not re-created, the record has other parked entries, an older parked upsert has its external id or an entry assigns it"
+        private const val NOT_RECREATED_ERROR = "404 on update: not re-created, the record has other parked entries, an older parked upsert has its external id, an entry assigns it, or it references a record that is parked or not yet created"
         private const val NO_FIELDLIST_ERROR = "404 on update: no fieldlist to re-create the record"
 
         private val locks = ConcurrentHashMap<String, ReentrantLock>()
