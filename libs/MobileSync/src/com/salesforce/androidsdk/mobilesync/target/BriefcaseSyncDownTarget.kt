@@ -189,11 +189,11 @@ open class BriefcaseSyncDownTarget internal constructor(
                 for (i in 0 until records.length()) {
                     val record = records.getJSONObject(i)
                     val info = getMatchingBriefcaseInfo(record)
-                    val id = info?.let { SmartStore.project(record, it.idFieldName)?.toString() }
+                    val ids = info?.let { savedKeys(smartStore, it.soupName, record, it.idFieldName) }.orEmpty()
                     val dirty = info?.let {
                         dirtyBySoup.getOrPut(it.soupName to it.idFieldName) { getDirtyRecordIds(syncManager, it.soupName, it.idFieldName) }
                     }
-                    if (id == null || (dirty?.contains(id) != true && !extraIdsToSkip.contains(id))) toSave.put(record)
+                    if (ids.none { dirty?.contains(it) == true || extraIdsToSkip.contains(it) }) toSave.put(record)
                 }
                 saveRecordsToLocalStore(syncManager, soupName, toSave, syncId)
                 smartStore.setTransactionSuccessful()

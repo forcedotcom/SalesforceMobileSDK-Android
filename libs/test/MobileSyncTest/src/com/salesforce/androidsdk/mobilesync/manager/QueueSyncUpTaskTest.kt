@@ -1317,11 +1317,11 @@ class QueueSyncUpTaskTest {
     }
 
     @Test
-    fun test_givenFailingStoreUpdate_whenRecordError_thenTransactionRolledBackAndSyncFails() {
+    fun test_givenFailingStoreUpdate_whenRecordError_thenNothingWrittenAndSyncGoesOn() {
         insertCleanRecord(ACCOUNTS, "001A", "Account")
         manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "a1"))
         client.responder = {
-            // The entry vanishes while the request is in flight: updating it later writes nothing
+            // The entry vanishes while the request is in flight (a sync down dropped it): there is nothing to park
             val entry = queueEntries().getJSONObject(0)
             store.delete(SyncQueue.QUEUE_SOUP, entry.getLong(SmartStore.SOUP_ENTRY_ID))
             Reply(400, "bad")
@@ -1329,8 +1329,8 @@ class QueueSyncUpTaskTest {
 
         val sync = runQueueSync()
 
-        assertEquals(SyncState.Status.FAILED, sync.status)
-        // The write to the record was undone with the failed one
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // Nothing is recorded for the dropped entry
         assertFalse(findRecord(ACCOUNTS, "001A")!!.has(SyncTarget.LAST_ERROR))
     }
 

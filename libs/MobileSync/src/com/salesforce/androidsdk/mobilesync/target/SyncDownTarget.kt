@@ -327,7 +327,7 @@ abstract class SyncDownTarget : SyncTarget {
                 saveRecordsToLocalStore(
                     syncManager,
                     soupName,
-                    removeWithIds(records, idsToSkip, idFieldName),
+                    removeWithIds(smartStore, soupName, records, idsToSkip, idFieldName),
                     syncId
                 )
                 smartStore.setTransactionSuccessful()
@@ -338,12 +338,12 @@ abstract class SyncDownTarget : SyncTarget {
     }
 
     @Throws(JSONException::class)
-    private fun removeWithIds(records: JSONArray, idsToSkip: Set<String>, idField: String): JSONArray {
+    private fun removeWithIds(smartStore: SmartStore, soupName: String, records: JSONArray, idsToSkip: Set<String>, idField: String): JSONArray {
         val arr = JSONArray()
         for (i in 0 until records.length()) {
             val record = records.getJSONObject(i)
-            val id = SmartStore.project(record, idField)?.toString()
-            if (id == null || !idsToSkip.contains(id)) arr.put(record)
+            // The save replaces the row of the soup entry id the record carries: that row's key counts too
+            if (savedKeys(smartStore, soupName, record, idField).none { it in idsToSkip }) arr.put(record)
         }
         return arr
     }

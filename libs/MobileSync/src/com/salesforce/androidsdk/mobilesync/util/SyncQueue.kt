@@ -424,7 +424,8 @@ object SyncQueue {
     /**
      * Removes every entry (any status) of the records [ids] of soup [soupName], matched on soup name and
      * `recordId`. Called by the sync-down save paths for the ids they saved: the server version wins over
-     * the queued edits. CREATE entries keep a local id until they succeed, so they are never matched.
+     * the queued edits. A CREATE entry keeps its local id until it succeeds, so it is matched only when a save passes that
+     * local id (a sync down that replaces a locally created row found by another key, see [remapReferences]).
      *
      * Does nothing if the store has no queue soup. Meant to run inside the transaction of the save (a
      * nested transaction when called alone): the caller holds `synchronized(store.database)`.

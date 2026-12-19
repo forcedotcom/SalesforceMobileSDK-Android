@@ -444,7 +444,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         error: String
     ) {
         // A sync down may have saved the record, and dropped the entry, while the update was in flight: nothing to recover
-        if (SyncQueue.readEntry(store, entryId) == null) return
+        if (isGone(entryId)) return
         if (sync.mergeMode == MergeMode.LEAVE_IF_CHANGED) {
             permanentError(target, entryId, entry, soupName, recordId, recordEntryId, error, forcePark = true)
             return
@@ -469,10 +469,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         //   compared in the canonical form of the upsert key (a Double cached as 1.0E-5 is key 0.00001).
         val extField = target.externalIdFieldName
         val recordEntries = SyncQueue.findEntriesReferencing(store, recordId).filter {
-            it.optString(SyncQueue.SOUP_NAME) == soupName && it.optString(SyncQueue.RECORD_ID) == recordId &&
-                it.getLong(SmartStore.SOUP_ENTRY_ID) != entryId
+            it.optString(SyncQueue.SOUP_NAME) == soupName && it.optString(SyncQueue.RECORD_ID) == recordId
         }
-        val otherParked = recordEntries.any { it.optString(SyncQueue.STATUS) == SyncQueue.Status.PARKED.name }
+        // The current entry counts for the external id (its own change may assign it), not for the parked ones
+        val otherParked = recordEntries.any { it.getLong(SmartStore.SOUP_ENTRY_ID) != entryId && it.optString(SyncQueue.STATUS) == SyncQueue.Status.PARKED.name }
         val assignsExternalId = extField != null && recordEntries.any {
             it.optLong(SyncQueue.SEQUENCE) >= entry.optLong(SyncQueue.SEQUENCE) && it.optJSONObject(SyncQueue.CHANGES)?.has(extField) == true
         }
@@ -510,6 +510,13 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             Outcome.SUCCESS -> {
                 // A re-create under OVERWRITE may give an external id to another record, like any accepted write
                 serverWriteSucceeded()
+                // A sync down may have saved the record and dropped the entry while the POST was in flight: the row
+                // (and the edits queued since) belong to the old id and are left as they are. The record just created
+                // stays on the server, orphaned: a POST cannot be undone
+                if (isGone(entryId)) {
+                    MobileSyncLogger.w(TAG, "Queue entry $entryId was dropped while its re-create was in flight: $sobjectType ${result.serverId} is not linked to a local row")
+                    return
+                }
                 // The answer is handled like the one of a CREATE for the old id: the UPDATE entry goes, the record
                 // gets the new id, the entries that name the old id are rewritten
                 onSuccess(target, entryId, entry, SyncQueue.Kind.CREATE, soupName, recordId, recordEntryId, result.serverId)
@@ -665,6 +672,12 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
     /** SmartStore answers null when it did not write: throwing rolls the whole transaction back */
     @Throws(JSONException::class)
+    /**
+     * A sync down may drop an entry while its request is in flight (the server version won). Whatever the answer
+     * is, nothing is left to record or recover for a dropped entry: callers re-read it and do nothing when it is gone.
+     */
+    private fun isGone(entryId: Long): Boolean = SyncQueue.readEntry(store, entryId) == null
+
     private fun updateOrThrow(soupName: String, element: JSONObject, soupEntryId: Long, handleTx: Boolean = false) {
         store.update(soupName, element, soupEntryId, handleTx)
             ?: throw MobileSyncException("Failed to update entry $soupEntryId of $soupName")
@@ -688,6 +701,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         forcePark: Boolean = false
     ) {
         MobileSyncLogger.w(TAG, "Queue entry $entryId failed: $error")
+        if (isGone(entryId)) return
         // forcePark: the record is gone on the server, the app must see it (parked) whatever the policy
         if (target.onPermanentError == PermanentErrorPolicy.STOP && !forcePark) {
             recordFailure(target, entryId, entry, error)
@@ -723,6 +737,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         error: String,
         parkDependants: Boolean = true
     ) {
+        if (isGone(entryId)) return
         block(target, soupName, recordId, entry)
         SyncQueue.inTransaction(store, soupName) {
             if (recordEntryId != -1L && store.hasSoup(soupName)) {
@@ -869,6 +884,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
      */
     @Throws(JSONException::class)
     private fun recordFailure(target: QueueSyncUpTarget, entryId: Long, entry: JSONObject, error: String) {
+        if (isGone(entryId)) return
         val attempts = entry.optInt(SyncQueue.ATTEMPTS) + 1
         if (target.maxAttempts > 0 && attempts >= target.maxAttempts) {
             val soupName = entry.optString(SyncQueue.SOUP_NAME)

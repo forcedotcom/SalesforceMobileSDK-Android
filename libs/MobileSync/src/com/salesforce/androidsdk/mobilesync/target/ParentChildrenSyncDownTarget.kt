@@ -369,7 +369,7 @@ open class ParentChildrenSyncDownTarget(
                     val tree = records.getJSONObject(i)
                     val children = tree.optJSONArray(childrenInfo.sobjectTypePlural)
                     val hasDirtyChild = (0 until (children?.length() ?: 0)).any {
-                        SmartStore.project(children!!.getJSONObject(it), childrenInfo.idFieldName)?.toString() in dirtyChildIds
+                        savedKeys(smartStore, childrenInfo.soupName, children!!.getJSONObject(it), childrenInfo.idFieldName).any { key -> key in dirtyChildIds }
                     }
                     if (!hasDirtyChild) toSave.put(tree)
                 }

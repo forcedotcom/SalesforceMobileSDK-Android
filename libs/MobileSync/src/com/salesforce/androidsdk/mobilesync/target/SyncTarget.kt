@@ -226,6 +226,21 @@ abstract class SyncTarget @JvmOverloads constructor(
         return queueId
     }
 
+    /**
+     * The keys a save of [record] writes over: its own value of [idField] and, when it carries a soup entry id (the save then
+     * replaces that row, whatever the incoming value), the value of the row. Used to leave dirty rows alone.
+     */
+    @Throws(JSONException::class)
+    internal fun savedKeys(smartStore: SmartStore, soupName: String, record: JSONObject, idField: String): List<String> {
+        val keys = ArrayList<String>(2)
+        SmartStore.project(record, idField)?.toString()?.let { keys.add(it) }
+        if (record.has(SmartStore.SOUP_ENTRY_ID)) {
+            smartStore.retrieve(soupName, record.getLong(SmartStore.SOUP_ENTRY_ID)).optJSONObject(0)
+                ?.let { SmartStore.project(it, idField)?.toString() }?.let { keys.add(it) }
+        }
+        return keys
+    }
+
     @Throws(JSONException::class)
     private fun queueIdBeforeSave(smartStore: SmartStore, soupName: String, record: JSONObject, idFieldName: String?): String? {
         // A record that carries the soup entry id replaces that row: the queue key is the id the row has now

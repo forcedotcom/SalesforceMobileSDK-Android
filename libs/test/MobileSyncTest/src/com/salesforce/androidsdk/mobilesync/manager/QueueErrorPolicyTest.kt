@@ -599,6 +599,57 @@ class QueueErrorPolicyTest {
     }
 
     @Test
+    fun test_given404OnUpdate_whenTheOnlyEntryAssignsTheExternalId_thenNoRecreate() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account")
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("ExtId__c", "X"))
+        client.responder = { if (it.path.endsWith("Account/001U")) Reply(404, NOT_FOUND) else null }
+
+        runQueueSync(QueueSyncUpTarget("ExtId__c"), SyncOptions.optionsForSyncUp(listOf("Name", "ExtId__c"), MergeMode.OVERWRITE))
+
+        assertEquals(client.requestLines().toString(), 0, client.requestLines().count { it.startsWith("POST") })
+        assertEquals(listOf("PARKED"), statuses())
+    }
+
+    @Test
+    fun test_givenRecreateInFlight_whenSyncDownDropsTheEntryAndAnEditIsQueued_thenRowAndNewEditKeepTheOldId() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account")
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
+        client.nextIds.add("001NEW")
+        client.responder = { if (it.path.endsWith("Account/001U")) Reply(404, NOT_FOUND) else null }
+        client.onRequest = {
+            if (it.method == RestMethod.POST) {
+                SyncQueue.dropEntries(store, ACCOUNTS, listOf("001U")) // OVERWRITE sync down saved the record
+                manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "later"))
+            }
+        }
+
+        val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertNotNull(findRecord(ACCOUNTS, "001U"))
+        assertNull(findRecord(ACCOUNTS, "001NEW"))
+        assertEquals(1, queueEntries().length())
+        assertEquals("001U", queueEntries().getJSONObject(0).getString(SyncQueue.RECORD_ID))
+    }
+
+    @Test
+    fun test_givenPermanentErrorInFlight_whenSyncDownDropsTheEntry_thenReplayGoesOn() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account")
+        insertCleanRecord(ACCOUNTS, "001V", "Account")
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))
+        manager.updateLocal(ACCOUNTS, "001V", JSONObject().put("Name", "v1"))
+        client.responder = { if (it.path.endsWith("Account/001U")) Reply(400, REJECTED) else null }
+        var done = false
+        client.onRequest = { if (!done) { done = true; SyncQueue.dropEntries(store, ACCOUNTS, listOf("001U")) } }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertTrue(client.requestLines().toString(), client.requestLines().contains("PATCH Account/001V"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
     fun test_given404OnUpdateWithOverwriteWithoutFieldlist_whenSyncUp_thenParkedWithExplicitError() {
         insertCleanRecord(ACCOUNTS, "001U", "Account")
         manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1"))

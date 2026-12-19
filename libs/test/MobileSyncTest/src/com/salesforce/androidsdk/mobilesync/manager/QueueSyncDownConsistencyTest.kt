@@ -493,6 +493,21 @@ class QueueSyncDownConsistencyTest {
     }
 
     @Test
+    fun test_givenLocalCreateAndRecordCarryingItsSoupEntryIdWithOtherId_whenSaveRecordsLeaveIfChanged_thenRowAndCreateKept() {
+        manager.createLocal(ACCOUNTS, JSONObject().put("Id", "local_a").put("Name", "l").put("attributes", JSONObject().put("type", "Account")))
+        val rowId = findRecord(ACCOUNTS, "local_a")!!.getLong(SmartStore.SOUP_ENTRY_ID)
+
+        SoqlSyncDownTarget("SELECT Id FROM Account").saveRecordsToLocalStore(
+            manager, ACCOUNTS,
+            JSONArray().put(serverRecord("001S", "server-a").put(SmartStore.SOUP_ENTRY_ID, rowId)),
+            1L, MergeMode.LEAVE_IF_CHANGED
+        )
+
+        assertEquals("l", findRecord(ACCOUNTS, "local_a")!!.getString("Name"))
+        assertEquals(1, queueEntries().length())
+    }
+
+    @Test
     fun test_givenChildMovedToOtherParentLocally_whenParentChildrenSaveLeaveIfChanged_thenIncomingTreeOfOldParentSkipped() {
         insertCleanRecord(ACCOUNTS, "001A")
         insertCleanRecord(ACCOUNTS, "001B")
