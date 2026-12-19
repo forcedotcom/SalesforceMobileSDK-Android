@@ -517,7 +517,7 @@ class NativeLoginManagerTest {
 
     @Test
     fun test_givenEnabledDPoP_whenPasswordlessAuthorize_thenBindsCodeToBothProofs() = runTest {
-        verifyNativeCodeBinding(1, true)
+        verifyNativeCodeBinding(1, true, mockk(relaxed = true))
     }
 
     @Test
