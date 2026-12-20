@@ -153,7 +153,7 @@ This section covers the Android API and the behavior of the queue.
 
 - The queue is the `mobilesync_queue` soup (`SyncQueue.QUEUE_SOUP`), one per store.
 - `SyncQueue.setupQueueSoupIfNeeded(store)` creates it, empty, when a `SyncManager` is created (right after `SyncState.setupSyncsSoupIfNeeded`).
-- Apps that never call the write API only see an empty soup. Only a sync up with a `QueueSyncUpTarget` replays it, and a sync down reads it: an `OVERWRITE` sync down drops the queued edits of the records it saves (see the sync down section). Sync-up behavior is unchanged for everyone else.
+- Apps that never call the write API only see an empty soup. Only a sync up with a `QueueSyncUpTarget` replays it, and a sync down reads it: a sync down drops the queued edits of the records it saves in `OVERWRITE`, and in `LEAVE_IF_CHANGED` for the rows it does not leave alone (see Sync down and the queue). Sync-up behavior is unchanged for everyone else.
 - The name is not reserved: if the store already has a soup named `mobilesync_queue` whose index specs differ from the expected ones, setup assumes it is an older queue and alters it (re-indexes it). Do not use that name for an app soup (see Known Limitations).
 
 #### Write calls
@@ -167,7 +167,7 @@ fun deleteLocal(soupName: String, id: String): JSONObject
 - All three return the saved record.
 - They throw `MobileSyncException` (nothing is written) on invalid input or failed writes.
 - They block while holding the database lock, like other SmartStore calls, and do not require the manager to be accepting syncs.
-- The record soup must exist and index `Id`. The dirty flags (`__local__`, `__locally_created__`, `__locally_updated__`, `__locally_deleted__`) should be indexed as strings or left unindexed; an integer index is not supported (SmartStore leaves a boolean NULL in an integer index, so the default `LEAVE_IF_CHANGED` check cannot see the flag). The default check recognizes a dirty row by its flags (`'true'` or `1`) whether they are indexed as strings or not. A sync down that overrides `getIdsToSkip` replaces that check: the override is applied as is, on the incoming key only.
+- The record soup must exist and index `Id`. The dirty flags (`__local__`, `__locally_created__`, `__locally_updated__`, `__locally_deleted__`) should be indexed as strings or left unindexed; an integer index is not supported (SmartStore leaves a boolean NULL in an integer index, so the default `LEAVE_IF_CHANGED` check cannot see the flag). The default check recognizes a dirty row by its flags (`'true'` or `1`) whether they are indexed as strings or not. A sync down that overrides `getIdsToSkip` replaces that check (see Sync down and the queue).
 
 | Call | Record write | Flags set | Queue entry |
 |---|---|---|---|
@@ -299,6 +299,17 @@ A parked entry has `status` `PARKED` and is never replayed or counted in `totalS
 - Retry and discard find the dependants of an entry from the queue alone: entries of the same record, entries pointing to it (`parentRef`, top-level `changes` values). The upsert external-id rule of the run (upserts on the same external id) is not applied, because there is no target at hand.
 - `QueueSyncUpTask` re-reads each entry just before sending it: an entry discarded after the run started is skipped.
 
+#### Sync down and the queue
+
+A sync down saves each page into the record soup and drops, in the same SmartStore transaction, the queue entries of the records it replaced (the server version wins).
+
+- **`OVERWRITE`:** every record of the page is saved and its queued edits are dropped. An edit made between the page snapshot and its save is overwritten.
+- **`LEAVE_IF_CHANGED`:** a record whose row is dirty is left alone, with its queue entries. The default check reads the dirty rows again inside the transaction that saves the page, so an edit made while the sync down runs (`updateLocal`) is never overwritten: either it committed first and the record is skipped, or it applies after the save and its entry survives. A row is dirty when its `__local__` flag is `'true'` or `1`; a queue entry alone does not protect a row. In a parent-children sync a whole tree is skipped when its parent or any of its children is dirty. In `BriefcaseSyncDownTarget` each record is checked against the dirty rows of its own object's soup.
+- **`getIdsToSkip` override:** an override of `SyncDownTarget.getIdsToSkip` (on a target of the app, or on a subclass of an SDK target) replaces the default check and is the whole policy of the app, as before the queue. It is called once per sync, after the first fetch and before the first save, with the sync's soup name (never when the merge mode is `OVERWRITE`). Its answer is used for every page: a record is skipped when the value of the target's id field in the incoming record is in the set. Dirty rows, queue entries and the children of a tree are not looked at, so an edit made after the hook was read is overwritten, and an override that returns fewer ids than the dirty ones relaxes the protection.
+- **Custom savers:** an app that overrides the four-argument `saveRecordsToLocalStore` is called with no lock held (it may hand the save to another thread and wait for it), with the page already filtered. For that saver the check is not atomic with its save, as before the queue. SDK targets keep the single transaction.
+- **Which entries are dropped:** those of the `Id` of the row the save replaces (see Known Limitations for custom id fields and local ids).
+- A store without the `mobilesync_queue` soup is fine: a sync down saves its records and has nothing to drop.
+
 #### Tests
 
 ```bash
@@ -313,8 +324,8 @@ Network-free classes: `QueueSyncUpTaskTest`, `QueueErrorPolicyTest`, `QueueConfl
 Android-specific:
 
 - `QueueSyncUpTarget` rejects any `idFieldName` other than `Id`. The write API requires an indexed `Id` in the record soup. A custom `idFieldName` is supported only for records saved by sync down.
-- `mobilesync_queue` and `syncs_soup` are not reserved: setup alters the indexes of an existing soup with one of these names if its schema differs, so an app must not own a soup with either name. Marker-based ownership for both soups is tracked as W-25146001 (iOS) and W-25146003 (Android).
-- Lookup fields in the record-soup copies of later, still-unsent records keep the local id. Their queue entries are remapped (that is what is sent) and the copies heal on the next sync down. Tracked as W-25080581 (iOS) and W-25080584 (Android).
+- `mobilesync_queue` and `syncs_soup` are not reserved: setup alters the indexes of an existing soup with one of these names if its schema differs, so an app must not own a soup with either name. Marker-based ownership for both soups is not implemented yet.
+- Lookup fields in the record-soup copies of later, still-unsent records keep the local id. Their queue entries are remapped (that is what is sent) and the copies heal on the next sync down.
 - Queue entries are keyed by the record's `Id`. A sync down whose target uses another `idFieldName` drops the entries of the `Id` of the row the save replaced (read before the save, along the dotted path of `idFieldName` like SmartStore's upsert; none for a new row), not the entries of the id field's value, which can belong to an unrelated row.
 - A sync-down save whose SmartStore write returns `null` without an exception rolls back and fails the sync down (records and entries unchanged).
 
@@ -509,7 +520,7 @@ BriefcaseSyncDownTarget(infos: List<BriefcaseObjectInfo>, countIdsPerRetrieve: I
 
 `BriefcaseObjectInfo` fields: `soupName`, `sobjectType`, `fieldlist`, `idFieldName`, `modificationDateFieldName`.
 
-Uses `/connect/briefcase/priming-records` with relay-token pagination, then Collection Retrieve for full records. Routes records to different soups based on `attributes.type`. Ghost cleanup paginates the priming API without a timestamp filter. Under `LEAVE_IF_CHANGED` each record is checked against the dirty rows of its own object's soup, by that object's `idFieldName`, the same soup and field it is saved with. With a `getIdsToSkip` override the set is compared with the incoming `Id` only and applied as is, so one that returns `super.getIdsToSkip(...)` plus its own ids still includes the dirty keys of all soups.
+Uses `/connect/briefcase/priming-records` with relay-token pagination, then Collection Retrieve for full records. Routes records to different soups based on `attributes.type`. Ghost cleanup paginates the priming API without a timestamp filter. Under `LEAVE_IF_CHANGED` each record is checked against the dirty rows of its own object's soup, by that object's `idFieldName`, the same soup and field it is saved with. With a `getIdsToSkip` override (read once per sync, after the first fetch) the set is compared with the incoming `Id` only and applied as is, so one that returns `super.getIdsToSkip(...)` plus its own ids still includes the dirty keys of all soups.
 
 ---
 
@@ -530,7 +541,7 @@ ParentChildrenSyncDownTarget(
 
 `ChildrenInfo` extends `ParentInfo` with: `sobjectTypePlural` (SOQL relationship name), `parentIdFieldName`.
 
-Saves parents to the parent soup and children to the child soup within a single transaction. Ghost cleanup handles both soups.
+Saves parents to the parent soup and children to the child soup within a single transaction. Ghost cleanup handles both soups. Under `LEAVE_IF_CHANGED` a tree is skipped when its parent or any of its children is dirty (a `getIdsToSkip` override replaces that check, see Sync down and the queue).
 
 ---
 
