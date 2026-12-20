@@ -470,7 +470,7 @@ class QueueSyncUpTaskTest {
     }
 
     @Test
-    fun test_givenDeleteOfServerIdWithParkedEntry_whenSyncUp_thenOtherEntriesOfTheRecordGoWithIt() {
+    fun test_givenDeleteOfServerIdWithParkedEntry_whenSyncUp_thenDeleteIsParkedAsDependantAndNothingIsSentForTheRecord() {
         insertCleanRecord(ACCOUNTS, "001A", "Account")
         insertCleanRecord(ACCOUNTS, "001B", "Account")
         manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "a1"))
@@ -480,9 +480,12 @@ class QueueSyncUpTaskTest {
 
         runQueueSync()
 
-        assertEquals(listOf("PATCH Account/001B", "DELETE Account/001A"), client.requestLines())
-        assertEquals(0, queueEntries().length())
-        assertNull(findRecord(ACCOUNTS, "001A"))
+        // The DELETE is newer than the parked UPDATE of the same record: it must not reach the server first
+        assertEquals(listOf("PATCH Account/001B"), client.requestLines())
+        val entries = queueEntries()
+        assertEquals(2, entries.length())
+        assertEquals(listOf("PARKED", "PARKED"), (0 until 2).map { entries.getJSONObject(it).getString(SyncQueue.STATUS) })
+        assertNotNull(findRecord(ACCOUNTS, "001A"))
     }
 
     @Test
@@ -527,19 +530,19 @@ class QueueSyncUpTaskTest {
         assertEquals("001A", entry.getString(SyncQueue.RECORD_ID))
         assertEquals(body, entry.getString(SyncQueue.LAST_ERROR))
         assertEquals(1, entry.getInt(SyncQueue.ATTEMPTS))
-        assertEquals("PENDING", entry.getString(SyncQueue.STATUS))
+        assertEquals("PARKED", entry.getString(SyncQueue.STATUS))
         assertEquals(body, findRecord(ACCOUNTS, "001A")!!.getString(SyncTarget.LAST_ERROR))
         assertTrue(findRecord(ACCOUNTS, "001A")!!.getBoolean(SyncTarget.LOCALLY_UPDATED))
         checkFlags(findRecord(ACCOUNTS, "001B")!!, local = false, created = false, updated = false, deleted = false)
     }
 
     @Test
-    fun test_givenRecordLevelErrorOnRetry_whenSyncUpAgain_thenAttemptsGrow() {
+    fun test_givenRecordLevelErrorOnRetryUnderStop_whenSyncUpAgain_thenAttemptsGrow() {
         insertCleanRecord(ACCOUNTS, "001A", "Account")
         manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "a1"))
         client.responder = { Reply(400, "boom") }
 
-        val sync = runQueueSync()
+        val sync = runQueueSync(QueueSyncUpTarget(onPermanentError = QueueSyncUpTarget.PermanentErrorPolicy.STOP))
         runResync(sync)
 
         assertEquals(2, queueEntries().getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
@@ -883,7 +886,7 @@ class QueueSyncUpTaskTest {
         for (i in 1..2) {
             assertEquals(0, entries.getJSONObject(i).optInt(SyncQueue.ATTEMPTS))
             assertFalse(entries.getJSONObject(i).has(SyncQueue.LAST_ERROR))
-            assertEquals("PENDING", entries.getJSONObject(i).getString(SyncQueue.STATUS))
+            assertEquals("PARKED", entries.getJSONObject(i).getString(SyncQueue.STATUS))
         }
         assertNotNull(findRecord(ACCOUNTS, "local_a"))
         assertNotNull(findRecord(CONTACTS, "local_c"))
@@ -950,7 +953,9 @@ class QueueSyncUpTaskTest {
         checkFlags(dirty, local = true, created = false, updated = true, deleted = false)
         assertEquals("newer", dirty.getString("Name"))
         assertNotNull(dirty.optString(SyncTarget.LAST_ERROR).ifEmpty { null })
+        assertEquals(listOf("PARKED", "PARKED"), (0 until 2).map { entries.getJSONObject(it).getString(SyncQueue.STATUS) })
 
+        unparkAll()
         val resync = runResync(sync)
 
         assertEquals(SyncState.Status.DONE, resync.status)
@@ -1122,7 +1127,8 @@ class QueueSyncUpTaskTest {
 
         assertEquals(SyncState.Status.STOPPED, sync.status)
         assertEquals(listOf("POST Account", "GET Account/ExtId__c/X?fields=Id"), client.requestLines())
-        assertEquals(3, SyncQueue.pendingEntryIds(store).size)
+        // The rejected CREATE is parked; the upsert and the entry after it were not sent and stay pending
+        assertEquals(2, SyncQueue.pendingEntryIds(store).size)
     }
 
     /** The replay loop is iterative: a long queue answered synchronously drains without growing the stack */
@@ -1151,8 +1157,8 @@ class QueueSyncUpTaskTest {
 
         assertEquals(SyncState.Status.STOPPED, sync.status)
         assertEquals(1, client.requests.size)
-        assertEquals(0, SyncQueue.findPendingEntriesReferencing(store, "local_p").count { it.optJSONObject("changes")?.optString("AccountId") == "local_p" })
-        assertEquals(n, SyncQueue.findPendingEntriesReferencing(store, "001P").size)
+        assertEquals(0, SyncQueue.findEntriesReferencing(store, "local_p").count { it.optJSONObject("changes")?.optString("AccountId") == "local_p" })
+        assertEquals(n, SyncQueue.findEntriesReferencing(store, "001P").size)
     }
 
     @Test
@@ -1311,11 +1317,11 @@ class QueueSyncUpTaskTest {
     }
 
     @Test
-    fun test_givenFailingStoreUpdate_whenRecordError_thenTransactionRolledBackAndSyncFails() {
+    fun test_givenFailingStoreUpdate_whenRecordError_thenNothingWrittenAndSyncGoesOn() {
         insertCleanRecord(ACCOUNTS, "001A", "Account")
         manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("Name", "a1"))
         client.responder = {
-            // The entry vanishes while the request is in flight: updating it later writes nothing
+            // The entry vanishes while the request is in flight (a sync down dropped it): there is nothing to park
             val entry = queueEntries().getJSONObject(0)
             store.delete(SyncQueue.QUEUE_SOUP, entry.getLong(SmartStore.SOUP_ENTRY_ID))
             Reply(400, "bad")
@@ -1323,8 +1329,8 @@ class QueueSyncUpTaskTest {
 
         val sync = runQueueSync()
 
-        assertEquals(SyncState.Status.FAILED, sync.status)
-        // The write to the record was undone with the failed one
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // Nothing is recorded for the dropped entry
         assertFalse(findRecord(ACCOUNTS, "001A")!!.has(SyncTarget.LAST_ERROR))
     }
 
@@ -1366,11 +1372,12 @@ class QueueSyncUpTaskTest {
             client.requestLines()
         )
         assertEquals(2, queueEntries().length())
-        assertEquals("PENDING", queueEntries().getJSONObject(1).getString(SyncQueue.STATUS))
+        assertEquals("PARKED", queueEntries().getJSONObject(1).getString(SyncQueue.STATUS))
         assertEquals(0, queueEntries().getJSONObject(1).optInt(SyncQueue.ATTEMPTS))
         assertFalse(queueEntries().getJSONObject(1).has(SyncQueue.LAST_ERROR))
 
         client.requests.clear()
+        unparkAll()
         val resync = runResync(sync)
 
         // Run 2: nothing is blocked, no lookup
@@ -1432,6 +1439,7 @@ class QueueSyncUpTaskTest {
 
         client.requests.clear()
         sent.clear()
+        unparkAll()
         val resync = runResync(sync)
 
         // Run 2: older first, then newer
@@ -1466,6 +1474,7 @@ class QueueSyncUpTaskTest {
         assertEquals(0, queueEntries().getJSONObject(1).optInt(SyncQueue.ATTEMPTS))
 
         sent.clear()
+        unparkAll()
         val resync = runResync(sync)
 
         assertEquals(SyncState.Status.DONE, resync.status)
@@ -1612,6 +1621,7 @@ class QueueSyncUpTaskTest {
 
         client.requests.clear()
         client.responder = null
+        unparkAll()
         val resync = runResync(sync)
 
         assertEquals(SyncState.Status.DONE, resync.status)
@@ -1693,7 +1703,9 @@ class QueueSyncUpTaskTest {
         insertCleanRecord(ACCOUNTS, "001B", "Account")
         manager.createLocal(ACCOUNTS, account("local_a"))
         manager.createLocal(ACCOUNTS, account("local_u1").put("ExtId__c", "ext-1").put("ParentId", "local_a"))
-        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "ext-1")) // moves ext-1 from A to B
+        // A write on another record moves the key to B on the server (a key-only update of B is parked behind the upsert)
+        insertCleanRecord(ACCOUNTS, "001M", "Account")
+        manager.updateLocal(ACCOUNTS, "001M", JSONObject().put("Name", "mover"))
         manager.createLocal(ACCOUNTS, account("local_u2").put("ExtId__c", "ext-1").put("ParentId", "local_a"))
         manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "newer"))
         var owner = "001A"
@@ -1701,7 +1713,7 @@ class QueueSyncUpTaskTest {
             when {
                 it.method == RestRequest.RestMethod.GET -> Reply(200, """{"Id":"$owner"}""")
                 it.method == RestRequest.RestMethod.POST -> Reply(400, "bad")
-                it.method == RestRequest.RestMethod.PATCH && it.path.endsWith("/001B") && owner == "001A" -> {
+                it.method == RestRequest.RestMethod.PATCH && it.path.endsWith("/001M") && owner == "001A" -> {
                     owner = "001B"
                     null
                 }
@@ -1713,7 +1725,7 @@ class QueueSyncUpTaskTest {
 
         assertEquals(SyncState.Status.DONE, sync.status)
         assertEquals(
-            listOf("POST Account", "GET Account/ExtId__c/ext-1?fields=Id", "PATCH Account/001B", "GET Account/ExtId__c/ext-1?fields=Id"),
+            listOf("POST Account", "GET Account/ExtId__c/ext-1?fields=Id", "PATCH Account/001M", "GET Account/ExtId__c/ext-1?fields=Id"),
             client.requestLines()
         )
         // The newer edit of B waits behind the deferred upsert that now targets B
@@ -2039,8 +2051,48 @@ class QueueSyncUpTaskTest {
         assertEquals(listOf("POST Account"), client.requestLines())
         val last = queueEntries().getJSONObject(1)
         assertEquals("local_u", last.getString(SyncQueue.RECORD_ID))
-        assertEquals("PENDING", last.getString(SyncQueue.STATUS))
+        assertEquals("PARKED", last.getString(SyncQueue.STATUS))
         assertEquals(0, last.optInt(SyncQueue.ATTEMPTS))
+    }
+
+    @Test
+    fun test_givenUpsertParkedBeforeRequestBecauseRowEvicted_whenNewerUpdateOfKeyOwner_thenUpdateWaits() {
+        insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Name" to "b"))
+        manager.createLocal(ACCOUNTS, account("local_u").put("Name", "old").put("ExtId__c", "K"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "newer"))
+        // The app evicts the local row of the upsert: its entry is parked before any request
+        store.delete(ACCOUNTS, findRecord(ACCOUNTS, "local_u")!!.getLong(SmartStore.SOUP_ENTRY_ID))
+        client.responder = { if (it.method == RestRequest.RestMethod.GET) Reply(200, """{"Id":"001B"}""") else null }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // B owns the key: its newer edit must not go before the parked upsert (retried later, it would overwrite it)
+        assertTrue(client.requestLines().toString(), client.requestLines().none { it.startsWith("PATCH Account/001B") })
+        assertEquals(2, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenParkedUpsertAndEarlierEditSent_whenKeyOnlyUpdateGivesItsKey_thenKeyUpdateNotSent() {
+        insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Name" to "b"))
+        manager.createLocal(ACCOUNTS, account("local_u").put("Name", "old").put("ExtId__c", "K"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "new"))
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "K"))
+        client.responder = {
+            when {
+                it.method == RestRequest.RestMethod.GET -> Reply(404, "[]")
+                it.method == RestRequest.RestMethod.PATCH && it.path.contains("ExtId__c/") -> Reply(400, "bad") // the upsert is rejected and parked
+                else -> null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // The newer edit of B is sent; the key that would let the parked upsert land on B afterwards is not
+        assertTrue(client.requests.none { it.method == RestRequest.RestMethod.PATCH && it.path.endsWith("001B") && it.getRequestBodyAsJson().has("ExtId__c") })
+        assertEquals(1, client.requests.count { it.method == RestRequest.RestMethod.PATCH && it.path.endsWith("001B") })
+        assertEquals("PARKED", queueEntries().getJSONObject(queueEntries().length() - 1).getString(SyncQueue.STATUS))
     }
 
     /**
@@ -2054,7 +2106,9 @@ class QueueSyncUpTaskTest {
         val parent = "local_p"
         manager.createLocal(ACCOUNTS, account(parent).put("Name", "x".repeat(300))) // P, rejected
         manager.createLocal(ACCOUNTS, account("local_u1").put("Name", "older1").put("ExtId__c", "X").put("ParentId", parent))
-        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "X"))
+        // A write on another record moves the key to B on the server (a key-only update of B is parked behind the upsert)
+        insertCleanRecord(ACCOUNTS, "001M", "Account")
+        manager.updateLocal(ACCOUNTS, "001M", JSONObject().put("Name", "mover"))
         manager.createLocal(ACCOUNTS, account("local_u2").put("Name", "older2").put("ExtId__c", "X").put("ParentId", parent))
         manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "newer"))
         var acquired = false
@@ -2077,7 +2131,7 @@ class QueueSyncUpTaskTest {
             listOf(
                 "POST Account",
                 "GET Account/ExtId__c/X?fields=Id",
-                "PATCH Account/001B",
+                "PATCH Account/001M",
                 "GET Account/ExtId__c/X?fields=Id"
             ),
             client.requestLines()
@@ -2104,7 +2158,9 @@ class QueueSyncUpTaskTest {
         val parent = "local_p"
         manager.createLocal(ACCOUNTS, account(parent).put("Name", "x".repeat(300))) // P, rejected
         manager.createLocal(ACCOUNTS, account("local_u").put("Name", "older").put("ExtId__c", "X").put("ParentId", parent))
-        manager.updateLocal(ACCOUNTS, b, JSONObject().put("ExtId__c", "X"))
+        // A write on another record moves the key to B on the server (a key-only update of B is parked behind the upsert)
+        insertCleanRecord(ACCOUNTS, "001M", "Account")
+        manager.updateLocal(ACCOUNTS, "001M", JSONObject().put("Name", "mover"))
         manager.createLocal(TASKS, JSONObject().put("WhoId", b).put("attributes", JSONObject().put("type", "Task")))
         var acquired = false
         client.responder = {
@@ -2126,7 +2182,7 @@ class QueueSyncUpTaskTest {
             listOf(
                 "POST Account",
                 "GET Account/ExtId__c/X?fields=Id",
-                "PATCH Account/$b",
+                "PATCH Account/001M",
                 "GET Account/ExtId__c/X?fields=Id"
             ),
             client.requestLines()
@@ -2140,7 +2196,9 @@ class QueueSyncUpTaskTest {
         val parent = "local_p"
         manager.createLocal(ACCOUNTS, account(parent).put("Name", "x".repeat(300))) // P, rejected
         manager.createLocal(ACCOUNTS, account("local_u").put("Name", "older").put("ExtId__c", "X").put("ParentId", parent))
-        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "X"))
+        // A write on another record moves the key to B on the server (a key-only update of B is parked behind the upsert)
+        insertCleanRecord(ACCOUNTS, "001M", "Account")
+        manager.updateLocal(ACCOUNTS, "001M", JSONObject().put("Name", "mover"))
         manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "newer"))
         var acquired = false
         client.responder = {
@@ -2162,7 +2220,7 @@ class QueueSyncUpTaskTest {
             listOf(
                 "POST Account",
                 "GET Account/ExtId__c/X?fields=Id",
-                "PATCH Account/001B",
+                "PATCH Account/001M",
                 "GET Account/ExtId__c/X?fields=Id"
             ),
             client.requestLines()
@@ -2180,7 +2238,9 @@ class QueueSyncUpTaskTest {
     fun test_givenRejectedUpsertLookedUpAs404_whenLaterWriteGivesItsExternalIdToRecord_thenNextEditWaitsAndRetryKeepsOrder() {
         insertCleanRecord(ACCOUNTS, "001B", "Account", mapOf("Name" to "b"))
         manager.createLocal(ACCOUNTS, account("local_u").put("Name", "older").put("ExtId__c", "X"))
-        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("ExtId__c", "X"))
+        // A write on another record moves the key to B on the server (a key-only update of B is parked behind the upsert)
+        insertCleanRecord(ACCOUNTS, "001M", "Account")
+        manager.updateLocal(ACCOUNTS, "001M", JSONObject().put("Name", "mover"))
         manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "newer"))
         var acquired = false
         client.responder = {
@@ -2199,12 +2259,13 @@ class QueueSyncUpTaskTest {
 
         assertEquals(SyncState.Status.DONE, sync.status)
         assertEquals(
-            listOf("PATCH Account/ExtId__c/X", "GET Account/ExtId__c/X?fields=Id", "PATCH Account/001B", "GET Account/ExtId__c/X?fields=Id"),
+            listOf("PATCH Account/ExtId__c/X", "GET Account/ExtId__c/X?fields=Id", "PATCH Account/001M", "GET Account/ExtId__c/X?fields=Id"),
             client.requestLines()
         )
         assertEquals(2, queueEntries().length())
 
-        // Retry: the older upsert (now landing on 001B) goes first, then the newer edit
+        // Retry once the app un-parks the rejected upsert: it (now landing on 001B) goes first, then the newer edit
+        unparkAll()
         client.requests.clear()
         client.responder = { if (it.method == RestRequest.RestMethod.GET) Reply(200, """{"Id":"001B"}""") else null }
         runQueueSync(QueueSyncUpTarget("ExtId__c"))
@@ -2374,7 +2435,7 @@ class QueueSyncUpTaskTest {
             assertEquals(SyncState.Status.DONE, sync.status)
             assertEquals(listOf("PATCH Account/001A", "GET Account/ExtId__c/ext-2?fields=Id"), client.requestLines())
             val entry = queueEntries().getJSONObject(1)
-            assertEquals("PENDING", entry.getString(SyncQueue.STATUS))
+            assertEquals("PARKED", entry.getString(SyncQueue.STATUS))
             assertEquals(0, entry.optInt(SyncQueue.ATTEMPTS))
             assertFalse(entry.has(SyncQueue.LAST_ERROR))
         }
@@ -2602,8 +2663,12 @@ class QueueSyncUpTaskTest {
     /** Marks the queue entry at [index] (in sequence order) as parked */
     private fun park(index: Int) {
         val entry = queueEntries().getJSONObject(index)
-        entry.put(SyncQueue.STATUS, SyncQueue.Status.PARKED.name)
-        store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+        SyncQueue.park(store, listOf(entry.getLong(SmartStore.SOUP_ENTRY_ID)))
+    }
+
+    /** Puts every parked entry back to pending */
+    private fun unparkAll() {
+        SyncQueue.unpark(store, SyncQueue.parkedEntries(store).map { it.getLong(SmartStore.SOUP_ENTRY_ID) })
     }
 
     private fun runQueueSync(

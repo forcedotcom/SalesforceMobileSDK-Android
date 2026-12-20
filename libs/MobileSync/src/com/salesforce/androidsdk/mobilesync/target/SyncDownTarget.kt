@@ -27,6 +27,7 @@
 package com.salesforce.androidsdk.mobilesync.target
 
 import com.salesforce.androidsdk.mobilesync.manager.SyncManager
+import com.salesforce.androidsdk.mobilesync.util.SyncState.MergeMode
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget.QueryType.briefcase
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget.QueryType.custom
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget.QueryType.layout
@@ -38,6 +39,7 @@ import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget.QueryType.soql
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget.QueryType.sosl
 import com.salesforce.androidsdk.mobilesync.util.Constants
 import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
+import com.salesforce.androidsdk.smartstore.store.SmartStore
 import com.salesforce.androidsdk.util.JSONObjectHelper
 import org.json.JSONArray
 import org.json.JSONException
@@ -286,13 +288,104 @@ abstract class SyncDownTarget : SyncTarget {
 
     /**
      * Return ids of records that should not be written over
-     * during a sync down with merge mode leave-if-changed
+     * during a sync down with merge mode leave-if-changed. An override is the whole policy of the app and is applied
+     * on the incoming key only, as before the change queue.
      * @return set of ids
      * @throws JSONException
      */
     @Throws(JSONException::class)
     open fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> {
         return getDirtyRecordIds(syncManager, soupName, idFieldName)
+    }
+
+    /** True if this target's [getIdsToSkip] is an override of the app (or of a subclass of the SDK) */
+    internal open fun hasIdsToSkipOverride(): Boolean =
+        javaClass.getMethod("getIdsToSkip", SyncManager::class.java, String::class.java).declaringClass != SyncDownTarget::class.java
+
+    /**
+     * The result of an override of [getIdsToSkip], read once at the start of a sync down (like before the change queue):
+     * the policy of the app does not change between pages. Null outside of a sync down task, and without an override.
+     */
+    internal var idsToSkipOfSync: Set<String>? = null
+
+    /**
+     * True if the app overrides the four-argument [saveRecordsToLocalStore] (a class outside of the SDK targets). Such a
+     * saver is called without any lock held, like before the change queue (it may hand the save to another thread
+     * and wait for it): the records to leave alone are then filtered just before the call.
+     */
+    internal fun hasCustomSaver(): Boolean =
+        !javaClass.getMethod(
+            "saveRecordsToLocalStore", SyncManager::class.java, String::class.java, JSONArray::class.java, Long::class.javaPrimitiveType
+        ).declaringClass.name.startsWith("com.salesforce.androidsdk.mobilesync.target.")
+
+    /**
+     * The records of a page to save with [MergeMode.LEAVE_IF_CHANGED]: those not to be left alone ([getIdsToSkip], or the
+     * default check of the target). Parent-children syncs skip a whole tree when the parent or any child is dirty.
+     */
+    @Throws(JSONException::class)
+    internal open fun recordsToSave(syncManager: SyncManager, soupName: String, records: JSONArray): JSONArray {
+        val idsToSkip = idsToSkipOfSync.takeIf { hasIdsToSkipOverride() } ?: getIdsToSkip(syncManager, soupName)
+        return removeWithIds(syncManager, soupName, records, idsToSkip, idFieldName)
+    }
+
+    /**
+     * Save the records of a page according to the merge mode of the sync.
+     *
+     * With [MergeMode.LEAVE_IF_CHANGED] the records to leave alone are read again inside the same SmartStore
+     * transaction that saves the page and drops the queue entries, so an edit made while the sync down runs
+     * (`updateLocal`) is never overwritten: either it committed first and the record and its queue entries are
+     * skipped, or it applies after the save and its entry survives. An app that overrides the four-argument
+     * saver gets the filtered page with no lock held (the check is then not atomic with its save, as before the queue).
+     * With [MergeMode.OVERWRITE] this is [saveRecordsToLocalStore] unchanged.
+     */
+    @Throws(JSONException::class)
+    open fun saveRecordsToLocalStore(
+        syncManager: SyncManager,
+        soupName: String,
+        records: JSONArray,
+        syncId: Long,
+        mergeMode: MergeMode
+    ) {
+        if (mergeMode != MergeMode.LEAVE_IF_CHANGED) {
+            saveRecordsToLocalStore(syncManager, soupName, records, syncId)
+            return
+        }
+        if (hasCustomSaver()) {
+            saveRecordsToLocalStore(syncManager, soupName, recordsToSave(syncManager, soupName, records), syncId)
+            return
+        }
+        val smartStore = syncManager.smartStore
+        synchronized(smartStore.database) {
+            try {
+                smartStore.beginTransaction()
+                saveRecordsToLocalStore(syncManager, soupName, recordsToSave(syncManager, soupName, records), syncId)
+                smartStore.setTransactionSuccessful()
+            } finally {
+                smartStore.endTransaction()
+            }
+        }
+    }
+
+    @Throws(JSONException::class)
+    private fun removeWithIds(syncManager: SyncManager, soupName: String, records: JSONArray, idsToSkip: Set<String>, idField: String): JSONArray {
+        val smartStore = syncManager.smartStore
+        // An override of the hook is the whole policy of the app, applied as before the queue (incoming key only); without
+        // one, dirty rows are also recognized by identity (the row the save replaces)
+        val overridden = hasIdsToSkipOverride()
+        val dirtyRows = if (overridden) emptySet() else dirtyRowIds(syncManager, soupName)
+        val arr = JSONArray()
+        for (i in 0 until records.length()) {
+            val record = records.getJSONObject(i)
+            if (overridden) {
+                val id = JSONObjectHelper.optString(record, idField)
+                if (id == null || id !in idsToSkip) arr.put(record)
+                continue
+            }
+            // The save replaces the row of the soup entry id the record carries: that row's key counts too
+            val rowId = savedRowId(smartStore, soupName, record, idField)
+            if (savedKeys(smartStore, soupName, record, idField).none { it in idsToSkip } && rowId.toString() !in dirtyRows) arr.put(record)
+        }
+        return arr
     }
 
     /**

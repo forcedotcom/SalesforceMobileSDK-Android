@@ -234,7 +234,7 @@ class QueueSyncUpOrgTest : SyncManagerTestCase() {
         assertEquals(bad, second.getString(SyncQueue.RECORD_ID))
         assertEquals(0, second.optInt(SyncQueue.ATTEMPTS, 0))
         assertTrue(second.isNull(SyncQueue.LAST_ERROR))
-        assertEquals("PENDING", second.getString(SyncQueue.STATUS))
+        assertEquals("PARKED", second.getString(SyncQueue.STATUS))
         val badRecord = findRecord(ACCOUNTS, bad)!!
         assertTrue(badRecord.getBoolean(SyncTarget.LOCAL))
         assertTrue(badRecord.has(SyncTarget.LAST_ERROR) && !badRecord.isNull(SyncTarget.LAST_ERROR))
@@ -382,9 +382,10 @@ class QueueSyncUpOrgTest : SyncManagerTestCase() {
 
         assertEquals(SyncState.Status.DONE, sync.status)
         val entries = queueEntries()
-        assertEquals(listOf("CREATE", "CREATE", "CREATE", "UPDATE"), (0 until entries.length()).map { entries.getJSONObject(it).getString(SyncQueue.KIND) })
-        assertEquals(listOf(1, 0, 0, 0), (0 until entries.length()).map { entries.getJSONObject(it).optInt(SyncQueue.ATTEMPTS, 0) })
-        assertEquals(listOf(idB), idsByName("Account", field, value))
+        // B's edit that gives it X is deferred too (it assigns the key of a blocked upsert), like the newer edit after it
+        assertEquals(listOf("CREATE", "CREATE", "UPDATE", "CREATE", "UPDATE"), (0 until entries.length()).map { entries.getJSONObject(it).getString(SyncQueue.KIND) })
+        assertEquals(1, entries.getJSONObject(0).optInt(SyncQueue.ATTEMPTS, 0))
+        assertTrue(idsByName("Account", field, value).isEmpty())
         assertEquals("$prefix-b", serverField("Account", idB, "Name")) // the newer edit of B was not sent
     }
 

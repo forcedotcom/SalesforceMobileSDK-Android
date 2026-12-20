@@ -35,6 +35,8 @@ import com.salesforce.androidsdk.mobilesync.util.ChildrenInfo
 import com.salesforce.androidsdk.mobilesync.util.Constants
 import com.salesforce.androidsdk.mobilesync.util.ParentInfo
 import com.salesforce.androidsdk.mobilesync.util.SOQLBuilder
+import com.salesforce.androidsdk.mobilesync.util.SyncState.MergeMode
+import com.salesforce.androidsdk.smartstore.store.SmartStore
 import com.salesforce.androidsdk.util.JSONObjectHelper
 import org.json.JSONArray
 import org.json.JSONException
@@ -336,6 +338,38 @@ open class ParentChildrenSyncDownTarget(
             idField,
             additionalPredicate
         )
+    }
+
+    /**
+     * With [MergeMode.LEAVE_IF_CHANGED] a tree is also skipped when it contains a child whose own row is dirty, whatever
+     * parent that row points to now (a child moved to another parent and not sent yet would be moved back).
+     * An override of [getIdsToSkip] replaces this check: it is the policy of the app and is used as is.
+     */
+    @Throws(JSONException::class)
+    override fun recordsToSave(syncManager: SyncManager, soupName: String, records: JSONArray): JSONArray {
+        // An override of getIdsToSkip is the policy of the app, used as is (no extra check of the children)
+        if (hasIdsToSkipOverride()) return super.recordsToSave(syncManager, soupName, records)
+        val smartStore = syncManager.smartStore
+        val dirtyChildIds = getIdsWithQuery(
+            syncManager,
+            "SELECT {${childrenInfo.soupName}:${childrenInfo.idFieldName}} FROM {${childrenInfo.soupName}} WHERE {${childrenInfo.soupName}:${SyncTarget.LOCAL}} IN ('true', 1)"
+        )
+        val dirtyChildRows = getIdsWithQuery(
+            syncManager,
+            "SELECT {${childrenInfo.soupName}:${SmartStore.SOUP_ENTRY_ID}} FROM {${childrenInfo.soupName}} WHERE {${childrenInfo.soupName}:${SyncTarget.LOCAL}} IN ('true', 1)"
+        )
+        val toSave = JSONArray()
+        for (i in 0 until records.length()) {
+            val tree = records.getJSONObject(i)
+            val children = tree.optJSONArray(childrenInfo.sobjectTypePlural)
+            val hasDirtyChild = (0 until (children?.length() ?: 0)).any {
+                val child = children!!.getJSONObject(it)
+                savedKeys(smartStore, childrenInfo.soupName, child, childrenInfo.idFieldName).any { key -> key in dirtyChildIds } ||
+                    savedRowId(smartStore, childrenInfo.soupName, child, childrenInfo.idFieldName).toString() in dirtyChildRows
+            }
+            if (!hasDirtyChild) toSave.put(tree)
+        }
+        return super.recordsToSave(syncManager, soupName, toSave)
     }
 
     @Throws(JSONException::class)

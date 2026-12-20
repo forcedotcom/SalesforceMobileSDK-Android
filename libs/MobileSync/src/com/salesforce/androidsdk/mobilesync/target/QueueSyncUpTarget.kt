@@ -28,10 +28,12 @@ package com.salesforce.androidsdk.mobilesync.target
 
 import com.salesforce.androidsdk.mobilesync.manager.SyncManager
 import com.salesforce.androidsdk.mobilesync.util.Constants
+import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
 import com.salesforce.androidsdk.mobilesync.util.SyncQueue
 import com.salesforce.androidsdk.rest.RestRequest
 import com.salesforce.androidsdk.rest.RestResponse
 import com.salesforce.androidsdk.util.JSONObjectHelper
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
@@ -50,15 +52,32 @@ import java.net.URLEncoder
  * - UPDATE: `PATCH /sobjects/<type>/<id>` with the `changes` of the entry
  * - DELETE: `DELETE /sobjects/<type>/<id>`
  *
- * The `fieldlist`, `createFieldlist` and `updateFieldlist` options are ignored, and so is the merge
- * mode (until conflict detection is supported for queue syncs). The replay itself is done by
+ * The `createFieldlist` and `updateFieldlist` options are ignored. `fieldlist` and the merge mode are
+ * read only by the 404-on-update recovery (there is no conflict detection for queue syncs yet). The replay itself is done by
  * [com.salesforce.androidsdk.mobilesync.manager.QueueSyncUpTask].
  *
- * Record-level errors (HTTP 4xx) never fail the sync; transport errors (no response, 5xx,
- * `REQUEST_LIMIT_EXCEEDED`) do.
+ * Error policy: transport errors (no response, 5xx, 401, 408, 429, `REQUEST_LIMIT_EXCEEDED`) fail the
+ * sync and the entry stays at the head of the queue. A permanent (record-level) error, HTTP 4xx or a
+ * local problem with the entry, is handled as per [onPermanentError]: [PermanentErrorPolicy.PARK]
+ * (default) parks the entry and its dependants and goes on, [PermanentErrorPolicy.STOP] fails the sync
+ * at that entry. When [maxAttempts] is positive, an entry whose `attempts` reaches it is parked.
  */
 open class QueueSyncUpTarget : SyncUpTarget {
 
+    /** What to do when the server rejects an entry for its record (permanent error) */
+    enum class PermanentErrorPolicy {
+        /** Park the entry and its dependants (status `PARKED`), and replay the rest of the queue */
+        PARK,
+
+        /** Fail the sync at that entry, which stays `PENDING` at the head of the queue */
+        STOP
+    }
+
+    /** What to do with an entry rejected for its record (default [PermanentErrorPolicy.PARK]) */
+    val onPermanentError: PermanentErrorPolicy
+
+    /** An entry whose `attempts` reaches this value is parked; 0 (default) means never */
+    val maxAttempts: Int
 
     /**
      * Constructs a QueueSyncUpTarget.
@@ -66,13 +85,21 @@ open class QueueSyncUpTarget : SyncUpTarget {
      * @param externalIdFieldName Name of the external id field used to upsert created records, or null to always create
      * @param idFieldName Name of the id field of the records (defaults to `Id`)
      * @param modificationDateFieldName Name of the modification date field of the records
+     * @param onPermanentError What to do with an entry rejected for its record
+     * @param maxAttempts Attempts after which an entry is parked, 0 for never
+     * @throws IllegalArgumentException if [maxAttempts] is negative
      */
     @JvmOverloads
     constructor(
         externalIdFieldName: String? = null,
         idFieldName: String? = null,
-        modificationDateFieldName: String? = null
+        modificationDateFieldName: String? = null,
+        onPermanentError: PermanentErrorPolicy = PermanentErrorPolicy.PARK,
+        maxAttempts: Int = 0
     ) : super(null, null, idFieldName, modificationDateFieldName, externalIdFieldName) {
+        require(maxAttempts >= 0) { "maxAttempts cannot be negative: $maxAttempts" }
+        this.onPermanentError = onPermanentError
+        this.maxAttempts = maxAttempts
         requireIdField()
     }
 
@@ -87,6 +114,30 @@ open class QueueSyncUpTarget : SyncUpTarget {
         // The inherited field lists would restrict the fields sent by the base class: never keep them
         createFieldlist = null
         updateFieldlist = null
+        // Persisted values that are not valid are clamped to the defaults: a sync must stay loadable
+        onPermanentError = when (val policy = target.opt(ON_PERMANENT_ERROR)) {
+            null, JSONObject.NULL -> PermanentErrorPolicy.PARK
+            else -> PermanentErrorPolicy.entries.firstOrNull { it.name == policy } ?: run {
+                MobileSyncLogger.w(TAG, "Invalid $ON_PERMANENT_ERROR in persisted target ($policy), using ${PermanentErrorPolicy.PARK}")
+                PermanentErrorPolicy.PARK
+            }
+        }
+        maxAttempts = when (val max = target.opt(MAX_ATTEMPTS)) {
+            null, JSONObject.NULL -> 0
+            is Number -> {
+                val asLong = max.toLong()
+                if (max.toDouble() == asLong.toDouble() && asLong in 0..Int.MAX_VALUE) {
+                    asLong.toInt()
+                } else {
+                    MobileSyncLogger.w(TAG, "Invalid $MAX_ATTEMPTS in persisted target ($max), using 0")
+                    0
+                }
+            }
+            else -> {
+                MobileSyncLogger.w(TAG, "Invalid $MAX_ATTEMPTS in persisted target ($max), using 0")
+                0
+            }
+        }
         requireIdField()
     }
 
@@ -100,6 +151,8 @@ open class QueueSyncUpTarget : SyncUpTarget {
     override fun asJSON(): JSONObject = super.asJSON().apply {
         remove(CREATE_FIELDLIST)
         remove(UPDATE_FIELDLIST)
+        put(ON_PERMANENT_ERROR, onPermanentError.name)
+        put(MAX_ATTEMPTS, maxAttempts)
     }
 
     /** Outcome of the replay of one queue entry */
@@ -121,6 +174,8 @@ open class QueueSyncUpTarget : SyncUpTarget {
      * @property serverId For a successful CREATE, the id given by the server
      * @property error For a failure, the error body returned by the server
      * @property serverChanged True if the server accepted a write (2xx); false for a DELETE answered 404 or a failure
+     * @property httpStatus HTTP status of a failed request, 0 if not known
+     * @property errorCode `errorCode` of the first error of the answer of a failed request, if any
      * @property accepted True for a failure that happened after the server accepted an upsert (its record could not be identified)
      */
     internal class ReplayResult(
@@ -128,8 +183,14 @@ open class QueueSyncUpTarget : SyncUpTarget {
         val serverId: String? = null,
         val error: String? = null,
         val serverChanged: Boolean = outcome == Outcome.SUCCESS,
+        val httpStatus: Int = 0,
+        val errorCode: String? = null,
         val accepted: Boolean = false
-    )
+    ) {
+        /** True if the server says the record does not exist (anymore): 404 with `NOT_FOUND` or `ENTITY_IS_DELETED` */
+        val isRecordGone: Boolean
+            get() = httpStatus == HttpURLConnection.HTTP_NOT_FOUND && (errorCode == NOT_FOUND || errorCode == ENTITY_IS_DELETED)
+    }
 
     /**
      * Sends the request for one queue entry.
@@ -170,6 +231,24 @@ open class QueueSyncUpTarget : SyncUpTarget {
     }
 
     /**
+     * Re-creates a record the server no longer has (404 on UPDATE under `OVERWRITE`): a plain
+     * `POST /sobjects/<type>` with [body]. The external id field stays in the body (this is not the CREATE
+     * path of an entry, which strips it for an upsert).
+     *
+     * @return The outcome, with the new id for a success; IOException (no response) propagates
+     */
+    @Throws(JSONException::class, IOException::class)
+    internal fun recreate(syncManager: SyncManager, sobjectType: String, body: Map<String, Any>): ReplayResult {
+        lastError = null
+        val response = syncManager.sendSyncWithMobileSyncUserAgent(RestRequest.getRequestForCreate(syncManager.apiVersion, sobjectType, body))
+        if (!response.isSuccess) {
+            lastError = response.asString()
+            return result(response.statusCode)
+        }
+        return serverIdResult(response.asJSONObject().opt(Constants.LID), "re-creating")
+    }
+
+    /**
      * The external id value of a CREATE that is an upsert, null for a plain create. The single validator
      * for request selection, body, 204 lookup, destination lookup, lookup cache and same-value deferral.
      * - nonblank string that is not a local id: the key
@@ -188,9 +267,19 @@ open class QueueSyncUpTarget : SyncUpTarget {
         }
     }
 
+    /**
+     * True if the CREATE must be a plain POST: flagged when its external id held a local id that was replaced, by the
+     * id of the record created (sync up), or by the server id of a record a sync down saved in place of the local one
+     */
+    internal fun isPlainCreate(entry: JSONObject): Boolean {
+        if (entry.optBoolean(SyncQueue.PLAIN_CREATE)) return true
+        val fields = entry.optJSONArray(SyncQueue.LOCAL_ID_FIELDS) ?: return false
+        return externalIdFieldName != null && (0 until fields.length()).any { fields.optString(it) == externalIdFieldName }
+    }
+
     /** [upsertExternalId] of a queue entry: no key if its external id value was flagged as imprecise when written */
     internal fun entryUpsertExternalId(entry: JSONObject): String? =
-        if (isImprecise(entry) || entry.optBoolean(SyncQueue.PLAIN_CREATE)) null else upsertExternalId(entry.optJSONObject(SyncQueue.CHANGES))
+        if (isImprecise(entry) || isPlainCreate(entry)) null else upsertExternalId(entry.optJSONObject(SyncQueue.CHANGES))
 
     /** [unsupportedExternalIdType] of a queue entry, including a value flagged as imprecise when written */
     internal fun entryUnsupportedExternalIdType(entry: JSONObject): String? =
@@ -394,6 +483,7 @@ open class QueueSyncUpTarget : SyncUpTarget {
             return ReplayResult(Outcome.SUCCESS)
         }
         val error = lastError
+        val errorCode = errorCodeOf(error)
         // Only a clear rejection of this record lets the sync go on; auth, timeout, throttling and
         // server errors may hit every entry, so they stop the sync
         val transport = statusCode >= HttpURLConnection.HTTP_INTERNAL_ERROR ||
@@ -401,10 +491,35 @@ open class QueueSyncUpTarget : SyncUpTarget {
             statusCode == HttpURLConnection.HTTP_CLIENT_TIMEOUT ||
             statusCode == HTTP_TOO_MANY_REQUESTS ||
             (statusCode == HttpURLConnection.HTTP_FORBIDDEN && error?.contains(REQUEST_LIMIT_EXCEEDED) == true)
-        return ReplayResult(if (transport) Outcome.TRANSPORT_ERROR else Outcome.RECORD_ERROR, error = error ?: "HTTP $statusCode")
+        return ReplayResult(
+            if (transport) Outcome.TRANSPORT_ERROR else Outcome.RECORD_ERROR,
+            error = error ?: "HTTP $statusCode",
+            httpStatus = statusCode,
+            errorCode = errorCode
+        )
+    }
+
+    /** The `errorCode` of the first error of a REST error body (`[{"errorCode":"...","message":"..."}]`), or null */
+    private fun errorCodeOf(body: String?): String? {
+        if (body.isNullOrBlank()) return null
+        return try {
+            if (body.trimStart().startsWith("[")) {
+                JSONArray(body).optJSONObject(0)?.optString("errorCode")
+            } else {
+                JSONObject(body).optString("errorCode")
+            }?.takeIf { it.isNotEmpty() }
+        } catch (e: JSONException) {
+            null
+        }
     }
 
     companion object {
+        private const val TAG = "QueueSyncUpTarget"
+        const val ON_PERMANENT_ERROR = "onPermanentError"
+        const val MAX_ATTEMPTS = "maxAttempts"
+        private const val NOT_FOUND = "NOT_FOUND"
+        private const val ENTITY_IS_DELETED = "ENTITY_IS_DELETED"
+
         /** Most significant digits a floating-point external id may have to be preserved by the JSON round trip */
         private const val MAX_FLOATING_DIGITS = 15
         private const val HTTP_TOO_MANY_REQUESTS = 429

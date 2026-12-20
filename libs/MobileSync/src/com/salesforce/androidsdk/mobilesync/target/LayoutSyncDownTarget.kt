@@ -42,6 +42,10 @@ import java.io.IOException
  * @author bhariharan
  */
 open class LayoutSyncDownTarget : SyncDownTarget {
+    /** Metadata and layouts are not records of app soups: queued edits are not looked up */
+    override val dropsQueueEntriesOnSave: Boolean
+        get() = false
+
     /**
      * Returns the object API name associated with this target.
      *

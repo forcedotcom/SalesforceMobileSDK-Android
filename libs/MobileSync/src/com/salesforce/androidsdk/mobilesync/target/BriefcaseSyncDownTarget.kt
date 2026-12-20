@@ -32,6 +32,9 @@ import com.salesforce.androidsdk.mobilesync.manager.SyncManager
 import com.salesforce.androidsdk.mobilesync.util.BriefcaseObjectInfo
 import com.salesforce.androidsdk.mobilesync.util.Constants
 import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
+import com.salesforce.androidsdk.mobilesync.util.SyncQueue
+import com.salesforce.androidsdk.mobilesync.util.SyncState.MergeMode
+import com.salesforce.androidsdk.smartstore.store.SmartStore
 import com.salesforce.androidsdk.rest.PrimingRecordsResponse
 import com.salesforce.androidsdk.rest.RestRequest
 import com.salesforce.androidsdk.util.JSONObjectHelper
@@ -159,10 +162,53 @@ open class BriefcaseSyncDownTarget internal constructor(
         return countGhosts
     }
 
+    /**
+     * With [MergeMode.LEAVE_IF_CHANGED] each record is checked against the dirty rows of its own object's soup,
+     * by that object's id field (the same soup and id field the record is saved with). An override of [getIdsToSkip] replaces
+     * that default: it is the policy of the app, applied as before the change queue (the incoming key of the target only).
+     * Either is read again inside the transaction that saves the page.
+     */
+    @Throws(JSONException::class)
+    override fun recordsToSave(syncManager: SyncManager, soupName: String, records: JSONArray): JSONArray {
+        val smartStore = syncManager.smartStore
+        // An override of the hook is the policy of the app, used as is. Without one, the per-object check below
+        // is the precise one for the dirty records (the default hook mixes up the soups)
+        val overridden = hasIdsToSkipOverride()
+        val idsToSkip = if (overridden) idsToSkipOfSync ?: getIdsToSkip(syncManager, soupName) else emptySet()
+        val dirtyBySoup = HashMap<Pair<String, String>, Set<String>>()
+        val dirtyRowsBySoup = HashMap<String, Set<String>>()
+        val toSave = JSONArray()
+        for (i in 0 until records.length()) {
+            val record = records.getJSONObject(i)
+            if (overridden) {
+                val id = JSONObjectHelper.optString(record, idFieldName)
+                if (id == null || id !in idsToSkip) toSave.put(record)
+                continue
+            }
+            val info = getMatchingBriefcaseInfo(record)
+            val ids = info?.let { savedKeys(smartStore, it.soupName, record, it.idFieldName) }.orEmpty()
+            val dirty = info?.let {
+                dirtyBySoup.getOrPut(it.soupName to it.idFieldName) { getDirtyRecordIds(syncManager, it.soupName, it.idFieldName) }
+            }
+            val rowId = info?.let { savedRowId(smartStore, it.soupName, record, it.idFieldName) } ?: -1L
+            val dirtyRows = info?.let { dirtyRowsBySoup.getOrPut(it.soupName) { dirtyRowIds(syncManager, it.soupName) } }
+            if (ids.none { dirty?.contains(it) == true } && dirtyRows?.contains(rowId.toString()) != true) toSave.put(record)
+        }
+        return toSave
+    }
+
     @Throws(JSONException::class)
     override fun getIdsToSkip(syncManager: SyncManager, soupName: String): Set<String> {
+        return dirtyIdsOfAllSoups(syncManager)
+    }
+
+    override fun hasIdsToSkipOverride(): Boolean =
+        javaClass.getMethod("getIdsToSkip", SyncManager::class.java, String::class.java).declaringClass != BriefcaseSyncDownTarget::class.java
+
+    /** Ids of dirty records, aggregated across all the soups */
+    @Throws(JSONException::class)
+    private fun dirtyIdsOfAllSoups(syncManager: SyncManager): Set<String> {
         val dirtyRecordIds: MutableSet<String> = HashSet()
-        // Aggregating ids of dirty records across all the soups
         for (info in infos) {
             dirtyRecordIds.addAll(getDirtyRecordIds(syncManager, info.soupName, info.idFieldName))
         }
@@ -311,18 +357,21 @@ open class BriefcaseSyncDownTarget internal constructor(
         synchronized(smartStore.database) {
             try {
                 smartStore.beginTransaction()
+                // Ids saved per soup: their queued edits are dropped, the server version wins
+                val savedIds = LinkedHashMap<String, MutableList<String>>()
                 for (i in 0 until records.length()) {
                     val record = records.getJSONObject(i)
                     val info = getMatchingBriefcaseInfo(record)
                     if (info != null) {
                         addSyncId(record, syncId)
-                        cleanAndSaveInSmartStore(
+                        cleanAndSaveInSmartStoreStrict(
                             smartStore,
                             info.soupName,
                             record,
-                            info.idFieldName,
-                            false
-                        )
+                            info.idFieldName
+                        )?.let {
+                            savedIds.getOrPut(info.soupName) { mutableListOf() }.add(it)
+                        }
                     } else {
                         // That should never happened
                         MobileSyncLogger.e(
@@ -334,6 +383,7 @@ open class BriefcaseSyncDownTarget internal constructor(
                         )
                     }
                 }
+                for ((soup, ids) in savedIds) SyncQueue.dropEntries(smartStore, soup, ids)
                 smartStore.setTransactionSuccessful()
             } finally {
                 smartStore.endTransaction()

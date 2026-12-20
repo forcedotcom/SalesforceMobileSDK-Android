@@ -66,6 +66,8 @@ object SyncQueue {
 
     /** Set on a CREATE whose external id value was a local id when it was written: it stays a plain create after the id is remapped */
     const val PLAIN_CREATE = "plainCreate"
+    /** `changes` fields of a CREATE whose local id value was replaced by the server id of a record saved by a sync down */
+    internal const val LOCAL_ID_FIELDS = "localIdFields"
 
     /** Set on a CREATE whose upsert the server accepted (204) without the record being identified: a DELETE of the record must not discard it as "never sent" */
     const val ACCEPTED_UNRESOLVED = "acceptedUnresolved"
@@ -236,7 +238,8 @@ object SyncQueue {
     internal fun soupsUsingId(store: SmartStore, soupName: String?, id: String): List<String> {
         val result = LinkedHashSet<String>()
         val sql = "SELECT DISTINCT {$QUEUE_SOUP:$SOUP_NAME} FROM {$QUEUE_SOUP} WHERE {$QUEUE_SOUP:$RECORD_ID} = '${sqlEscape(id)}'"
-        result.addAll(queryAll(store, sql) { row -> row.getString(0) })
+        // A store that never queued anything has no queue soup
+        if (store.hasSoup(QUEUE_SOUP)) result.addAll(queryAll(store, sql) { row -> row.getString(0) })
         for (other in store.allSoupNames) {
             if (other != soupName && other != QUEUE_SOUP && store.hasIndexForPath(other, ID_FIELD) &&
                 store.lookupSoupEntryId(other, ID_FIELD, id) != -1L
@@ -358,22 +361,122 @@ object SyncQueue {
     }
 
     /**
-     * Returns the pending entries that may reference [localId] (as `recordId`, `parentRef` or a
-     * value of `changes`). TODO: include PARKED entries when parking arrives: a parked entry still
-     * holds the local id and must be remapped too. The result can contain entries that do not reference it: callers check.
+     * Returns the entries (any status, a parked entry still holds the id and must be remapped too) that
+     * may reference [id] (as `recordId`, `parentRef` or a value of `changes`). [id] is a local id, or the
+     * old server id of a record that was re-created. The result can contain entries that do not reference
+     * it: callers check.
      */
     @Throws(JSONException::class)
-    internal fun findPendingEntriesReferencing(store: SmartStore, localId: String): List<JSONObject> {
-        val pending = "{$QUEUE_SOUP:$STATUS} = '${Status.PENDING.name}'"
+    internal fun findEntriesReferencing(store: SmartStore, id: String): List<JSONObject> {
         // The raw JSON of an id made of simple characters appears verbatim in the entry, so a LIKE
         // narrows the scan (`_` in the pattern is a wildcard, which can only widen the result)
-        val sql = if (SIMPLE_ID.matches(localId)) {
-            "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} WHERE $pending AND {$QUEUE_SOUP:_soup} LIKE '%$localId%'"
+        val sql = if (SIMPLE_ID.matches(id)) {
+            "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} WHERE {$QUEUE_SOUP:_soup} LIKE '%$id%'"
         } else {
-            "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} WHERE $pending"
+            "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP}"
         }
         return queryAll(store, "$sql ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC") { row ->
             row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) }
+        }
+    }
+
+    /** The record ids of all the queue entries (any soup, any status) */
+    @Throws(JSONException::class)
+    internal fun queuedRecordIds(store: SmartStore): Set<String> {
+        if (!store.hasSoup(QUEUE_SOUP)) return emptySet()
+        return queryAll(store, "SELECT DISTINCT {$QUEUE_SOUP:$RECORD_ID} FROM {$QUEUE_SOUP}") { row -> row.getString(0) }.toSet()
+    }
+
+    /** Returns the entries with status [Status.PARKED], ordered by [SEQUENCE] */
+    @Throws(JSONException::class)
+    internal fun parkedEntries(store: SmartStore): List<JSONObject> {
+        val sql = "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} " +
+            "WHERE {$QUEUE_SOUP:$STATUS} = '${Status.PARKED.name}' ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
+        return queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }
+    }
+
+    /** Returns the [Status.PENDING] entries with a sequence higher than [sequence], ordered by sequence */
+    @Throws(JSONException::class)
+    internal fun pendingEntriesAfter(store: SmartStore, sequence: Long): List<JSONObject> {
+        val sql = "SELECT {$QUEUE_SOUP:_soup} FROM {$QUEUE_SOUP} " +
+            "WHERE {$QUEUE_SOUP:$STATUS} = '${Status.PENDING.name}' AND {$QUEUE_SOUP:$SEQUENCE} > $sequence " +
+            "ORDER BY {$QUEUE_SOUP:$SEQUENCE} ASC"
+        return queryAll(store, sql) { row -> row.get(0).let { if (it is JSONObject) it else JSONObject(it.toString()) } }
+    }
+
+    /**
+     * Sets the status of the entries to [Status.PARKED] (status only: `lastError` and `attempts` are left
+     * as they are), in one transaction. Not public API: the inspection API of a later story builds on it.
+     */
+    @Throws(JSONException::class)
+    internal fun park(store: SmartStore, entryIds: Collection<Long>) = setStatus(store, entryIds, Status.PARKED)
+
+    /** Puts the entries back to [Status.PENDING] (they are replayed in `sequence` order by the next run) */
+    @Throws(JSONException::class)
+    internal fun unpark(store: SmartStore, entryIds: Collection<Long>) = setStatus(store, entryIds, Status.PENDING)
+
+    private fun setStatus(store: SmartStore, entryIds: Collection<Long>, status: Status) {
+        inTransaction(store, QUEUE_SOUP) {
+            for (entryId in entryIds) {
+                val entry = readEntry(store, entryId) ?: continue
+                entry.put(STATUS, status.name)
+                store.update(QUEUE_SOUP, entry, entryId, false)
+                    ?: throw MobileSyncException("Failed to update entry $entryId of $QUEUE_SOUP")
+            }
+        }
+    }
+
+    /** Number of ids per query of [dropEntries] */
+    private const val DROP_CHUNK_SIZE = 500
+
+    /**
+     * Removes every entry (any status) of the records [ids] of soup [soupName], matched on soup name and
+     * `recordId`. Called by the sync-down save paths for the ids they saved: the server version wins over
+     * the queued edits. A CREATE entry keeps its local id until it succeeds, so it is matched only when a save passes that
+     * local id (a sync down that replaces a locally created row found by another key, see [remapReferences]).
+     *
+     * Does nothing if the store has no queue soup. Meant to run inside the transaction of the save (a
+     * nested transaction when called alone): the caller holds `synchronized(store.database)`.
+     *
+     * @param store The store holding the queue soup and the record soups
+     * @param soupName Record soup of the saved records
+     * @param ids Ids of the saved records
+     */
+    @Throws(JSONException::class)
+    internal fun dropEntries(store: SmartStore, soupName: String, ids: Collection<String>) {
+        if (ids.isEmpty() || !store.hasSoup(QUEUE_SOUP)) return
+        for (chunk in ids.toSet().chunked(DROP_CHUNK_SIZE)) {
+            val inList = chunk.joinToString(",") { "'${sqlEscape(it)}'" }
+            val sql = "SELECT {$QUEUE_SOUP:${SmartStore.SOUP_ENTRY_ID}} FROM {$QUEUE_SOUP} " +
+                "WHERE {$QUEUE_SOUP:$SOUP_NAME} = '${sqlEscape(soupName)}' AND {$QUEUE_SOUP:$RECORD_ID} IN ($inList)"
+            for (entryId in queryAll(store, sql) { row -> row.getLong(0) }) {
+                store.delete(QUEUE_SOUP, arrayOf(entryId), false)
+            }
+        }
+    }
+
+    /**
+     * A sync down replaced the row of the local record [localId] (a created record, found by another key) by the
+     * server record [serverId]; its own entries are dropped ([dropEntries]), the others that reference it
+     * (`parentRef`, `changes` values, entries of other soups) are pointed to [serverId], as the success of its CREATE would.
+     */
+    @Throws(JSONException::class)
+    internal fun remapReferences(store: SmartStore, soupName: String, localId: String, serverId: String) {
+        if (!store.hasSoup(QUEUE_SOUP)) return
+        for (entry in findEntriesReferencing(store, localId)) {
+            if (entry.opt(SOUP_NAME) == soupName && entry.opt(RECORD_ID) == localId) continue
+            val replacedFields = if (entry.optString(KIND) == Kind.CREATE.name) {
+                entry.optJSONObject(CHANGES)?.keys()?.asSequence()?.filter { entry.optJSONObject(CHANGES)?.opt(it) == localId }?.toList().orEmpty()
+            } else emptyList()
+            if (replaceId(entry, soupName, localId, serverId)) {
+                // A local id in the external id field means a plain create: it must not become an upsert on the server id
+                if (replacedFields.isNotEmpty()) {
+                    val fields = entry.optJSONArray(LOCAL_ID_FIELDS) ?: org.json.JSONArray().also { entry.put(LOCAL_ID_FIELDS, it) }
+                    replacedFields.forEach { fields.put(it) }
+                }
+                store.update(QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID), false)
+                    ?: throw SmartStore.SmartStoreException("Failed to update entry of $QUEUE_SOUP")
+            }
         }
     }
 
@@ -382,10 +485,13 @@ object SyncQueue {
      * [soupName], the soup of the record that was created), `parentRef`, and the top-level string
      * values of `changes` that are exactly [localId] (these are references to a record of any soup).
      *
+     * [keepField] names a `changes` field that is left as it is, whatever its value (the external id field of a CREATE
+     * when [localId] is the old server id of a re-created record: the upsert stays on the original value).
+     *
      * @return true if the entry was modified
      */
     @Throws(JSONException::class)
-    internal fun replaceId(entry: JSONObject, soupName: String, localId: String, serverId: String): Boolean {
+    internal fun replaceId(entry: JSONObject, soupName: String, localId: String, serverId: String, keepField: String? = null): Boolean {
         var modified = false
         val fields = if (entry.opt(SOUP_NAME) == soupName) listOf(RECORD_ID, PARENT_REF) else listOf(PARENT_REF)
         for (field in fields) {
@@ -397,7 +503,7 @@ object SyncQueue {
         val changes = entry.optJSONObject(CHANGES)
         if (changes != null) {
             for (key in changes.keys().asSequence().toList()) {
-                if (changes.opt(key) == localId) {
+                if (key != keepField && changes.opt(key) == localId) {
                     changes.put(key, serverId)
                     modified = true
                 }
