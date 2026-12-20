@@ -27,6 +27,7 @@
 package com.salesforce.androidsdk.mobilesync.manager
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.salesforce.androidsdk.accounts.UserAccount
 import com.salesforce.androidsdk.mobilesync.app.MobileSyncSDKManager
 import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget
 import com.salesforce.androidsdk.mobilesync.target.SyncTarget
@@ -2577,9 +2578,9 @@ class QueueSyncUpTaskTest {
     @Test
     fun test_givenTwoSyncManagersOnTheSameStore_whenFirstIsPaused_thenSecondWaitsForTheWholeRun() {
         for (i in 1..4) manager.createLocal(ACCOUNTS, account("local_$i"))
-        val constructor = SyncManager::class.java.getDeclaredConstructor(SmartStore::class.java, RestClient::class.java)
+        val constructor = SyncManager::class.java.getDeclaredConstructor(SmartStore::class.java, RestClient::class.java, UserAccount::class.java)
         constructor.isAccessible = true
-        val other = constructor.newInstance(store, client)
+        val other = constructor.newInstance(store, client, null)
         val firstPaused = java.util.concurrent.CountDownLatch(1)
         val secondStarted = java.util.concurrent.CountDownLatch(1)
         val threadsOfRequests = java.util.concurrent.ConcurrentLinkedQueue<Long>()
@@ -2613,9 +2614,9 @@ class QueueSyncUpTaskTest {
     @Test
     fun test_givenTwoSyncManagersOnTheSameStore_whenBothReplay_thenEachEntryIsSentOnce() {
         for (i in 1..4) manager.createLocal(ACCOUNTS, account("local_$i"))
-        val constructor = SyncManager::class.java.getDeclaredConstructor(SmartStore::class.java, RestClient::class.java)
+        val constructor = SyncManager::class.java.getDeclaredConstructor(SmartStore::class.java, RestClient::class.java, UserAccount::class.java)
         constructor.isAccessible = true
-        val other = constructor.newInstance(store, client)
+        val other = constructor.newInstance(store, client, null)
         manager.restClient = client
         // Slow requests make the two replays overlap if nothing serializes them
         client.onRequest = { Thread.sleep(100) }

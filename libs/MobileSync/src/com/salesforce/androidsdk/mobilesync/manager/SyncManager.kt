@@ -377,7 +377,6 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
             )
 
             syncUp -> if (sync.target is QueueSyncUpTarget) {
-                registerSyncQueueFeature()
                 QueueSyncUpTask(this, sync, callback)
             } else if (sync.target is AdvancedSyncUpTarget) {
                 AdvancedSyncUpTask(this, sync, callback)
@@ -705,8 +704,7 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      */
     @Throws(MobileSyncException::class)
     fun createLocal(soupName: String, record: JSONObject): JSONObject {
-        registerSyncQueueFeature()
-        return SyncQueue.createLocal(smartStore, soupName, record)
+        return SyncQueue.createLocal(smartStore, soupName, record, ::registerSyncQueueFeature)
     }
 
     /**
@@ -732,8 +730,7 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      */
     @Throws(MobileSyncException::class)
     fun updateLocal(soupName: String, id: String, changes: JSONObject): JSONObject {
-        registerSyncQueueFeature()
-        return SyncQueue.updateLocal(smartStore, soupName, id, changes)
+        return SyncQueue.updateLocal(smartStore, soupName, id, changes, ::registerSyncQueueFeature)
     }
 
     /**
@@ -754,13 +751,22 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      */
     @Throws(MobileSyncException::class)
     fun deleteLocal(soupName: String, id: String): JSONObject {
-        registerSyncQueueFeature()
-        return SyncQueue.deleteLocal(smartStore, soupName, id)
+        return SyncQueue.deleteLocal(smartStore, soupName, id, ::registerSyncQueueFeature)
     }
 
-    /** Reports the use of the sync-up queue (local write API or a queue sync up) in the user agent of this user */
-    private fun registerSyncQueueFeature() {
-        SalesforceSDKManager.getInstance().registerUsedAppFeature(Features.FEATURE_SYNC_QUEUE, user)
+    /**
+     * Reports the use of the sync-up queue in the user agent: called by the local write API once the
+     * soup checks passed (before the write), and by a queue replay when it starts (after its stop check).
+     *
+     * The feature is registered for the user of this manager (the account it was created for, else the
+     * current user), else globally. The account is looked up again here: the one given to the manager
+     * is a snapshot, and saving it back would overwrite tokens refreshed since.
+     */
+    internal fun registerSyncQueueFeature() {
+        val sdkManager = SalesforceSDKManager.getInstance()
+        val owner = user ?: sdkManager.userAccountManager.cachedCurrentUser
+        val current = owner?.let { sdkManager.userAccountManager.getUserFromOrgAndUserId(it.orgId, it.userId) }
+        sdkManager.registerUsedAppFeature(Features.FEATURE_SYNC_QUEUE, current)
     }
 
     /**

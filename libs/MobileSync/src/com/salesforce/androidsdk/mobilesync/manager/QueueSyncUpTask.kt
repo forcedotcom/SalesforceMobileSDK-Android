@@ -122,6 +122,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
     @Throws(Exception::class)
     override fun runSync() {
+        // Reached after the stop check of SyncTask.run: a replay stopped before it starts does not report the queue as used
+        syncManager.registerSyncQueueFeature()
         // One queue replay at a time per store, for the whole run (done, failed or stopped): a queue
         // sync of another sync manager on the same store waits here, then reads the fresh queue state
         lockFor(store).withLock { replayQueue(sync.target as QueueSyncUpTarget) }

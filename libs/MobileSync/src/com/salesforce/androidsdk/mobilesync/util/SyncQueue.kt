@@ -170,12 +170,19 @@ object SyncQueue {
     }
 
     // region Local write API (called by SyncManager)
+    // onSoupChecked runs once the soup checks passed, before anything else is validated or written
 
     /** Generates the local ids of records created without an id (replaceable by tests to force collisions) */
     internal var localIdGenerator: () -> String = { SyncTarget.createLocalId() }
 
-    internal fun createLocal(store: SmartStore, soupName: String, record: JSONObject): JSONObject {
+    internal fun createLocal(
+        store: SmartStore,
+        soupName: String,
+        record: JSONObject,
+        onSoupChecked: () -> Unit = {},
+    ): JSONObject {
         checkRecordSoup(store, soupName)
+        onSoupChecked()
         // Checked on the caller's values: the copy below goes through JSON text and loses them
         val imprecise = impreciseFields(record)
         val copy = deepCopy(record, "Record")
@@ -250,8 +257,15 @@ object SyncQueue {
         return result.toList()
     }
 
-    internal fun updateLocal(store: SmartStore, soupName: String, id: String, changes: JSONObject): JSONObject {
+    internal fun updateLocal(
+        store: SmartStore,
+        soupName: String,
+        id: String,
+        changes: JSONObject,
+        onSoupChecked: () -> Unit = {},
+    ): JSONObject {
         checkRecordSoup(store, soupName)
+        onSoupChecked()
         val imprecise = impreciseFields(changes)
         val changesCopy = deepCopy(changes, "Changes")
         if (changesCopy.length() == 0) {
@@ -276,8 +290,9 @@ object SyncQueue {
         }
     }
 
-    internal fun deleteLocal(store: SmartStore, soupName: String, id: String): JSONObject {
+    internal fun deleteLocal(store: SmartStore, soupName: String, id: String, onSoupChecked: () -> Unit = {}): JSONObject {
         checkRecordSoup(store, soupName)
+        onSoupChecked()
         return inTransaction(store, soupName) {
             val (entryId, record) = findRecord(store, soupName, id)
             record.put(SyncTarget.LOCAL, true)
