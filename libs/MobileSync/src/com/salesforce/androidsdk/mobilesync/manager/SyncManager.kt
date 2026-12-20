@@ -758,14 +758,13 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      * Reports the use of the sync-up queue in the user agent: called by the local write API once the
      * soup checks passed (before the write), and by a queue replay when it starts (after its stop check).
      *
-     * The feature is registered for the user of this manager (the account it was created for, else the
-     * current user), else globally. The account is looked up again here: the one given to the manager
-     * is a snapshot, and saving it back would overwrite tokens refreshed since.
+     * The feature is registered for the user this manager was created for, else globally. The account
+     * is looked up again here: the one given to the manager is a snapshot, and saving it back would
+     * overwrite tokens refreshed since. If the account is gone, it is registered globally.
      */
     internal fun registerSyncQueueFeature() {
         val sdkManager = SalesforceSDKManager.getInstance()
-        val owner = user ?: sdkManager.userAccountManager.cachedCurrentUser
-        val current = owner?.let { sdkManager.userAccountManager.getUserFromOrgAndUserId(it.orgId, it.userId) }
+        val current = user?.let { sdkManager.userAccountManager.getUserFromOrgAndUserId(it.orgId, it.userId) }
         sdkManager.registerUsedAppFeature(Features.FEATURE_SYNC_QUEUE, current)
     }
 

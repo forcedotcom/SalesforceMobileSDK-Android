@@ -55,7 +55,7 @@ import org.junit.runner.RunWith
 
 /**
  * Tests of the app feature code reported when the app uses the sync-up change queue: it is registered
- * for the user of the sync manager (else the current user, else globally), never by a flag-based sync up.
+ * for the user of the sync manager (else globally), never by a flag-based sync up.
  */
 @RunWith(AndroidJUnit4::class)
 class SyncQueueFeatureTest {
@@ -163,15 +163,6 @@ class SyncQueueFeatureTest {
     // endregion
 
     // region Users
-
-    @Test
-    fun test_givenCurrentUserAndNoUserForTheManager_whenQueueIsUsed_thenCurrentUserIsMarkedNotGlobal() {
-        createUsers()
-        newManager(null).createLocal(SOUP, account("local_1"))
-        assertTrue(isUserRegistered(userB))
-        assertFalse(isUserRegistered(userA))
-        assertFalse(isGlobalRegistered())
-    }
 
     @Test
     fun test_givenTwoAccounts_whenQueueIsUsed_thenOnlyTheManagersUserIsMarked() {
