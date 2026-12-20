@@ -35,4 +35,5 @@ object Features {
     const val FEATURE_RELATED_RECORDS = "RR"
     const val FEATURE_BRIEFCASE = "BC"
     const val FEATURE_MOBILE_SYNC = "SY"
+    const val FEATURE_SYNC_QUEUE = "SQ"
 }

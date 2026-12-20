@@ -67,7 +67,7 @@ import kotlin.math.max
 /**
  * Sync Manager
  */
-class SyncManager private constructor(smartStore: SmartStore, restClient: RestClient?) {
+class SyncManager private constructor(smartStore: SmartStore, restClient: RestClient?, private val user: UserAccount?) {
     // Keeping track of active syncs (could be waiting for thread or running on a thread)
     private val activeSyncs: MutableMap<Long?, SyncTask> = HashMap()
 
@@ -377,6 +377,7 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
             )
 
             syncUp -> if (sync.target is QueueSyncUpTarget) {
+                registerSyncQueueFeature()
                 QueueSyncUpTask(this, sync, callback)
             } else if (sync.target is AdvancedSyncUpTarget) {
                 AdvancedSyncUpTask(this, sync, callback)
@@ -703,8 +704,10 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      * a write fails. Nothing is written in that case.
      */
     @Throws(MobileSyncException::class)
-    fun createLocal(soupName: String, record: JSONObject): JSONObject =
-        SyncQueue.createLocal(smartStore, soupName, record)
+    fun createLocal(soupName: String, record: JSONObject): JSONObject {
+        registerSyncQueueFeature()
+        return SyncQueue.createLocal(smartStore, soupName, record)
+    }
 
     /**
      * Merges changes into a record of a soup, locally, and appends an UPDATE entry holding only
@@ -728,8 +731,10 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      * Nothing is written in that case.
      */
     @Throws(MobileSyncException::class)
-    fun updateLocal(soupName: String, id: String, changes: JSONObject): JSONObject =
-        SyncQueue.updateLocal(smartStore, soupName, id, changes)
+    fun updateLocal(soupName: String, id: String, changes: JSONObject): JSONObject {
+        registerSyncQueueFeature()
+        return SyncQueue.updateLocal(smartStore, soupName, id, changes)
+    }
 
     /**
      * Flags a record of a soup as deleted, locally (the record stays in its soup), and appends a
@@ -748,8 +753,15 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      * missing or already flagged deleted, or a write fails. Nothing is written in that case.
      */
     @Throws(MobileSyncException::class)
-    fun deleteLocal(soupName: String, id: String): JSONObject =
-        SyncQueue.deleteLocal(smartStore, soupName, id)
+    fun deleteLocal(soupName: String, id: String): JSONObject {
+        registerSyncQueueFeature()
+        return SyncQueue.deleteLocal(smartStore, soupName, id)
+    }
+
+    /** Reports the use of the sync-up queue (local write API or a queue sync up) in the user agent of this user */
+    private fun registerSyncQueueFeature() {
+        SalesforceSDKManager.getInstance().registerUsedAppFeature(Features.FEATURE_SYNC_QUEUE, user)
+    }
 
     /**
      * Exception thrown by mobile sync manager
@@ -912,7 +924,7 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
                     ClientManager(SalesforceSDKManager.getInstance().appContext, user)
                         .peekRestClient()
                 }
-                instance = SyncManager(store, restClient)
+                instance = SyncManager(store, restClient, user)
                 instance.also { INSTANCES[uniqueId] = it }
             }
             SalesforceSDKManager.getInstance().registerUsedAppFeature(Features.FEATURE_MOBILE_SYNC, user)
