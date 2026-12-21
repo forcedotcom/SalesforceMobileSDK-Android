@@ -1702,7 +1702,8 @@ open class SalesforceSDKManager protected constructor(
     private fun persistUserFeatureFlags(user: UserAccount, flags: Set<String>) {
         user.featureFlags = HashSet(flags)
         val account = userAccountManager.buildAccount(user) ?: return
-        userAccountManager.updateAccount(account, user)
+        // Only the flags are written: updateAccount would restore the tokens of this (possibly stale) snapshot
+        userAccountManager.updateFeatureFlags(account, flags)
     }
 
     /** Hydrates per-user features from persisted accounts at startup */

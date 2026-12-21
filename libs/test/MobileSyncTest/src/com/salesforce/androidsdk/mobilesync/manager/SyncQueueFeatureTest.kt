@@ -195,6 +195,34 @@ class SyncQueueFeatureTest {
     }
 
     @Test
+    fun test_givenTokensRotatedAfterTheAccountLookup_whenFlagIsRegistered_thenRotatedTokensArePreserved() {
+        createUsers()
+        // Snapshot taken, then a token refresh lands before the flag is persisted
+        val snapshot = sdk.userAccountManager.getUserFromOrgAndUserId(userA.orgId, userA.userId)!!
+        val rotated = UserAccountBuilder.getInstance().populateFromUserAccount(userA)
+            .authToken("rotated_auth_token").refreshToken("rotated_refresh_token").build()
+        sdk.userAccountManager.updateAccount(sdk.userAccountManager.buildAccount(userA), rotated)
+
+        sdk.registerUsedAppFeature(Features.FEATURE_SYNC_QUEUE, snapshot)
+
+        val stored = sdk.userAccountManager.getUserFromOrgAndUserId(userA.orgId, userA.userId)!!
+        assertEquals("rotated_auth_token", stored.authToken)
+        assertEquals("rotated_refresh_token", stored.refreshToken)
+        assertTrue(stored.featureFlags.contains(Features.FEATURE_SYNC_QUEUE))
+    }
+
+    @Test
+    fun test_givenFlagPersisted_whenUnregistered_thenItIsClearedInTheStoredAccount() {
+        createUsers()
+        sdk.registerUsedAppFeature(Features.FEATURE_SYNC_QUEUE, userA)
+        assertTrue(isUserRegistered(userA))
+        sdk.unregisterUsedAppFeature(Features.FEATURE_SYNC_QUEUE, userA)
+        val stored = sdk.userAccountManager.getUserFromOrgAndUserId(userA.orgId, userA.userId)!!
+        assertFalse(stored.featureFlags.contains(Features.FEATURE_SYNC_QUEUE))
+        assertEquals("refresh_userA", stored.refreshToken)
+    }
+
+    @Test
     fun test_givenManagersUserIsGone_whenQueueIsUsed_thenFeatureIsRegisteredGlobally() {
         createUsers()
         val manager = newManager(userA)
