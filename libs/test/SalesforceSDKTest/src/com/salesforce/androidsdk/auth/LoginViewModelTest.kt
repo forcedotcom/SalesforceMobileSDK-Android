@@ -33,6 +33,11 @@ import androidx.lifecycle.Observer
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.salesforce.androidsdk.R.string.oauth_display_type
+import com.salesforce.androidsdk.app.Features.FEATURE_AUTH_TYPE_NATIVE
+import com.salesforce.androidsdk.app.Features.FEATURE_AUTH_TYPE_USER_AGENT_HYBRID
+import com.salesforce.androidsdk.app.Features.FEATURE_AUTH_TYPE_USER_AGENT_NON_HYBRID
+import com.salesforce.androidsdk.app.Features.FEATURE_AUTH_TYPE_WEB_SERVER_HYBRID
+import com.salesforce.androidsdk.app.Features.FEATURE_AUTH_TYPE_WEB_SERVER_NON_HYBRID
 import com.salesforce.androidsdk.app.SalesforceSDKManager
 import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager
 import com.salesforce.androidsdk.config.BootConfig
@@ -1674,6 +1679,85 @@ class LoginViewModelTest {
     }
 
     /**
+     * Verifies replacement OAuth URL observers see authentication-type
+     * telemetry for the replacement's captured flow, including Login Options
+     * changes between User-Agent Flow and Web Server Flow.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    @Suppress("DEPRECATION") // Exercises the independent Login Options flag.
+    fun test_givenLoginOptionsFlowChange_whenUrlIsPublished_thenAuthTypeTelemetryMatchesUrl() = runBlocking {
+        val manager = SalesforceSDKManager.getInstance()
+        val previousFlow = manager.useWebServerAuthentication
+        val previousHybrid = manager.useHybridAuthentication
+        val previousGate = manager.appAttestationEnabled
+        val markers = listOf(FEATURE_AUTH_TYPE_NATIVE,
+            FEATURE_AUTH_TYPE_USER_AGENT_HYBRID, FEATURE_AUTH_TYPE_USER_AGENT_NON_HYBRID,
+            FEATURE_AUTH_TYPE_WEB_SERVER_HYBRID, FEATURE_AUTH_TYPE_WEB_SERVER_NON_HYBRID)
+        val previousMarkers = markers.associateWith(manager::isGlobalFeatureRegistered)
+        try {
+            manager.appAttestationEnabled = false
+            for (hybrid in listOf(false, true)) {
+                for (initialFlow in listOf(false, true)) {
+                    manager.useHybridAuthentication = hybrid
+                    manager.useWebServerAuthentication = initialFlow
+                    val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+                    lateinit var activity: LoginActivity
+                    InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                        activity = object : LoginActivity() {
+                            /**
+                             * The controlled OAuth URL generation model.
+                             *
+                             * This is for test purposes only and not intended
+                             * for production use.
+                             */
+                            override val viewModel = model
+                        }
+                    }
+                    model.generateAuthorizationUrl("https://telemetry.example", manager, Unconfined)
+                    activity.registerAuthTypeFeatureGlobal()
+                    val oldMarker = if (initialFlow) {
+                        if (hybrid) FEATURE_AUTH_TYPE_WEB_SERVER_HYBRID else FEATURE_AUTH_TYPE_WEB_SERVER_NON_HYBRID
+                    } else if (hybrid) FEATURE_AUTH_TYPE_USER_AGENT_HYBRID else FEATURE_AUTH_TYPE_USER_AGENT_NON_HYBRID
+                    val newMarker = if (initialFlow) {
+                        if (hybrid) FEATURE_AUTH_TYPE_USER_AGENT_HYBRID else FEATURE_AUTH_TYPE_USER_AGENT_NON_HYBRID
+                    } else if (hybrid) FEATURE_AUTH_TYPE_WEB_SERVER_HYBRID else FEATURE_AUTH_TYPE_WEB_SERVER_NON_HYBRID
+                    val originalUrl = model.browserCustomTabUrl.value
+                    model.onWebViewUrlReady = activity::registerAuthTypeFeatureGlobal
+                    manager.useWebServerAuthentication = !initialFlow
+                    activity.registerAuthTypeFeatureGlobal()
+                    assertTrue(manager.isGlobalFeatureRegistered(oldMarker))
+                    var observedReplacement = false
+                    val observer = Observer<String> { url ->
+                        if (url != originalUrl) {
+                            observedReplacement = true
+                            assertTrue("Replacement URL must publish its auth-type marker",
+                                manager.isGlobalFeatureRegistered(newMarker))
+                            assertFalse(manager.isGlobalFeatureRegistered(oldMarker))
+                        }
+                    }
+                    model.browserCustomTabUrl.observeForever(observer)
+                    try {
+                        model.generateAuthorizationUrl("https://telemetry.example", manager, Unconfined)
+                        assertTrue(observedReplacement)
+                    } finally {
+                        model.browserCustomTabUrl.removeObserver(observer)
+                    }
+                }
+            }
+        } finally {
+            manager.useWebServerAuthentication = previousFlow
+            manager.useHybridAuthentication = previousHybrid
+            manager.appAttestationEnabled = previousGate
+            previousMarkers.forEach { (marker, registered) ->
+                if (registered) manager.registerUsedAppFeature(marker)
+                else manager.unregisterUsedAppFeature(marker)
+            }
+        }
+    }
+
+    /**
      * Verifies a custom tab selected at URL publication retains Web Server Flow
      * for redirect routing when browser login changes during URL generation.
      *
@@ -1696,6 +1780,8 @@ class LoginViewModelTest {
         val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
         model.generateAuthorizationUrl("https://original.example", manager, Unconfined)
         assertFalse(model.useWebServerFlow(manager))
+        var webViewReady = false
+        model.onWebViewUrlReady = { webViewReady = true }
         var launchedUrl: String? = null
         model.onBrowserCustomTabReady = { launchedUrl = it }
         val background = StandardTestDispatcher(TestCoroutineScheduler())
@@ -1710,6 +1796,7 @@ class LoginViewModelTest {
             assertTrue(generation.isCompleted)
             assertFalse(generation.isCancelled)
             assertEquals(ABOUT_BLANK, model.loginUrl.value)
+            assertFalse(webViewReady)
             assertEquals("replacement.example", launchedUrl?.toUri()?.host)
             assertEquals("code", launchedUrl?.toUri()?.getQueryParameter("response_type"))
             assertTrue(model.useWebServerFlow(manager))

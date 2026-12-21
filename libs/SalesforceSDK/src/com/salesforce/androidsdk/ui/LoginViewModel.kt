@@ -166,6 +166,12 @@ open class LoginViewModel(
     /** Callback invoked when [browserCustomTabUrl] is ready and should be launched in a browser custom tab. Set by the Activity. */
     internal var onBrowserCustomTabReady: ((String) -> Unit)? = null
 
+    /**
+     * The callback notified when a WebView OAuth authorization URL's matching
+     * token-exchange state is set, before URL observers are notified.
+     */
+    internal var onWebViewUrlReady: (() -> Unit)? = null
+
     var showServerPicker = mutableStateOf(false)
     var loading = mutableStateOf(false)
 
@@ -753,6 +759,7 @@ open class LoginViewModel(
         codeVerifier = urls.codeVerifier
         appAttestationTransaction = urls.attestationTransaction
         authorizationUsesWebServerFlow = launchingCustomTab || urls.usesWebServerFlow
+        if (!launchingCustomTab) onWebViewUrlReady?.invoke()
         browserCustomTabUrl.value = urls.browserTabUrl
 
         // When a Custom Tab is the login surface the WebView is never used for login, so keep it blank.
