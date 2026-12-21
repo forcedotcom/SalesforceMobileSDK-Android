@@ -1087,7 +1087,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val refersToServerRecord = refersToServerId(entry)
         if (!addressesServerRecord && !refersToServerRecord) return
         val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
-        for ((entryId, snapshot) in deferredUpserts) {
+        // A snapshot: a lookup below may find that the app discarded a source, which removes it from the list
+        for ((entryId, snapshot) in deferredUpserts.toList()) {
             if (entryId in staleUpserts && (refersToServerRecord || snapshot.optString(SyncQueue.SOBJECT_TYPE) == sobjectType)) {
                 staleUpserts.remove(entryId)
                 // The snapshot taken when the upsert was deferred may predate a remap of its references: use the current row

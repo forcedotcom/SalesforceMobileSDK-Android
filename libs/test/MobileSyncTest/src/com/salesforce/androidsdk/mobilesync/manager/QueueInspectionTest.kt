@@ -647,6 +647,44 @@ class QueueInspectionTest {
     }
 
     @Test
+    fun test_givenParkedUpsertDiscardedDuringStaleDestinationRefresh_thenSyncDoneAndLaterUpdateSent() {
+        insertCleanRecord(ACCOUNTS, "001R")
+        insertCleanRecord(ACCOUNTS, "001W")
+        insertCleanRecord(ACCOUNTS, "001X")
+        manager.updateLocal(ACCOUNTS, "001R", JSONObject().put("Name", "r")) // R, rejected: parks what depends on it
+        for (name in listOf("a", "b", "c")) { // three upserts with different external ids, parked as dependants of R
+            manager.createLocal(ACCOUNTS, account("local_$name").put("ExtId__c", "ext-$name").put("Description", "001R"))
+        }
+        manager.updateLocal(ACCOUNTS, "001W", JSONObject().put("Name", "u1")) // unrelated: its success makes the destinations stale
+        manager.updateLocal(ACCOUNTS, "001X", JSONObject().put("Name", "u2")) // the refresh before this one finds A gone
+        var updated = false
+        var discarded = false
+        client.responder = {
+            if (it.method == RestRequest.RestMethod.GET) {
+                if (updated && !discarded) {
+                    discarded = true
+                    // The app discards a parked upsert while the destinations are refreshed
+                    val a = manager.listParkedEntries().first { e -> e.getString(SyncQueue.RECORD_ID) == "local_a" }
+                    manager.discardParkedEntries(listOf(a.getLong(SyncQueue.SEQUENCE)))
+                }
+                Reply(404, """[{"errorCode":"NOT_FOUND","message":"none"}]""")
+            } else if (it.path.endsWith("001R")) {
+                Reply(400, REJECTED)
+            } else {
+                if (it.path.endsWith("001W")) updated = true
+                null
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertTrue(discarded)
+        assertEquals(listOf("PATCH Account/001R", "PATCH Account/001W", "PATCH Account/001X"), client.requestLines().filter { !it.startsWith("GET") })
+        assertEquals(listOf("001R", "local_b", "local_c"), queueEntries().let { q -> (0 until q.length()).map { i -> q.getJSONObject(i).getString(SyncQueue.RECORD_ID) } })
+    }
+
+    @Test
     fun test_givenBlockersAndPendingDependantDiscardedDuringStartupLookup_thenDependantNotSent() {
         insertCleanRecord(ACCOUNTS, "001R")
         manager.createLocal(ACCOUNTS, account("local_a").put("ExtId__c", "ext-a")) // A (upsert)
