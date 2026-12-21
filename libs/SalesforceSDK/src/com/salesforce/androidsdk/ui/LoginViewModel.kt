@@ -758,7 +758,12 @@ open class LoginViewModel(
                 SalesforceSDKManager.getInstance(),
                 credentialsIdentifier,
             )
-            onAuthFlowComplete(tokenResponse, onAuthFlowError, onAuthFlowSuccess, tokenMigration, server, credentialsIdentifier, oAuthConfigOverride = effectiveConfig, onAuthFlowFinished)
+            // Pass the ORIGINAL oAuthConfigOverride (not effectiveConfig) so the WebView path
+            // (oAuthConfigOverride == null) keeps using the consumerKey ViewModel property,
+            // which honours the deprecated clientId override. The browser path supplies a non-null
+            // oAuthConfigOverride and always wins. Using effectiveConfig would cause the WebView
+            // path to bypass the clientId getter because effectiveConfig is never null.
+            onAuthFlowComplete(tokenResponse, onAuthFlowError, onAuthFlowSuccess, tokenMigration, server, credentialsIdentifier, oAuthConfigOverride = oAuthConfigOverride, onAuthFlowFinished)
         }.onFailure { throwable ->
             e(TAG, "Exception occurred while making token request", throwable)
             onAuthFlowError("Token Request Error", throwable.message, throwable)

@@ -1101,20 +1101,26 @@ open class LoginActivity : FragmentActivity() {
         url: String,
         launcher: androidx.activity.result.ActivityResultLauncher<Intent>,
         isAdminLogin: Boolean,
-        // The following four parameters are null for the normal path (ViewModel is read inside
-        // the function body). The biometric-deferral path supplies explicit snapshot values
-        // captured at URL-generation time so the launch uses the same context as the
-        // authorization code — not whatever server or verifier the ViewModel holds when
-        // the prompt is eventually dismissed.
-        oAuthConfigOverride: com.salesforce.androidsdk.config.OAuthConfig? = null,
-        codeVerifierOverride: String? = null,
-        loginServerUrlOverride: String? = null,
-        pendingCredentialsIdOverride: String? = null,
+        /**
+         * When non-null, all four attempt-context values come from this snapshot.
+         * null = normal path: each value is read from the ViewModel at call time.
+         *
+         * Using a single nullable struct (rather than four separate nullable overrides)
+         * keeps `deferredContext == null` distinct from `deferredContext.pendingCredentialsId
+         * == null` — the latter means the deferred launch was for a non-DPoP login and
+         * must NOT fall back to the ViewModel's current pendingCredentialsIdentifier, which
+         * could belong to a concurrent DPoP attempt.
+         */
+        deferredContext: DeferredAttemptContext? = null,
     ) {
-        val oAuthConfig = oAuthConfigOverride ?: viewModel.oAuthConfig
-        val codeVerifier = codeVerifierOverride ?: viewModel.codeVerifier ?: ""
-        val loginServerUrl = loginServerUrlOverride ?: viewModel.selectedServer.value ?: ""
-        val pendingCredentialsId = pendingCredentialsIdOverride ?: viewModel.pendingCredentialsIdentifier
+        val oAuthConfig = deferredContext?.oAuthConfig ?: viewModel.oAuthConfig
+        val codeVerifier = deferredContext?.codeVerifier ?: viewModel.codeVerifier ?: ""
+        val loginServerUrl = deferredContext?.loginServerUrl ?: viewModel.selectedServer.value ?: ""
+        // Intentionally NOT using `?: viewModel.pendingCredentialsIdentifier` when deferredContext
+        // is non-null: a non-DPoP deferred launch has credentialsId == null and must stay null.
+        val pendingCredentialsId: String? =
+            if (deferredContext != null) deferredContext.pendingCredentialsId
+            else viewModel.pendingCredentialsIdentifier
         // A-marker and BW global must be registered BEFORE manager.launch() builds the
         // authorization URL, because getUserAgent() (called inside buildAuthorizeUrl) reads
         // registered features into the sdkInfo URL parameter.  Pre-set the manager's completion
@@ -1300,10 +1306,7 @@ open class LoginActivity : FragmentActivity() {
                 url = url,
                 launcher = customTabLauncher,
                 isAdminLogin = false,
-                oAuthConfigOverride = ctx?.oAuthConfig,
-                codeVerifierOverride = ctx?.codeVerifier,
-                loginServerUrlOverride = ctx?.loginServerUrl,
-                pendingCredentialsIdOverride = ctx?.pendingCredentialsId,
+                deferredContext = ctx,
             )
         }
     }

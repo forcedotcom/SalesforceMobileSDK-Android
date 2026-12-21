@@ -235,7 +235,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     @Test
@@ -256,7 +256,7 @@ class LoginActivityTest {
         activity.launchLoginForAdminsAction()
 
         // launchBrowserCustomTab is invoked as admin (isAdminLogin = true).
-        verify(exactly = 1) { activity.launchBrowserCustomTab(eq(testUrl), any(), eq(true), any(), any(), any(), any()) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(eq(testUrl), any(), eq(true), any()) }
     }
 
     /**
@@ -283,7 +283,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 1) { activity.launchBrowserCustomTab(eq(testUrl), any(), eq(true), any(), any(), any(), any()) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(eq(testUrl), any(), eq(true), any()) }
     }
 
     /**
@@ -306,7 +306,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     /**
@@ -331,7 +331,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(true), any(), any(), any(), any()) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(true), any()) }
         verify(exactly = 0) { activity.onBioAuthClick() }
     }
 
@@ -1013,7 +1013,7 @@ class LoginActivityTest {
 
         activity.handleBrowserCustomTabReady(testUrl)
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     /**
@@ -1029,7 +1029,7 @@ class LoginActivityTest {
 
         activity.handleBrowserCustomTabReady(testUrl)
 
-        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any(), any(), any(), any()) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any()) }
     }
 
     /**
@@ -1045,7 +1045,7 @@ class LoginActivityTest {
 
         activity.onBiometricPromptDismissedWithoutSuccess()
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     /**
@@ -1063,7 +1063,7 @@ class LoginActivityTest {
 
         activity.onBiometricPromptDismissedWithoutSuccess()
 
-        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any(), any(), any(), any()) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any()) }
     }
 
     // endregion
@@ -1177,7 +1177,7 @@ class LoginActivityTest {
         assertEquals(serverA, ctx?.loginServerUrl)
         assertEquals(credIdA, ctx?.pendingCredentialsId)
         // launchBrowserCustomTab must NOT have been called yet.
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     @Test
@@ -1198,17 +1198,13 @@ class LoginActivityTest {
 
         activity.onBiometricPromptDismissedWithoutSuccess()
 
-        // launchBrowserCustomTab must be called with the deferred A context as overrides,
-        // not whatever the ViewModel currently holds.
+        // launchBrowserCustomTab must be called with the deferred A context, not live ViewModel.
         verify(exactly = 1) {
             activity.launchBrowserCustomTab(
                 url = testUrl,
                 launcher = any(),
                 isAdminLogin = eq(false),
-                oAuthConfigOverride = configA,
-                codeVerifierOverride = verifierA,
-                loginServerUrlOverride = serverA,
-                pendingCredentialsIdOverride = credIdA,
+                deferredContext = LoginActivity.DeferredAttemptContext(configA, verifierA, serverA, credIdA),
             )
         }
     }
