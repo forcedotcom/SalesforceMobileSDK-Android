@@ -166,14 +166,19 @@ abstract public class SyncManagerTestCase extends ManagerTestCase {
      * Delete all syncs in syncs_soup
      */
     protected void deleteSyncs() {
-        smartStore.clearSoup(SyncState.SYNCS_SOUP);
+        // Skipped when setUp failed before the soup was created, so the real failure is not masked
+        if (smartStore != null && smartStore.hasSoup(SyncState.SYNCS_SOUP)) {
+            smartStore.clearSoup(SyncState.SYNCS_SOUP);
+        }
     }
 
     /**
      * Delete all syncs in syncs_soup
      */
     protected void deleteGlobalSyncs() {
-        globalSmartStore.clearSoup(SyncState.SYNCS_SOUP);
+        if (globalSmartStore != null && globalSmartStore.hasSoup(SyncState.SYNCS_SOUP)) {
+            globalSmartStore.clearSoup(SyncState.SYNCS_SOUP);
+        }
     }
 
     /**
