@@ -80,6 +80,13 @@ internal data class BrowserAttemptContext(
     val isAdminLogin: Boolean,
     /** The login-server URL that produced the authorization URL, used as the token endpoint. */
     val loginServerUrl: String,
+    /**
+     * The [LoginViewModel.pendingCredentialsIdentifier] active at launch time. For DPoP logins
+     * this is the key-alias that bound `dpop_jkt` in the authorization request; it must be
+     * passed unchanged to [LoginViewModel.doCodeExchange] so the proof uses the correct key.
+     * Null for non-DPoP logins.
+     */
+    val pendingCredentialsId: String?,
 )
 
 /**
@@ -156,6 +163,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
     @VisibleForTesting internal var attemptCodeVerifier: String? = null
     @VisibleForTesting internal var attemptIsAdminLogin: Boolean = false
     @VisibleForTesting internal var attemptLoginServerUrl: String = ""
+    @VisibleForTesting internal var attemptPendingCredentialsId: String? = null
 
     // endregion
 
@@ -194,6 +202,9 @@ internal class BrowserAuthenticationManager(private val context: Context) {
      * @param loginServerUrl   The login-server URL that produced [url]; bound into the token
      *                         exchange so a concurrent server-picker change cannot redirect
      *                         the code to the wrong endpoint.
+     * @param pendingCredentialsId The [LoginViewModel.pendingCredentialsIdentifier] at launch
+     *                         time, bound to the DPoP key used in the authorization request.
+     *                         Null for non-DPoP logins.
      * @param sdkManager       Defaults to [SalesforceSDKManager.getInstance]; override in tests.
      * @param callbackSchemeRegistered Override for testing; defaults to [isCallbackSchemeRegistered].
      */
@@ -209,6 +220,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         onCancelled: () -> Unit,
         onLaunchFailed: (() -> Unit)? = null,
         loginServerUrl: String = "",
+        pendingCredentialsId: String? = null,
         topBarColor: Color? = null,
         sdkManager: SalesforceSDKManager = SalesforceSDKManager.getInstance(),
         callbackSchemeRegistered: (String) -> Boolean = ::isCallbackSchemeRegistered,
@@ -218,6 +230,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         attemptCodeVerifier = codeVerifier
         attemptIsAdminLogin = isAdminLogin
         attemptLoginServerUrl = loginServerUrl
+        attemptPendingCredentialsId = pendingCredentialsId
 
         // Store callbacks.
         this.onCompleted = onCompleted
@@ -328,7 +341,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
 
         val params = UriFragmentParser.parse(data)
         val error = params["error"]
-        val attempt = BrowserAttemptContext(config, attemptCodeVerifier ?: "", attemptIsAdminLogin, attemptLoginServerUrl)
+        val attempt = BrowserAttemptContext(config, attemptCodeVerifier ?: "", attemptIsAdminLogin, attemptLoginServerUrl, attemptPendingCredentialsId)
         onCompleted?.invoke(params["code"], error, params["error_description"], attempt)
         return true
     }
@@ -361,6 +374,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         outState.putString(KEY_CODE_VERIFIER, attemptCodeVerifier)
         outState.putParcelable(KEY_OAUTH_CONFIG, attemptOAuthConfig)
         outState.putString(KEY_LOGIN_SERVER_URL, attemptLoginServerUrl)
+        outState.putString(KEY_PENDING_CREDENTIALS_ID, attemptPendingCredentialsId)
     }
 
     /**
@@ -379,6 +393,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         @Suppress("DEPRECATION") // getParcelable(key, Class) requires API 33; min is 31.
         attemptOAuthConfig = savedState.getParcelable(KEY_OAUTH_CONFIG)
         attemptLoginServerUrl = savedState.getString(KEY_LOGIN_SERVER_URL, "")
+        attemptPendingCredentialsId = savedState.getString(KEY_PENDING_CREDENTIALS_ID)
     }
 
     // endregion
@@ -469,5 +484,6 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         private const val KEY_CODE_VERIFIER = "bam_code_verifier"
         private const val KEY_OAUTH_CONFIG = "bam_oauth_config"
         private const val KEY_LOGIN_SERVER_URL = "bam_login_server_url"
+        private const val KEY_PENDING_CREDENTIALS_ID = "bam_pending_credentials_id"
     }
 }

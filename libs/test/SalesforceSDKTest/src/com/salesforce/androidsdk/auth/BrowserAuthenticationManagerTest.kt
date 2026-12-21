@@ -113,6 +113,7 @@ class BrowserAuthenticationManagerTest {
         isAdminLogin: Boolean = false,
         sharedBrowserSession: Boolean = false,
         loginServerUrl: String = "https://test.salesforce.com",
+        pendingCredentialsId: String? = null,
         sdkManager: SalesforceSDKManager = mockk(relaxed = true),
         launcher: ActivityResultLauncher<Intent> = stubLauncher(),
         onLaunchFailed: (() -> Unit)? = null,
@@ -130,6 +131,7 @@ class BrowserAuthenticationManagerTest {
             onCancelled = ::onCancelled,
             onLaunchFailed = onLaunchFailed,
             loginServerUrl = loginServerUrl,
+            pendingCredentialsId = pendingCredentialsId,
             callbackSchemeRegistered = { true },
             sdkManager = sdkManager,
         )
@@ -305,18 +307,40 @@ class BrowserAuthenticationManagerTest {
     }
 
     /**
-     * Regression guard for P1: if server selection changes while the tab is open (e.g. the user
-     * opens the picker and selects a different server), the token exchange must still use the
-     * server that produced the authorization code — not the new selection.
+     * Regression guard for P1: if server selection changes while the tab is open, the token
+     * exchange must still use the server that produced the authorization code.
      */
     @Test
     fun launch_loginServerUrl_boundToAttemptNotCurrentSelection() {
         val launchServer = "https://acme.my.salesforce.com"
         armManager(loginServerUrl = launchServer)
-        // Simulate server picker changing selection while the tab is open.
-        // The redirect arrives carrying a code for the original server.
         manager.handleRedirectIntent(redirectIntent("code=AUTHCODE"))
         assertEquals(launchServer, lastAttempt?.loginServerUrl)
+    }
+
+    /**
+     * Regression guard for finding 4 (DPoP key identifier): the credentials ID present at
+     * launch time must survive save/restore so a process-death/recreate scenario still uses
+     * the original DPoP key rather than generating a fresh one.
+     */
+    @Test
+    fun launch_pendingCredentialsId_carriedThroughAttemptAndBundle() {
+        val credId = "dpop-cred-id-abc123"
+        armManager(pendingCredentialsId = credId)
+        // Verify it arrives in the onCompleted callback.
+        manager.handleRedirectIntent(redirectIntent("code=X"))
+        assertEquals(credId, lastAttempt?.pendingCredentialsId)
+
+        // Verify it survives save/restore (process kill).
+        val bundle = Bundle()
+        manager.saveState(bundle)
+        val restored = BrowserAuthenticationManager(context)
+        restored.restoreState(bundle)
+        restored.onCompleted = ::onCompleted
+        restored.onCancelled = ::onCancelled
+        // After restore a redirect from the original tab must carry the original ID.
+        assertTrue(restored.handleRedirectIntent(redirectIntent("code=X2")))
+        assertEquals(credId, lastAttempt?.pendingCredentialsId)
     }
 
     // endregion

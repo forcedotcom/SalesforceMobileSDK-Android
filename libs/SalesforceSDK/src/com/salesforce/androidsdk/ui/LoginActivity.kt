@@ -292,6 +292,24 @@ open class LoginActivity : FragmentActivity() {
     @VisibleForTesting
     internal var suppressedCustomTabUrl: String? = null
 
+    /**
+     * Attempt context captured at the moment [handleBrowserCustomTabReady] defers the launch.
+     * Always set/cleared in lockstep with [suppressedCustomTabUrl].
+     * Stored separately from the manager's attempt context because the manager isn't armed until
+     * [launchBrowserCustomTab] is called, which may happen later (after biometric dismissal) by
+     * which time the ViewModel may have advanced to a different server or verifier.
+     */
+    @VisibleForTesting
+    internal var suppressedAttemptContext: DeferredAttemptContext? = null
+
+    /** Immutable snapshot of ViewModel state captured when a Custom Tab launch is deferred. */
+    internal data class DeferredAttemptContext(
+        val oAuthConfig: com.salesforce.androidsdk.config.OAuthConfig,
+        val codeVerifier: String,
+        val loginServerUrl: String,
+        val pendingCredentialsId: String?,
+    )
+
     @VisibleForTesting
     internal val sharedBrowserSession: Boolean
         get() = SalesforceSDKManager.getInstance().isShareBrowserSessionEnabled && !newUserIntent
@@ -988,6 +1006,8 @@ open class LoginActivity : FragmentActivity() {
             sharedBrowserSession = sharedBrowserSession,
             onCompleted = buildBrowserOnCompleted(),
             onCancelled = buildBrowserOnCancelled(),
+            pendingCredentialsId = viewModel.pendingCredentialsIdentifier,
+            loginServerUrl = viewModel.selectedServer.value ?: "",
             topBarColor = viewModel.topBarColor,
             callbackSchemeRegistered = callbackSchemeRegistered,
         )
@@ -1058,6 +1078,15 @@ open class LoginActivity : FragmentActivity() {
         if (suppressInitialCustomTabLaunch) {
             suppressInitialCustomTabLaunch = false
             suppressedCustomTabUrl = url
+            // Snapshot the entire attempt context NOW so the deferred launch uses the same
+            // server, verifier, and DPoP key ID as the authorization URL — even if the user
+            // changes server selection while the biometric prompt is on screen.
+            suppressedAttemptContext = DeferredAttemptContext(
+                oAuthConfig = viewModel.oAuthConfig,
+                codeVerifier = viewModel.codeVerifier ?: "",
+                loginServerUrl = viewModel.selectedServer.value ?: "",
+                pendingCredentialsId = viewModel.pendingCredentialsIdentifier,
+            )
         } else {
             launchBrowserCustomTab(url, customTabLauncher, isAdminLogin = false)
         }
@@ -1072,7 +1101,20 @@ open class LoginActivity : FragmentActivity() {
         url: String,
         launcher: androidx.activity.result.ActivityResultLauncher<Intent>,
         isAdminLogin: Boolean,
+        // The following four parameters are null for the normal path (ViewModel is read inside
+        // the function body). The biometric-deferral path supplies explicit snapshot values
+        // captured at URL-generation time so the launch uses the same context as the
+        // authorization code — not whatever server or verifier the ViewModel holds when
+        // the prompt is eventually dismissed.
+        oAuthConfigOverride: com.salesforce.androidsdk.config.OAuthConfig? = null,
+        codeVerifierOverride: String? = null,
+        loginServerUrlOverride: String? = null,
+        pendingCredentialsIdOverride: String? = null,
     ) {
+        val oAuthConfig = oAuthConfigOverride ?: viewModel.oAuthConfig
+        val codeVerifier = codeVerifierOverride ?: viewModel.codeVerifier ?: ""
+        val loginServerUrl = loginServerUrlOverride ?: viewModel.selectedServer.value ?: ""
+        val pendingCredentialsId = pendingCredentialsIdOverride ?: viewModel.pendingCredentialsIdentifier
         // A-marker and BW global must be registered BEFORE manager.launch() builds the
         // authorization URL, because getUserAgent() (called inside buildAuthorizeUrl) reads
         // registered features into the sdkInfo URL parameter.  Pre-set the manager's completion
@@ -1086,8 +1128,8 @@ open class LoginActivity : FragmentActivity() {
         browserAuthManager.launch(
             url = url,
             launcher = launcher,
-            oAuthConfig = viewModel.oAuthConfig,
-            codeVerifier = viewModel.codeVerifier ?: "",
+            oAuthConfig = oAuthConfig,
+            codeVerifier = codeVerifier,
             isAdminLogin = isAdminLogin,
             sharedBrowserSession = sharedBrowserSession,
             onCompleted = buildBrowserOnCompleted(),
@@ -1095,7 +1137,8 @@ open class LoginActivity : FragmentActivity() {
             // Distinct from onCancelled: a failed launch restores the picker without
             // calling onAuthFlowCancelled, matching the original loadLoginPageInCustomTab behavior.
             onLaunchFailed = { clearWebView() },
-            loginServerUrl = viewModel.selectedServer.value ?: "",
+            loginServerUrl = loginServerUrl,
+            pendingCredentialsId = pendingCredentialsId,
             topBarColor = viewModel.topBarColor,
         )
     }
@@ -1112,19 +1155,19 @@ open class LoginActivity : FragmentActivity() {
                     // OAuth error must not replace the verifier/config for the current login.
                     onAuthFlowError(error, errorDesc)
                 else -> {
-                    // Sync the ViewModel context with the snapshotted attempt so code exchange
-                    // always uses the verifier and config that were active at launch time.
-                    viewModel.codeVerifier = attempt.codeVerifier
-                    viewModel.oAuthConfig = attempt.oAuthConfig
                     viewModel.showServerPicker.value = false
                     viewModel.loading.value = true
-                    // Pass the launch-time server explicitly so a concurrent server-picker
-                    // change cannot redirect the authorization code to the wrong token endpoint.
+                    // Pass all attempt-context values directly through the exchange chain so
+                    // a concurrent generateAuthorizationUrl cannot overwrite ViewModel fields
+                    // between this callback and when the IO coroutine reads them.
                     viewModel.onWebServerFlowComplete(
                         code,
                         ::onAuthFlowError,
                         ::onAuthFlowSuccess,
                         loginServer = attempt.loginServerUrl.ifEmpty { null },
+                        codeVerifierOverride = attempt.codeVerifier,
+                        oAuthConfigOverride = attempt.oAuthConfig,
+                        pendingCredentialsIdOverride = attempt.pendingCredentialsId,
                         onAuthFlowFinished = ::onAuthFlowFinished,
                     )
                 }
@@ -1250,8 +1293,18 @@ open class LoginActivity : FragmentActivity() {
         viewModel.biometricPromptShowing.value = false
         suppressInitialCustomTabLaunch = false
         suppressedCustomTabUrl?.let { url ->
+            val ctx = suppressedAttemptContext
             suppressedCustomTabUrl = null
-            launchBrowserCustomTab(url, customTabLauncher, isAdminLogin = false)
+            suppressedAttemptContext = null
+            launchBrowserCustomTab(
+                url = url,
+                launcher = customTabLauncher,
+                isAdminLogin = false,
+                oAuthConfigOverride = ctx?.oAuthConfig,
+                codeVerifierOverride = ctx?.codeVerifier,
+                loginServerUrlOverride = ctx?.loginServerUrl,
+                pendingCredentialsIdOverride = ctx?.pendingCredentialsId,
+            )
         }
     }
 

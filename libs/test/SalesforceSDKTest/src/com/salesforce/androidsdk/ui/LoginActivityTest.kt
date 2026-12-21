@@ -81,6 +81,7 @@ import io.mockk.verify
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -234,7 +235,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
@@ -255,7 +256,7 @@ class LoginActivityTest {
         activity.launchLoginForAdminsAction()
 
         // launchBrowserCustomTab is invoked as admin (isAdminLogin = true).
-        verify(exactly = 1) { activity.launchBrowserCustomTab(eq(testUrl), any(), eq(true)) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(eq(testUrl), any(), eq(true), any(), any(), any(), any()) }
     }
 
     /**
@@ -282,7 +283,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 1) { activity.launchBrowserCustomTab(eq(testUrl), any(), eq(true)) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(eq(testUrl), any(), eq(true), any(), any(), any(), any()) }
     }
 
     /**
@@ -305,7 +306,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any(), any(), any()) }
     }
 
     /**
@@ -330,7 +331,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(true)) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(true), any(), any(), any(), any()) }
         verify(exactly = 0) { activity.onBioAuthClick() }
     }
 
@@ -1000,13 +1001,19 @@ class LoginActivityTest {
     @Test
     fun handleBrowserCustomTabReady_whenSuppressionArmed_doesNotLaunch() {
         val testUrl = "https://example.com/services/oauth2/authorize"
+        val selectedServer = mockk<androidx.lifecycle.MediatorLiveData<String>>(relaxed = true)
+        every { selectedServer.value } returns null
+        val vm = mockk<LoginViewModel>(relaxed = true)
+        every { vm.selectedServer } returns selectedServer
         val activity = mockk<LoginActivity>(relaxed = true)
+        // Stub viewModel: the deferral path now captures context from it.
+        every { activity.viewModel } returns vm
         setSuppressInitialCustomTabLaunch(activity, true)
         every { activity.handleBrowserCustomTabReady(any()) } answers { callOriginal() }
 
         activity.handleBrowserCustomTabReady(testUrl)
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any(), any(), any()) }
     }
 
     /**
@@ -1022,7 +1029,7 @@ class LoginActivityTest {
 
         activity.handleBrowserCustomTabReady(testUrl)
 
-        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false)) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any(), any(), any(), any()) }
     }
 
     /**
@@ -1038,7 +1045,7 @@ class LoginActivityTest {
 
         activity.onBiometricPromptDismissedWithoutSuccess()
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any(), any(), any()) }
     }
 
     /**
@@ -1056,7 +1063,7 @@ class LoginActivityTest {
 
         activity.onBiometricPromptDismissedWithoutSuccess()
 
-        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false)) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any(), any(), any(), any()) }
     }
 
     // endregion
@@ -1123,6 +1130,86 @@ class LoginActivityTest {
             verify { viewModel.biometricAuthenticationButtonText.intValue = any() }
             // And Advanced Auth is shown immediately.
             verify(exactly = 1) { activity.onBiometricPromptDismissedWithoutSuccess() }
+        }
+    }
+
+    // endregion
+
+    // region Biometric deferral — attempt context captured at URL-generation time (finding 3)
+
+    /**
+     * Regression guard: the biometric deferral path stores [suppressedCustomTabUrl] but
+     * previously read the attempt context (oAuthConfig, codeVerifier, server, DPoP ID) from
+     * the ViewModel at launch time, which may be AFTER a concurrent server selection change.
+     * [handleBrowserCustomTabReady] must snapshot the ViewModel NOW and pass those values
+     * to [launchBrowserCustomTab] when the prompt is eventually dismissed.
+     */
+    @Test
+    fun handleBrowserCustomTabReady_suppressed_capturesAttemptContextAtDeferralTime() {
+        val configA = com.salesforce.androidsdk.config.OAuthConfig("keyA", "testsfdc://callback")
+        val verifierA = "verifierA"
+        val serverA = "https://serverA.salesforce.com"
+        val credIdA = "credA"
+
+        val serverLiveData = mockk<androidx.lifecycle.MediatorLiveData<String>>(relaxed = true)
+        every { serverLiveData.value } returns serverA
+        val viewModel = mockk<LoginViewModel>(relaxed = true)
+        every { viewModel.oAuthConfig } returns configA
+        every { viewModel.codeVerifier } returns verifierA
+        every { viewModel.selectedServer } returns serverLiveData
+        every { viewModel.pendingCredentialsIdentifier } returns credIdA
+
+        val activity = mockk<LoginActivity>(relaxed = true)
+        every { activity.viewModel } returns viewModel
+        setSuppressInitialCustomTabLaunch(activity, true)
+        every { activity.handleBrowserCustomTabReady(any()) } answers { callOriginal() }
+
+        activity.handleBrowserCustomTabReady("https://serverA.salesforce.com/authorize")
+
+        // Verify context was captured via the internal field.
+        val ctx = LoginActivity::class.java
+            .getDeclaredField("suppressedAttemptContext")
+            .apply { isAccessible = true }
+            .get(activity) as? LoginActivity.DeferredAttemptContext
+        assertNotNull("suppressedAttemptContext should be set", ctx)
+        assertEquals(configA, ctx?.oAuthConfig)
+        assertEquals(verifierA, ctx?.codeVerifier)
+        assertEquals(serverA, ctx?.loginServerUrl)
+        assertEquals(credIdA, ctx?.pendingCredentialsId)
+        // launchBrowserCustomTab must NOT have been called yet.
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun onBiometricPromptDismissedWithoutSuccess_launchesWithDeferredContext() {
+        val configA = com.salesforce.androidsdk.config.OAuthConfig("keyA", "testsfdc://callback")
+        val verifierA = "verifierA"
+        val serverA = "https://serverA.salesforce.com"
+        val credIdA = "credA"
+        val testUrl = "https://serverA.salesforce.com/authorize"
+
+        val activity = mockk<LoginActivity>(relaxed = true)
+        // Pre-arm the deferred state as if handleBrowserCustomTabReady captured server A context.
+        setSuppressedCustomTabUrl(activity, testUrl)
+        LoginActivity::class.java.getDeclaredField("suppressedAttemptContext")
+            .apply { isAccessible = true }
+            .set(activity, LoginActivity.DeferredAttemptContext(configA, verifierA, serverA, credIdA))
+        every { activity.onBiometricPromptDismissedWithoutSuccess() } answers { callOriginal() }
+
+        activity.onBiometricPromptDismissedWithoutSuccess()
+
+        // launchBrowserCustomTab must be called with the deferred A context as overrides,
+        // not whatever the ViewModel currently holds.
+        verify(exactly = 1) {
+            activity.launchBrowserCustomTab(
+                url = testUrl,
+                launcher = any(),
+                isAdminLogin = eq(false),
+                oAuthConfigOverride = configA,
+                codeVerifierOverride = verifierA,
+                loginServerUrlOverride = serverA,
+                pendingCredentialsIdOverride = credIdA,
+            )
         }
     }
 

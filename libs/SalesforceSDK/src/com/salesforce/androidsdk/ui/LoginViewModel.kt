@@ -504,10 +504,25 @@ open class LoginViewModel(
         onAuthFlowError: (error: String, errorDesc: String?, e: Throwable?) -> Unit,
         onAuthFlowSuccess: (userAccount: UserAccount) -> Unit,
         loginServer: String? = null,
+        /**
+         * When non-null, used as the PKCE verifier instead of [codeVerifier], preventing a
+         * concurrent [generateAuthorizationUrl] from overwriting the value before the IO
+         * coroutine reads it.
+         */
+        codeVerifierOverride: String? = null,
+        /**
+         * When non-null, used for consumerKey and redirectUri instead of [oAuthConfig], for
+         * the same reason as [codeVerifierOverride].
+         */
+        oAuthConfigOverride: OAuthConfig? = null,
+        /**
+         * When non-null, used as the DPoP key identifier instead of [pendingCredentialsIdentifier].
+         */
+        pendingCredentialsIdOverride: String? = null,
         tokenMigration: Boolean = false,
         onAuthFlowFinished: (proceed: () -> Unit) -> Unit = { proceed -> proceed() },
     ) = CoroutineScope(IO).launch {
-        doCodeExchange(code, onAuthFlowError, onAuthFlowSuccess, loginServer, tokenMigration, onAuthFlowFinished)
+        doCodeExchange(code, onAuthFlowError, onAuthFlowSuccess, loginServer, codeVerifierOverride, oAuthConfigOverride, pendingCredentialsIdOverride, tokenMigration, onAuthFlowFinished)
     }
 
     /**
@@ -521,17 +536,23 @@ open class LoginViewModel(
         tokenMigration: Boolean = false,
         loginServer: String? = null,
         credentialsIdentifier: String? = null,
+        /** When non-null, used for consumerKey and redirectUri instead of live [oAuthConfig]. */
+        oAuthConfigOverride: OAuthConfig? = null,
         onAuthFlowFinished: (proceed: () -> Unit) -> Unit = { proceed -> proceed() },
     ) {
         // Clear cookies after successful authentication to prevent automatic re-login if the user tries to add another user right away.
         if (SalesforceSDKManager.getInstance().clearCookiesAfterLogin) {
             clearCookies()
         }
+        val effectiveConfig = oAuthConfigOverride ?: oAuthConfig
+        // Use the override's consumerKey directly when supplied; fall back to the computed
+        // consumerKey property (which also handles the deprecated clientId override).
+        val effectiveConsumerKey = if (oAuthConfigOverride != null) oAuthConfigOverride.consumerKey else consumerKey
         onAuthFlowComplete(
             tokenResponse = tr,
             loginServer = loginServer ?: selectedServer.value ?: "",
-            consumerKey = consumerKey,
-            redirectUri = oAuthConfig.redirectUri,
+            consumerKey = effectiveConsumerKey,
+            redirectUri = effectiveConfig.redirectUri,
             onAuthFlowError = onAuthFlowError,
             onAuthFlowSuccess = onAuthFlowSuccess,
             buildAccountName = ::buildAccountName,
@@ -701,6 +722,12 @@ open class LoginViewModel(
         onAuthFlowError: (error: String, errorDesc: String?, e: Throwable?) -> Unit,
         onAuthFlowSuccess: (userAccount: UserAccount) -> Unit,
         loginServer: String? = null,
+        /** See [onWebServerFlowComplete.codeVerifierOverride]. */
+        codeVerifierOverride: String? = null,
+        /** See [onWebServerFlowComplete.oAuthConfigOverride]. */
+        oAuthConfigOverride: OAuthConfig? = null,
+        /** See [onWebServerFlowComplete.pendingCredentialsIdOverride]. */
+        pendingCredentialsIdOverride: String? = null,
         tokenMigration: Boolean = false,
         onAuthFlowFinished: (proceed: () -> Unit) -> Unit = { proceed -> proceed() },
     ) = withContext(IO) {
@@ -710,22 +737,28 @@ open class LoginViewModel(
                 isUsingFrontDoorBridge -> frontdoorBridgeServer
                 else -> selectedServer.value
             }
-            val verifier = if (isUsingFrontDoorBridge) frontdoorBridgeCodeVerifier else codeVerifier
+            // Use override values when present so a concurrent generateAuthorizationUrl cannot
+            // overwrite ViewModel fields between the main-thread assignment and this IO read.
+            val verifier = codeVerifierOverride
+                ?: if (isUsingFrontDoorBridge) frontdoorBridgeCodeVerifier else codeVerifier
+            val effectiveConfig = oAuthConfigOverride ?: oAuthConfig
+            val effectiveConsumerKey = if (oAuthConfigOverride != null) oAuthConfigOverride.consumerKey else consumerKey
 
-            val credentialsIdentifier = pendingCredentialsIdentifier?.also { pendingCredentialsIdentifier = null }
+            val credentialsIdentifier = pendingCredentialsIdOverride
+                ?: pendingCredentialsIdentifier?.also { pendingCredentialsIdentifier = null }
                 ?: java.util.UUID.randomUUID().toString()
 
             val tokenResponse = exchangeCode(
                 HttpAccess.DEFAULT,
                 URI.create(server),
-                consumerKey,
+                effectiveConsumerKey,
                 code,
                 verifier,
-                oAuthConfig.redirectUri,
+                effectiveConfig.redirectUri,
                 SalesforceSDKManager.getInstance(),
                 credentialsIdentifier,
             )
-            onAuthFlowComplete(tokenResponse, onAuthFlowError, onAuthFlowSuccess, tokenMigration, server, credentialsIdentifier, onAuthFlowFinished)
+            onAuthFlowComplete(tokenResponse, onAuthFlowError, onAuthFlowSuccess, tokenMigration, server, credentialsIdentifier, oAuthConfigOverride = effectiveConfig, onAuthFlowFinished)
         }.onFailure { throwable ->
             e(TAG, "Exception occurred while making token request", throwable)
             onAuthFlowError("Token Request Error", throwable.message, throwable)
