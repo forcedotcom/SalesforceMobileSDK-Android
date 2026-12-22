@@ -667,6 +667,58 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
     }
 
     /**
+     * Returns the parked entries of the sync-up change queue (see [SyncQueue]), ordered by sequence. Each entry is a
+     * JSON object with `sequence`, `soupName`, `recordId`, `sobjectType`, `kind` (`CREATE`, `UPDATE` or `DELETE`),
+     * `changes`, `status` (always `PARKED`), `lastError` and `attempts`. The entries are copies: changing them does
+     * not change the queue; use [retryParkedEntries] and [discardParkedEntries] to act on it.
+     *
+     * @return The parked entries, empty when there are none (or no queue yet)
+     * @throws JSONException
+     */
+    @Throws(JSONException::class)
+    fun listParkedEntries(): List<JSONObject> {
+        if (!smartStore.hasSoup(SyncQueue.QUEUE_SOUP)) return emptyList()
+        return SyncQueue.parkedEntries(smartStore)
+    }
+
+    /**
+     * Puts parked entries of the sync-up change queue back to pending, so that the next queue sync up replays
+     * them: their status becomes pending, `attempts` 0 (`lastError` is kept until the entry is replayed). The
+     * parked dependants of the given entries (entries of the same record, or pointing to it) are retried with them.
+     * The given entries skip the conflict check of the next run (the app decided to send them anyway).
+     *
+     * All the sequences must be parked entries: otherwise nothing is changed and a [MobileSyncException] is thrown.
+     * An empty list does nothing. The change is done in one SmartStore transaction.
+     *
+     * @param sequences Sequences of the parked entries to retry (see [listParkedEntries])
+     * @throws MobileSyncException If a sequence is not the sequence of a parked entry
+     */
+    @Throws(JSONException::class)
+    fun retryParkedEntries(sequences: List<Long>) {
+        if (sequences.isEmpty()) return
+        SyncQueue.retry(smartStore, sequences)
+    }
+
+    /**
+     * Removes parked entries of the sync-up change queue, with all their dependants (entries of the same record,
+     * or pointing to it), without sending anything. The local change is abandoned: when a discarded entry is the
+     * CREATE of a record, the local record is deleted; otherwise the dirty flags and the error of the record are
+     * cleared once no entry of the record remains (the local record keeps its content: a sync down brings the
+     * server version back).
+     *
+     * All the sequences must be parked entries: otherwise nothing is changed and a [MobileSyncException] is thrown.
+     * An empty list does nothing. The change is done in one SmartStore transaction.
+     *
+     * @param sequences Sequences of the parked entries to discard (see [listParkedEntries])
+     * @throws MobileSyncException If a sequence is not the sequence of a parked entry
+     */
+    @Throws(JSONException::class)
+    fun discardParkedEntries(sequences: List<Long>) {
+        if (sequences.isEmpty()) return
+        SyncQueue.discard(smartStore, sequences)
+    }
+
+    /**
      * Throw excpetion if no sync found with name syncName
      * @param syncName Name of sync to look for.
      * @return sync if found.
@@ -721,10 +773,14 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      * @param soupName Name of the record soup
      * @param id Id of the record (local or server id)
      * @param changes The fields to change. Must not be empty nor contain internal fields
-     * (`Id`, `attributes`, `_soup*`, dirty flags, `__last_error__`, `__sync_id__`, `__display__`).
+     * (`Id`, `attributes`, `_soup*`, dirty flags, `__last_error__`, `__sync_id__`, `__display__`) nor the
+     * modification date field `LastModifiedDate`: it is owned by sync down, and the conflict check of
+     * `LEAVE_IF_CHANGED` compares it with the server's. (A target with another `modificationDateFieldName`
+     * cannot be detected here: the app must not write that field either.)
      * @return The saved (merged) record
      * @throws MobileSyncException if the soup is missing or has no `Id` index, the record is
-     * missing or already flagged deleted, the changes are empty or invalid, or a write fails.
+     * missing or already flagged deleted, the changes are empty or invalid (internal fields,
+     * `LastModifiedDate`), or a write fails.
      * Nothing is written in that case.
      */
     @Throws(MobileSyncException::class)

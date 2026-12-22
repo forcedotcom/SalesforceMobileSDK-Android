@@ -28,10 +28,13 @@ package com.salesforce.androidsdk.mobilesync.config
 
 import android.content.Context
 import com.salesforce.androidsdk.mobilesync.manager.SyncManager
+import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget
+import com.salesforce.androidsdk.mobilesync.target.SyncTarget
 import com.salesforce.androidsdk.mobilesync.target.SyncUpTarget
 import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
 import com.salesforce.androidsdk.mobilesync.util.SyncOptions
+import com.salesforce.androidsdk.mobilesync.util.SyncQueue
 import com.salesforce.androidsdk.mobilesync.util.SyncState
 import com.salesforce.androidsdk.mobilesync.util.SyncState.Type.syncDown
 import com.salesforce.androidsdk.mobilesync.util.SyncState.Type.syncUp
@@ -126,7 +129,13 @@ class SyncsConfig private constructor(str: String?) {
                     val optionsJson = syncConfig.optJSONObject(OPTIONS)
                         ?: throw SyncManager.MobileSyncException("Options not defined in config")
                     val options = SyncOptions.fromJSON(optionsJson)
-                    val soupName = syncConfig.getString(StoreConfig.SOUP_NAME)
+                    val isQueueSync = syncType == syncUp && QUEUE_TYPE == targetJson.optString(TARGET_TYPE)
+                    // A queue sync up does not need a soupName: the entries say which soup each record is in
+                    val soupName = if (isQueueSync) {
+                        syncConfig.optString(StoreConfig.SOUP_NAME).ifEmpty { SyncQueue.QUEUE_SOUP }
+                    } else {
+                        syncConfig.getString(StoreConfig.SOUP_NAME)
+                    }
                     MobileSyncLogger.d(TAG, "Creating sync:$syncName")
                     when (syncType) {
                         syncDown -> {
@@ -135,7 +144,12 @@ class SyncsConfig private constructor(str: String?) {
                         }
 
                         syncUp -> {
-                            val target = SyncUpTarget.fromJSON(targetJson)
+                            val target = if (isQueueSync && targetJson.isNull(SyncTarget.ANDROID_IMPL)) {
+                                // "type": "queue" is the platform-neutral way to ask for the queue replay
+                                QueueSyncUpTarget(targetJson)
+                            } else {
+                                SyncUpTarget.fromJSON(targetJson)
+                            }
                             syncManager.createSyncUp(target, options, soupName, syncName)
                         }
                     }
@@ -148,6 +162,8 @@ class SyncsConfig private constructor(str: String?) {
 
     companion object {
         private const val TAG = "SyncsConfig"
+        private const val TARGET_TYPE = "type"
+        private const val QUEUE_TYPE = "queue"
         const val SYNCS = "syncs"
         const val TARGET = "target"
         const val OPTIONS = "options"
