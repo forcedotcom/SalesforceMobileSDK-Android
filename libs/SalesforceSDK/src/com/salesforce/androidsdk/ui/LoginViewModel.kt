@@ -770,8 +770,19 @@ open class LoginViewModel(
             // pendingCredentialsIdOverrideSet=false and continue to read-and-clear the ViewModel
             // value as before.
             val credentialsIdentifier = when {
-                pendingCredentialsIdOverrideSet ->
-                    pendingCredentialsIdOverride ?: java.util.UUID.randomUUID().toString()
+                pendingCredentialsIdOverrideSet -> {
+                    val id = pendingCredentialsIdOverride ?: java.util.UUID.randomUUID().toString()
+                    // Clear the ViewModel slot only when it still holds the same ID that was
+                    // just used. This prevents a subsequent add-account login from reusing a
+                    // key that was already bound to this authorization code. When the override is
+                    // null (non-DPoP launch) pendingCredentialsIdentifier may belong to a
+                    // concurrent DPoP attempt and must not be cleared (the null-credId isolation
+                    // guarantee); in that case the equality check is null != null-or-other → no-op.
+                    if (pendingCredentialsIdentifier == pendingCredentialsIdOverride) {
+                        pendingCredentialsIdentifier = null
+                    }
+                    id
+                }
                 else ->
                     pendingCredentialsIdentifier?.also { pendingCredentialsIdentifier = null }
                         ?: java.util.UUID.randomUUID().toString()
