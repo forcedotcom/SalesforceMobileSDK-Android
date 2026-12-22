@@ -154,6 +154,12 @@ public class HttpAccess {
         return bundledConscryptInUse;
     }
 
+    /** Restores the scoped-usage state (feature flag CS) that a test saved earlier. */
+    @VisibleForTesting
+    static void restoreBundledConscryptInUse(boolean inUse) {
+        bundledConscryptInUse = inUse;
+    }
+
     /**
      * Controls whether the bundled Conscrypt provider is also installed as the app's top
      * security provider ({@code Security.insertProviderAt(provider, 1)}), so that other
@@ -373,7 +379,12 @@ public class HttpAccess {
      * @return False if no provider could be configured, leaving the builder unchanged.
      */
     private static boolean applyDeviceTls(OkHttpClient.Builder builder) {
-        for (final Provider provider : Security.getProviders("SSLContext.TLS")) {
+        // Security.getProviders(filter) returns null when nothing matches: treat that as an empty search.
+        final Provider[] providers = Security.getProviders("SSLContext.TLS");
+        if (providers == null) {
+            return false;
+        }
+        for (final Provider provider : providers) {
             if (provider == conscryptProvider) {
                 continue;
             }
@@ -383,7 +394,8 @@ public class HttpAccess {
                 sslContext.init(null, new TrustManager[]{trustManager}, null);
                 builder.sslSocketFactory(sslContext.getSocketFactory(), trustManager);
                 return true;
-            } catch (Exception e) {
+            } catch (Exception | LinkageError e) {
+                // A failure of one candidate (including a linkage error) moves on to the next one.
                 SalesforceSDKLogger.w(TAG, "Could not configure TLS provider " + provider.getName(), e);
             }
         }

@@ -72,12 +72,14 @@ class HttpAccessConscryptTest {
 
     private var originalEnabled = true
     private var originalProcessWide = true
+    private var originalInUse = false
     private var originalProviders: List<Provider> = emptyList()
 
     @Before
     fun setUp() {
         originalEnabled = HttpAccess.isBundledConscryptEnabled()
         originalProcessWide = HttpAccess.isBundledConscryptProcessWide()
+        originalInUse = HttpAccess.isBundledConscryptInUse()
         originalProviders = Security.getProviders().toList()
         // Start every test without any Conscrypt provider installed.
         Security.removeProvider(CONSCRYPT)
@@ -94,7 +96,8 @@ class HttpAccessConscryptTest {
             current.forEach { Security.removeProvider(it.name) }
             originalProviders.forEachIndexed { index, provider -> Security.insertProviderAt(provider, index + 1) }
         }
-        // The providers were changed directly: reconcile the feature flags (CP) with the restored state.
+        // The providers were changed directly: restore the scoped state (CS) and reconcile the flags (CP).
+        HttpAccess.restoreBundledConscryptInUse(originalInUse)
         HttpAccess.refreshFeatureFlags()
     }
 
@@ -133,6 +136,17 @@ class HttpAccessConscryptTest {
         // got an SSLContext from a provider other than the SDK's Conscrypt.
         assertFalse(usesBundledConscrypt())
         assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+    }
+
+    @Test
+    fun test_givenBundledSetupFailsAndNoTlsProviderAtAll_whenBuilderCreated_thenDoesNotThrow() {
+        // Security.getProviders("SSLContext.TLS") returns null when no provider matches.
+        HttpAccess.setBundledConscryptProcessWide(false)
+        HttpAccess.forceBundledSetupFailure = true
+        Security.getProviders("SSLContext.TLS")?.forEach { Security.removeProvider(it.name) }
+        assertNull(Security.getProviders("SSLContext.TLS"))
+        httpAccess.createNewClientBuilder()
+        assertFalse(HttpAccess.isBundledConscryptInUse())
     }
 
     @Test
@@ -281,10 +295,12 @@ class HttpAccessConscryptTest {
     fun test_givenServerCertTrustedByNetworkSecurityConfig_whenRequest_thenHandshakeSucceeds() {
         val server = startLocalhostServer(loadNscServerCertificate())
         try {
-            httpAccess.createNewClientBuilder().build()
-                .newCall(Request.Builder().url(server.url("/")).build()).execute().use {
-                    assertEquals(200, it.code)
-                }
+            val client = httpAccess.createNewClientBuilder().build()
+            // The trust decision must come from the bundled provider, not from a fallback to device TLS.
+            assertTrue(HttpAccess.isBundledSocketFactory(client.sslSocketFactory))
+            client.newCall(Request.Builder().url(server.url("/")).build()).execute().use {
+                assertEquals(200, it.code)
+            }
         } finally {
             server.shutdown()
         }
@@ -295,8 +311,9 @@ class HttpAccessConscryptTest {
         val untrusted = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
         val server = startLocalhostServer(untrusted)
         try {
-            httpAccess.createNewClientBuilder().build()
-                .newCall(Request.Builder().url(server.url("/")).build()).execute().close()
+            val client = httpAccess.createNewClientBuilder().build()
+            assertTrue(HttpAccess.isBundledSocketFactory(client.sslSocketFactory))
+            client.newCall(Request.Builder().url(server.url("/")).build()).execute().close()
             fail("Expected the handshake to fail")
         } catch (e: SSLException) {
             assertTrue("Unexpected failure: $e", generateSequence<Throwable>(e) { it.cause }
