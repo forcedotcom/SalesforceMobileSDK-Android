@@ -101,11 +101,12 @@ class AppAttestationProjectConfigTest {
     }
 
     /**
-     * Verifies an absent project asset leaves App Attestation unconfigured.
+     * Verifies absent project configuration in the test APK returns null,
+     * independently of the tested app's project configuration.
      *
      * This is for test purposes only and not intended for production use.
      */
     @Test fun test_givenMissingProjectAsset_whenLoading_thenNoProjectIsReturned() {
-        assertNull(loadProject(getInstrumentation().targetContext))
+        assertNull(loadProject(getInstrumentation().context))
     }
 }
