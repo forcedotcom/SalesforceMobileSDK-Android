@@ -328,8 +328,10 @@ Android-specific:
 - `QueueSyncUpTarget` rejects any `idFieldName` other than `Id`. The write API requires an indexed `Id` in the record soup. A custom `idFieldName` is supported only for records saved by sync down.
 - `mobilesync_queue` and `syncs_soup` are not reserved: setup alters the indexes of an existing soup with one of these names if its schema differs, so an app must not own a soup with either name. Marker-based ownership for both soups is not implemented yet.
 - The lookup remap in the record soups only reaches rows named by a queue entry that referenced the local id. A row whose lookup holds a local id without any queue entry pointing to it is not found. The remap done by a sync down for a custom id field (`remapReferences`) is unchanged.
-- Sync-down time stamp hold-back (see Sync down and the queue) does not apply to `RefreshSyncDownTarget`. A skipped Briefcase record whose target-level modification date is missing holds the time stamp at the start of the run.
-- A held time stamp only helps if the next query can return the skipped record again. A query that bounds or reorders the result (`LIMIT`, descending order) may leave the record outside the next result window although the stored checkpoint was held back for it.
+- Sync-down time stamp hold-back (see Sync down and the queue) does not apply to `RefreshSyncDownTarget`.
+- A held time stamp only helps if the next query can return the skipped record again, which is up to the query:
+  - A query that bounds or reorders the result (`LIMIT`, descending order) may leave the record outside the next result window although the stored checkpoint was held back for it.
+  - `BriefcaseSyncDownTarget` sends the held time stamp to the priming endpoint. When the priming stamp differs from the record's modification field, the endpoint can still exclude the skipped record. A skipped Briefcase record whose target-level modification date is missing holds the time stamp at the start of the run.
 - Queue entries are keyed by the record's `Id`. A sync down whose target uses another `idFieldName` drops the entries of the `Id` of the row the save replaced (read before the save, along the dotted path of `idFieldName` like SmartStore's upsert; none for a new row), not the entries of the id field's value, which can belong to an unrelated row.
 - A sync-down save whose SmartStore write returns `null` without an exception rolls back and fails the sync down (records and entries unchanged).
 
