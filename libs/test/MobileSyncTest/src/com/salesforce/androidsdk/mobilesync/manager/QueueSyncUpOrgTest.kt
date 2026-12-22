@@ -198,8 +198,8 @@ class QueueSyncUpOrgTest : SyncManagerTestCase() {
         assertNull(findRecord(ACCOUNTS, accountLocalId))
         assertNull(findRecord(CONTACTS, contactLocalId))
         val localContact = findRecord(CONTACTS, contactId)!!
-        // Documented limitation: the soup copy of the contact keeps the local account id until the next sync down
-        assertEquals(accountLocalId, localContact.getString(ACCOUNT_ID))
+        // The soup copy of the contact holds the server id of the account too
+        assertEquals(accountId, localContact.getString(ACCOUNT_ID))
         checkFlags(localContact, local = false, created = false, updated = false, deleted = false)
     }
 

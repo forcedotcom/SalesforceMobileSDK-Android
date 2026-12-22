@@ -913,6 +913,228 @@ class QueueSyncUpTaskTest {
 
     // endregion
 
+    // region Lookup fields of other records' rows after a CREATE (remap of record rows)
+
+    /** Runs the queue until the first request is answered, then stops: the rows are read between two replays */
+    private fun runUntilFirstRequestDone(): SyncState {
+        client.onRequest = { if (client.requests.size == 1) manager.stop() }
+        val sync = runQueueSync()
+        client.onRequest = null
+        return sync
+    }
+
+    private fun entryOf(recordId: String): JSONObject =
+        (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }.first { it.getString(SyncQueue.RECORD_ID) == recordId }
+
+    @Test
+    fun test_givenContactReferencingLocalAccount_whenAccountCreateAccepted_thenContactRowHasServerIdBeforeContactIsReplayed() {
+        manager.createLocal(ACCOUNTS, account("local_a"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_a").put("LastModifiedDate", "2020-01-01T00:00:00.000+0000"))
+        client.nextIds.addAll(listOf("001SA", "003SC"))
+        val before = findRecord(CONTACTS, "local_c")!!
+
+        val sync = runUntilFirstRequestDone()
+
+        assertEquals(SyncState.Status.STOPPED, sync.status)
+        assertEquals(listOf("POST Account"), client.requestLines())
+        // Persisted: read again from the store
+        val row = findRecord(CONTACTS, "local_c")!!
+        assertEquals("001SA", row.getString("AccountId"))
+        // Only the lookup field changed: dirty flags and modification date are as the write API left them
+        checkFlags(row, local = true, created = true, updated = false, deleted = false)
+        assertEquals("2020-01-01T00:00:00.000+0000", row.getString("LastModifiedDate"))
+        assertEquals(before.getString("LastName"), row.getString("LastName"))
+        // The rest of the run: the body carries the server id, the row is clean
+        manager.restart(false, null)
+        val resync = runResync(sync)
+        assertEquals(SyncState.Status.DONE, resync.status)
+        assertEquals("001SA", client.requests[1].getRequestBodyAsJson().getString("AccountId"))
+        val done = findRecord(CONTACTS, "003SC")!!
+        assertEquals("001SA", done.getString("AccountId"))
+        checkFlags(done, local = false, created = false, updated = false, deleted = false)
+    }
+
+    @Test
+    fun test_givenLaterLocalEditOfLookup_whenAccountCreateAccepted_thenLaterValueKept() {
+        manager.createLocal(ACCOUNTS, account("local_a"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_a"))
+        manager.updateLocal(CONTACTS, "local_c", JSONObject().put("AccountId", "001OTHER"))
+        client.nextIds.add("001SA")
+
+        runUntilFirstRequestDone()
+
+        assertEquals("001OTHER", findRecord(CONTACTS, "local_c")!!.getString("AccountId"))
+    }
+
+    @Test
+    fun test_givenOtherFieldsAndValues_whenAccountCreateAccepted_thenOnlyFieldsEqualToLocalIdAreRewritten() {
+        manager.createLocal(ACCOUNTS, account("local_a"))
+        manager.createLocal(
+            CONTACTS,
+            contact("local_c").put("AccountId", "local_a").put("ReportsToId", "local_a").put("Substring", "see local_a here")
+                .put("Prefixed", "local_a2").put("Plain", "003X").put("Nested", JSONObject().put("ref", "local_a"))
+        )
+        client.nextIds.add("001SA")
+
+        runUntilFirstRequestDone()
+
+        val row = findRecord(CONTACTS, "local_c")!!
+        assertEquals("001SA", row.getString("AccountId"))
+        assertEquals("001SA", row.getString("ReportsToId")) // a second lookup field
+        assertEquals("see local_a here", row.getString("Substring"))
+        assertEquals("local_a2", row.getString("Prefixed"))
+        assertEquals("003X", row.getString("Plain"))
+        assertEquals("local_a", row.getJSONObject("Nested").getString("ref"))
+        assertEquals("local_c", row.getString("Id"))
+    }
+
+    @Test
+    fun test_givenParkedContactCreate_whenAccountCreateAccepted_thenContactRowHasServerId() {
+        manager.createLocal(ACCOUNTS, account("local_a"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_a"))
+        park(1)
+        client.nextIds.add("001SA")
+
+        runQueueSync()
+
+        assertEquals("001SA", findRecord(CONTACTS, "local_c")!!.getString("AccountId"))
+        assertEquals(SyncQueue.Status.PARKED.name, entryOf("local_c").getString(SyncQueue.STATUS))
+    }
+
+    @Test
+    fun test_givenLocalIdsThatArePrefixesOfEachOther_whenFirstCreateAccepted_thenOnlyExactFieldsOfRowsAreRewritten() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        manager.createLocal(ACCOUNTS, account("local_10"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_10").put("Other", "local_1"))
+        client.nextIds.add("001ONE")
+
+        runUntilFirstRequestDone()
+
+        val row = findRecord(CONTACTS, "local_c")!!
+        assertEquals("local_10", row.getString("AccountId"))
+        assertEquals("001ONE", row.getString("Other"))
+    }
+
+    @Test
+    fun test_givenEntriesThatOnlyPassThePrefilter_whenCreateAccepted_thenTheirRowsAreNotNominated() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        // x only mentions local_10 in its entry, y only has local_1 in a nested value: both are returned by the entry query
+        manager.createLocal(CONTACTS, contact("local_x").put("AccountId", "local_10").put("Other", "local_1"))
+        manager.createLocal(CONTACTS, contact("local_y").put("Nested", JSONObject().put("r", "local_1")).put("Other", "local_1"))
+        for ((id, changes) in listOf(
+            "local_x" to JSONObject().put("AccountId", "local_10"),
+            "local_y" to JSONObject().put("Nested", JSONObject().put("r", "local_1"))
+        )) {
+            val entry = entryOf(id)
+            entry.put(SyncQueue.CHANGES, changes)
+            store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+        }
+        client.nextIds.add("001ONE")
+
+        runUntilFirstRequestDone()
+
+        // The rows hold local_1 in a field that their entries do not reference: not touched
+        assertEquals("local_1", findRecord(CONTACTS, "local_x")!!.getString("Other"))
+        assertEquals("local_1", findRecord(CONTACTS, "local_y")!!.getString("Other"))
+    }
+
+    @Test
+    fun test_givenSelfReference_whenCreateAccepted_thenRowHoldsItsServerIdInTheField() {
+        manager.createLocal(ACCOUNTS, account("local_a").put("ParentId", "local_a").put("Other", "003X"))
+        client.nextIds.add("001SA")
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        val row = findRecord(ACCOUNTS, "001SA")!!
+        assertEquals("001SA", row.getString("ParentId"))
+        assertEquals("003X", row.getString("Other"))
+    }
+
+    @Test
+    fun test_givenReferencingRowRemoved_whenCreateAccepted_thenSkippedWithoutError() {
+        manager.createLocal(ACCOUNTS, account("local_a"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_a"))
+        manager.createLocal(CONTACTS, contact("local_d").put("AccountId", "local_a"))
+        store.delete(CONTACTS, store.lookupSoupEntryId(CONTACTS, "Id", "local_c"))
+        client.nextIds.add("001SA")
+
+        val sync = runUntilFirstRequestDone()
+
+        assertEquals(SyncState.Status.STOPPED, sync.status)
+        assertEquals("001SA", findRecord(CONTACTS, "local_d")!!.getString("AccountId"))
+        assertNotNull(findRecord(ACCOUNTS, "001SA"))
+    }
+
+    @Test
+    fun test_givenCandidateSoupDroppedOrWithoutIdIndex_whenCreateAccepted_thenSkippedWithoutError() {
+        manager.createLocal(ACCOUNTS, account("local_a"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_a"))
+        manager.createLocal(CONTACTS, contact("local_d").put("AccountId", "local_a"))
+        manager.createLocal(CONTACTS, contact("local_e").put("AccountId", "local_a"))
+        // local_c: its entry names a soup that is gone; local_d: a soup without index on Id
+        store.registerSoup("noindex", arrayOf(IndexSpec("Name", SmartStore.Type.string)))
+        for ((id, soup) in listOf("local_c" to "gone", "local_d" to "noindex")) {
+            val entry = entryOf(id)
+            entry.put(SyncQueue.SOUP_NAME, soup)
+            store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+        }
+        client.nextIds.add("001SA")
+
+        val sync = runUntilFirstRequestDone()
+
+        assertEquals(SyncState.Status.STOPPED, sync.status)
+        assertEquals("001SA", findRecord(CONTACTS, "local_e")!!.getString("AccountId"))
+        assertNotNull(findRecord(ACCOUNTS, "001SA"))
+    }
+
+    @Test
+    fun test_givenFailureWritingTheReferencingRow_whenCreateAccepted_thenNothingIsChangedLocallyAndNextRunSucceeds() {
+        manager.createLocal(ACCOUNTS, account("local_a"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_a"))
+        client.nextIds.addAll(listOf("001SA", "001SA2", "003SC"))
+        QueueSyncUpTask.beforeRowRemapWrite = { _, _ -> throw SyncManager.MobileSyncException("injected") }
+        val sync = try {
+            runQueueSync()
+        } finally {
+            QueueSyncUpTask.beforeRowRemapWrite = null
+        }
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        // The transaction was rolled back: the CREATE is still queued, row and entries unchanged
+        assertEquals(2, queueEntries().length())
+        assertEquals(SyncQueue.Status.PENDING.name, entryOf("local_a").getString(SyncQueue.STATUS))
+        assertNotNull(findRecord(ACCOUNTS, "local_a"))
+        assertEquals("local_a", findRecord(CONTACTS, "local_c")!!.getString("AccountId"))
+        assertEquals("local_a", entryOf("local_c").getJSONObject(SyncQueue.CHANGES).getString("AccountId"))
+
+        // (the server already accepted the first POST: the retry sends a second plain POST, known limitation)
+        val resync = runResync(sync)
+
+        assertEquals(SyncState.Status.DONE, resync.status)
+        assertEquals(0, queueEntries().length())
+        assertEquals("001SA2", findRecord(CONTACTS, "003SC")!!.getString("AccountId"))
+    }
+
+    @Test
+    fun test_given404OnUpdateRecreated_whenReplayed_thenOtherRowsHoldingTheOldServerIdAreKept() {
+        insertCleanRecord(ACCOUNTS, "001U", "Account", mapOf("Phone" to "123"))
+        manager.updateLocal(ACCOUNTS, "001U", JSONObject().put("Name", "u1").put("Phone", "456"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "001U"))
+        client.nextIds.addAll(listOf("001NEW", "003SC"))
+        client.responder = { if (it.path.endsWith("Account/001U") && it.method.name == "PATCH" && client.requests.size == 1) Reply(404, """[{"errorCode":"NOT_FOUND","message":"gone"}]""") else null }
+
+        val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name", "Phone"), SyncState.MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertNotNull(findRecord(ACCOUNTS, "001NEW"))
+        // The entry of the contact was remapped (the body carries the new id), its row is not: the old id was a server id
+        assertEquals("001NEW", client.requests.last().getRequestBodyAsJson().getString("AccountId"))
+        assertEquals("001U", findRecord(CONTACTS, "003SC")!!.getString("AccountId"))
+    }
+
+    // endregion
+
     // region Review fixes
 
     @Test
