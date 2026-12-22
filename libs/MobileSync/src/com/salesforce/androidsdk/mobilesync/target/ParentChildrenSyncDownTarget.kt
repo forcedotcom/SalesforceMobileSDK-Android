@@ -319,6 +319,24 @@ open class ParentChildrenSyncDownTarget(
         return maxTimeStamp
     }
 
+    /**
+     * A skipped tree is fetched again by a reSync only if the time stamp is below its earliest member (the query requires the
+     * parent and each returned child to be newer than it): the minimum over the parent and its children, -1 if one has no usable date.
+     */
+    @Throws(JSONException::class)
+    override fun skippedTimeStamp(record: JSONObject): Long {
+        var min = super.getLatestModificationTimeStamp(JSONArray().put(record))
+        if (min < 0) return -1
+        val children = record.optJSONArray(childrenInfo.sobjectTypePlural) ?: return min
+        for (i in 0 until children.length()) {
+            val child = children.getJSONObject(i)
+            val stamp = getLatestModificationTimeStamp(JSONArray().put(child), childrenInfo.modificationDateFieldName)
+            if (stamp < 0) return -1
+            min = kotlin.math.min(min, stamp)
+        }
+        return min
+    }
+
     public override fun getDirtyRecordIdsSql(soupName: String, idField: String): String {
         return ParentChildrenSyncTargetHelper.getDirtyRecordIdsSql(
             parentInfo,
