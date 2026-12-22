@@ -937,13 +937,19 @@ class QueueSyncUpTaskTest {
 
         assertEquals(SyncState.Status.STOPPED, sync.status)
         assertEquals(listOf("POST Account"), client.requestLines())
-        // Persisted: read again from the store
+        // Persisted: read again from the store. (The SmartStore instance of a global store is cached by the SDK, so a second
+        // instance on the same database cannot be obtained without dropping it; every read below is a fresh query of the
+        // database, and the sync manager was stopped, so nothing is held in memory.)
         val row = findRecord(CONTACTS, "local_c")!!
         assertEquals("001SA", row.getString("AccountId"))
-        // Only the lookup field changed: dirty flags and modification date are as the write API left them
+        // Only the lookup field changed: the row is the one the write API left, flags and modification date included
         checkFlags(row, local = true, created = true, updated = false, deleted = false)
         assertEquals("2020-01-01T00:00:00.000+0000", row.getString("LastModifiedDate"))
-        assertEquals(before.getString("LastName"), row.getString("LastName"))
+        fun untouched(r: JSONObject) = JSONObject(r.toString()).also {
+            it.remove("AccountId"); it.remove(SmartStore.SOUP_LAST_MODIFIED_DATE)
+        }.toString()
+        assertEquals(untouched(before), untouched(row))
+        assertEquals("001SA", entryOf("local_c").getJSONObject(SyncQueue.CHANGES).getString("AccountId"))
         // The rest of the run: the body carries the server id, the row is clean
         manager.restart(false, null)
         val resync = runResync(sync)
@@ -1089,11 +1095,15 @@ class QueueSyncUpTaskTest {
     }
 
     @Test
-    fun test_givenFailureWritingTheReferencingRow_whenCreateAccepted_thenNothingIsChangedLocallyAndNextRunSucceeds() {
+    fun test_givenFailureWritingTheSecondReferencingRow_whenCreateAccepted_thenBothRowsAndQueueRevertAndNextRunSucceeds() {
         manager.createLocal(ACCOUNTS, account("local_a"))
-        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_a"))
-        client.nextIds.addAll(listOf("001SA", "001SA2", "003SC"))
-        QueueSyncUpTask.beforeRowRemapWrite = { _, _ -> throw SyncManager.MobileSyncException("injected") }
+        manager.createLocal(CONTACTS, contact("local_c1").put("AccountId", "local_a"))
+        manager.createLocal(CONTACTS, contact("local_c2").put("AccountId", "local_a"))
+        client.nextIds.addAll(listOf("001SA", "001SA2", "003S1", "003S2"))
+        val queueBefore = queueEntries().toString()
+        val rowsBefore = listOf("local_c1", "local_c2").map { findRecord(CONTACTS, it)!!.toString() }
+        var writes = 0
+        QueueSyncUpTask.beforeRowRemapWrite = { _, _ -> if (++writes == 2) throw SyncManager.MobileSyncException("injected") }
         val sync = try {
             runQueueSync()
         } finally {
@@ -1101,19 +1111,25 @@ class QueueSyncUpTaskTest {
         }
 
         assertEquals(SyncState.Status.FAILED, sync.status)
-        // The transaction was rolled back: the CREATE is still queued, row and entries unchanged
-        assertEquals(2, queueEntries().length())
+        // The first row write went through before the second failed; the transaction rolled both back
+        assertEquals(2, writes)
+        assertEquals(3, queueEntries().length())
         assertEquals(SyncQueue.Status.PENDING.name, entryOf("local_a").getString(SyncQueue.STATUS))
         assertNotNull(findRecord(ACCOUNTS, "local_a"))
-        assertEquals("local_a", findRecord(CONTACTS, "local_c")!!.getString("AccountId"))
-        assertEquals("local_a", entryOf("local_c").getJSONObject(SyncQueue.CHANGES).getString("AccountId"))
+        listOf("local_c1", "local_c2").forEachIndexed { i, id ->
+            assertEquals("local_a", findRecord(CONTACTS, id)!!.getString("AccountId"))
+            assertEquals("local_a", entryOf(id).getJSONObject(SyncQueue.CHANGES).getString("AccountId"))
+            assertEquals(rowsBefore[i], findRecord(CONTACTS, id)!!.toString())
+        }
+        assertEquals(queueBefore, queueEntries().toString())
 
         // (the server already accepted the first POST: the retry sends a second plain POST, known limitation)
         val resync = runResync(sync)
 
         assertEquals(SyncState.Status.DONE, resync.status)
         assertEquals(0, queueEntries().length())
-        assertEquals("001SA2", findRecord(CONTACTS, "003SC")!!.getString("AccountId"))
+        assertEquals("001SA2", findRecord(CONTACTS, "003S1")!!.getString("AccountId"))
+        assertEquals("001SA2", findRecord(CONTACTS, "003S2")!!.getString("AccountId"))
     }
 
     @Test
