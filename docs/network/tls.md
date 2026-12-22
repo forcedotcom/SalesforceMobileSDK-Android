@@ -27,13 +27,18 @@ clients and installs it process-wide:
 - Certificate validation still uses the platform's default `X509TrustManager`, so system and user CAs and the
   app's network security configuration apply as before. The trust manager factory is looked up skipping the
   SDK's own bundled provider instance, so installing it at position 1 does not change trust. A provider named
-  "Conscrypt" that the app installed itself is not skipped: it is the app's choice. The test app's network
+  "Conscrypt" that the app installed itself is not skipped: it is the app's choice. Each eligible provider is
+  tried through initialization and manager selection (one that fails does not hide a working one), and there is
+  no unqualified retry that could select the excluded provider: if none works, the bundled setup fails. The
+  bundled Conscrypt 2.10.0 provider does not offer a `TrustManagerFactory` on the tested devices, so installing
+  it process-wide does not change the default trust manager of independent clients (a test asserts this). The test app's network
   security configuration trusts a test CA for `localhost`; tests verify a server certificate signed by that CA is
   accepted and one from another CA is rejected through the production client builder.
 - If the bundled provider cannot be initialized, the SDK logs a warning and configures the client explicitly
   with an `SSLContext` from a TLS provider other than its own bundled one, trying each in turn. The fallback does
   not rely on provider order, so it does not pick the bundled provider even if it was already installed
-  process-wide. If no other provider can be configured, the SDK removes the bundled provider it installed.
+  process-wide. If the bundled provider itself fails after it was installed, the SDK withdraws the process-wide
+  install it made. If no other provider can be configured, the SDK removes the bundled provider it installed.
 - The bundled provider is installed process-wide only after a trial `SSLContext` built from it succeeded.
 - A server that does not support ML-KEM (or TLS 1.3) still works: the handshake falls back to classical key
   exchange or TLS 1.2.

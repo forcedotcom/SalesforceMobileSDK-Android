@@ -96,6 +96,10 @@ public class HttpAccess {
     private static final Set<SSLSocketFactory> BUNDLED_SOCKET_FACTORIES =
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
 
+    // Socket factories created by the explicit device-provider fallback (tests only).
+    private static final Set<SSLSocketFactory> DEVICE_SOCKET_FACTORIES =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
     // Test seam: makes the bundled TLS setup fail, to exercise the fallback to the device's provider.
     @VisibleForTesting
     static volatile boolean forceBundledSetupFailure = false;
@@ -249,6 +253,12 @@ public class HttpAccess {
         updateFeatureFlags();
     }
 
+    /** True if the socket factory was created by the SDK's explicit fallback to a device TLS provider. */
+    @VisibleForTesting
+    static boolean isDeviceSocketFactory(SSLSocketFactory factory) {
+        return DEVICE_SOCKET_FACTORIES.contains(factory);
+    }
+
     /** True if the socket factory was created from the bundled provider by the SDK. */
     @VisibleForTesting
     static boolean isBundledSocketFactory(SSLSocketFactory factory) {
@@ -372,13 +382,24 @@ public class HttpAccess {
             updateFeatureFlags();
             return;
         }
+        boolean providerFailed = false;
         try {
             final X509TrustManager trustManager = defaultTrustManager();
-            builder.sslSocketFactory(createConscryptSocketFactory(trustManager), trustManager);
-            bundledConscryptInUse = true;
+            try {
+                builder.sslSocketFactory(createConscryptSocketFactory(trustManager), trustManager);
+                bundledConscryptInUse = true;
+            } catch (Exception | LinkageError e) {
+                providerFailed = true;
+                throw e;
+            }
         } catch (Exception | LinkageError e) {
             bundledConscryptInUse = false;
             SalesforceSDKLogger.w(TAG, "Bundled Conscrypt unavailable, using the device TLS provider", e);
+            if (providerFailed) {
+                // The bundled provider itself failed: withdraw the process-wide promotion so that
+                // independent clients do not keep selecting it while SDK requests recover.
+                removeOwnedProvider();
+            }
             if (!applyDeviceTls(builder)) {
                 // The builder would otherwise implicitly pick the promoted SDK provider that just failed.
                 removeOwnedProvider();
@@ -409,7 +430,9 @@ public class HttpAccess {
                 final X509TrustManager trustManager = defaultTrustManager();
                 final SSLContext sslContext = SSLContext.getInstance("TLS", provider);
                 sslContext.init(null, new TrustManager[]{trustManager}, null);
-                builder.sslSocketFactory(sslContext.getSocketFactory(), trustManager);
+                final SSLSocketFactory factory = sslContext.getSocketFactory();
+                DEVICE_SOCKET_FACTORIES.add(factory);
+                builder.sslSocketFactory(factory, trustManager);
                 return true;
             } catch (Exception | LinkageError e) {
                 // A failure of one candidate (including a linkage error) moves on to the next one.
@@ -449,28 +472,35 @@ public class HttpAccess {
     private static X509TrustManager defaultTrustManager() throws Exception {
         // Looked up while skipping the SDK's own bundled provider instance: it may be at position 1 and
         // its trust manager need not honor the app's network security configuration. A provider of the
-        // same name that the app installed is the app's choice and is not skipped.
+        // same name that the app installed is the app's choice and is not skipped. Each eligible provider
+        // is tried through initialization and manager selection; one that fails does not hide a working
+        // one. There is no unqualified fallback (it could select the provider that was excluded), so an
+        // exhausted search is a failure.
         final String algorithm = TrustManagerFactory.getDefaultAlgorithm();
-        TrustManagerFactory factory = null;
         final Provider[] providers = Security.getProviders("TrustManagerFactory." + algorithm);
+        Exception lastFailure = null;
         if (providers != null) {
             for (final Provider provider : providers) {
-                if (provider != conscryptProvider) {
-                    factory = TrustManagerFactory.getInstance(algorithm, provider);
-                    break;
+                if (provider == conscryptProvider) {
+                    continue;
+                }
+                try {
+                    final TrustManagerFactory factory = TrustManagerFactory.getInstance(algorithm, provider);
+                    factory.init((KeyStore) null);
+                    for (final TrustManager trustManager : factory.getTrustManagers()) {
+                        if (trustManager instanceof X509TrustManager) {
+                            return (X509TrustManager) trustManager;
+                        }
+                    }
+                } catch (Exception | LinkageError e) {
+                    SalesforceSDKLogger.w(TAG, "Trust manager provider unusable: " + provider.getName(), e);
+                    if (e instanceof Exception) {
+                        lastFailure = (Exception) e;
+                    }
                 }
             }
         }
-        if (factory == null) {
-            factory = TrustManagerFactory.getInstance(algorithm);
-        }
-        factory.init((KeyStore) null);
-        for (final TrustManager trustManager : factory.getTrustManagers()) {
-            if (trustManager instanceof X509TrustManager) {
-                return (X509TrustManager) trustManager;
-            }
-        }
-        throw new IllegalStateException("No X509TrustManager available");
+        throw new IllegalStateException("No X509TrustManager available from a provider other than the SDK's", lastFailure);
     }
 
     /**

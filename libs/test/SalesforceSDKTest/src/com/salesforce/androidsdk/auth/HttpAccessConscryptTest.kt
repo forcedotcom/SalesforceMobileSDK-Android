@@ -46,6 +46,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assume.assumeTrue
@@ -125,6 +126,8 @@ class HttpAccessConscryptTest {
         assertNull(Security.getProvider(CONSCRYPT))
         assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
         assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+        // The builder was configured explicitly with a device provider, not left to an implicit pick.
+        assertTrue(HttpAccess.isDeviceSocketFactory(httpAccess.createNewClientBuilder().build().sslSocketFactory))
     }
 
     @Test
@@ -132,10 +135,52 @@ class HttpAccessConscryptTest {
         httpAccess.createNewClientBuilder()
         assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
         HttpAccess.forceBundledSetupFailure = true
-        // Not the bundled factory, and not an implicit pick of the promoted provider: the builder
-        // got an SSLContext from a provider other than the SDK's Conscrypt.
-        assertFalse(usesBundledConscrypt())
+        // Not the bundled factory, and not an implicit pick of the promoted provider: the client uses the
+        // factory the SDK created explicitly from a device provider (an implicit pick would be unrecorded).
+        val client = httpAccess.createNewClientBuilder().build()
+        assertFalse(HttpAccess.isBundledSocketFactory(client.sslSocketFactory))
+        assertTrue(HttpAccess.isDeviceSocketFactory(client.sslSocketFactory))
         assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        // The bundled provider failed, so its process-wide promotion is withdrawn even though the fallback worked.
+        assertNull(Security.getProvider(CONSCRYPT))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+    }
+
+    @Test
+    fun test_givenPromotedProvider_whenIndependentClientLooksUpTrustManager_thenGetsNonSdkProvider() {
+        httpAccess.createNewClientBuilder()
+        val sdkProvider = HttpAccess.getConscryptProvider()
+        assertSame(sdkProvider, Security.getProvider(CONSCRYPT))
+        // Promotion must not change the default trust manager for clients that do not use the SDK's context.
+        val factory = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm())
+        assertNotSame(sdkProvider, factory.provider)
+        assertNull(sdkProvider.getService("TrustManagerFactory", factory.algorithm))
+    }
+
+    @Test
+    fun test_givenFirstTrustManagerProviderFails_whenBuilderCreated_thenNextProviderIsUsed() {
+        val broken = object : Provider("BrokenTmf", 1.0, "test") {
+            init { put("TrustManagerFactory.PKIX", BrokenTrustManagerFactory::class.java.name) }
+        }
+        Security.insertProviderAt(broken, 1)
+        assertSame(broken, Security.getProviders("TrustManagerFactory.PKIX")[0])
+        assertTrue(usesBundledConscrypt())
+    }
+
+    @Test
+    fun test_givenNoUsableTrustManagerProvider_whenBuilderCreated_thenDoesNotThrowAndIsNotConfigured() {
+        Security.getProviders("TrustManagerFactory.PKIX")?.forEach { Security.removeProvider(it.name) }
+        httpAccess.createNewClientBuilder()
+        assertFalse(HttpAccess.isBundledConscryptInUse())
+        // No implicit retry that could select the excluded SDK provider; it is not left promoted either.
+        assertNull(Security.getProvider(CONSCRYPT))
+    }
+
+    /** A trust manager factory that fails to initialize, to check that lookup moves on to the next provider. */
+    class BrokenTrustManagerFactory : javax.net.ssl.TrustManagerFactorySpi() {
+        override fun engineInit(ks: java.security.KeyStore?) = throw java.security.KeyStoreException("broken")
+        override fun engineInit(spec: javax.net.ssl.ManagerFactoryParameters?) = throw java.security.KeyStoreException("broken")
+        override fun engineGetTrustManagers(): Array<javax.net.ssl.TrustManager> = emptyArray()
     }
 
     @Test
@@ -348,6 +393,7 @@ class HttpAccessConscryptTest {
     fun test_givenServerCertTrustedByNetworkSecurityConfig_whenRequest_thenHandshakeSucceeds() {
         val server = startLocalhostServer(loadNscServerCertificate())
         try {
+            promoteAndAssertProvider()
             val client = httpAccess.createNewClientBuilder().build()
             // The trust decision must come from the bundled provider, not from a fallback to device TLS.
             assertTrue(HttpAccess.isBundledSocketFactory(client.sslSocketFactory))
@@ -364,6 +410,7 @@ class HttpAccessConscryptTest {
         val untrusted = HeldCertificate.Builder().addSubjectAlternativeName("localhost").build()
         val server = startLocalhostServer(untrusted)
         try {
+            promoteAndAssertProvider()
             val client = httpAccess.createNewClientBuilder().build()
             assertTrue(HttpAccess.isBundledSocketFactory(client.sslSocketFactory))
             client.newCall(Request.Builder().url(server.url("/")).build()).execute().close()
@@ -374,6 +421,15 @@ class HttpAccessConscryptTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    /**
+     * Promotes the SDK provider first and asserts it is installed, so that the client that makes the request
+     * is built after promotion (a later builder is the one that could be affected by the promoted provider).
+     */
+    private fun promoteAndAssertProvider() {
+        httpAccess.createNewClientBuilder()
+        assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
     }
 
     private fun loadNscServerCertificate(): HeldCertificate {
