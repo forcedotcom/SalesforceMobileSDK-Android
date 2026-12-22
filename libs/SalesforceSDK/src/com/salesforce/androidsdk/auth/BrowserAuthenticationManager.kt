@@ -225,27 +225,14 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         sdkManager: SalesforceSDKManager = SalesforceSDKManager.getInstance(),
         callbackSchemeRegistered: (String) -> Boolean = ::isCallbackSchemeRegistered,
     ) {
-        // Snapshot attempt context.
-        attemptOAuthConfig = oAuthConfig
-        attemptCodeVerifier = codeVerifier
-        attemptIsAdminLogin = isAdminLogin
-        attemptLoginServerUrl = loginServerUrl
-        attemptPendingCredentialsId = pendingCredentialsId
-
-        // Store callbacks.
+        // Store callbacks first so they are available for onLaunchFailed even on early exit.
         this.onCompleted = onCompleted
         this.onCancelled = onCancelled
 
-        // Mark the most recent attempt as browser-based; explicitly clear the admin flag for
-        // non-admin attempts so a previous admin completion does not bleed into this one.
-        isCompletedViaBrowserTab = true
-        isCompletedViaAdminTab = isAdminLogin
-
-        // Reset state machine for a fresh attempt.
-        resultHandled = false
-        pendingCancellation = false
-
-        // Validate redirect URI scheme before attempting to launch.
+        // Validate the redirect URI scheme BEFORE committing to this attempt. If we mutated
+        // the attempt context first, a validation failure would overwrite a live in-flight
+        // attempt's context, causing that attempt's subsequent redirect to be delivered with
+        // the wrong verifier, server, or credentials ID.
         if (!callbackSchemeRegistered(oAuthConfig.redirectUri)) {
             val scheme = oAuthConfig.redirectUri.toUri().scheme?.lowercase()
                 ?: oAuthConfig.redirectUri
@@ -266,6 +253,21 @@ internal class BrowserAuthenticationManager(private val context: Context) {
             }
             return
         }
+
+        // Scheme check passed — now commit to this attempt. All state mutations happen here
+        // so a validation failure above leaves a live in-flight attempt's context intact.
+        attemptOAuthConfig = oAuthConfig
+        attemptCodeVerifier = codeVerifier
+        attemptIsAdminLogin = isAdminLogin
+        attemptLoginServerUrl = loginServerUrl
+        attemptPendingCredentialsId = pendingCredentialsId
+        // Mark browser-based; clear admin flag for non-admin so a previous admin completion
+        // does not bleed into this one.
+        isCompletedViaBrowserTab = true
+        isCompletedViaAdminTab = isAdminLogin
+        // Reset state machine for a fresh attempt.
+        resultHandled = false
+        pendingCancellation = false
 
         val customTabBrowser = sdkManager.customTabBrowser
         val customTabBrowserExists = doesBrowserExist(customTabBrowser)
