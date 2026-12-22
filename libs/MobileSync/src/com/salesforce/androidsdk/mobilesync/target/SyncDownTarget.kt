@@ -352,8 +352,10 @@ abstract class SyncDownTarget : SyncTarget {
         }
         if (hasCustomSaver()) {
             val toSave = recordsToSave(syncManager, soupName, records)
+            // Computed before the saver runs: a saver may consume or replace the entries of the array
+            val skippedNow = skippedRecords(records, toSave)
             saveRecordsToLocalStore(syncManager, soupName, toSave, syncId)
-            skippedOfLastSave = skippedRecords(records, toSave)
+            skippedOfLastSave = skippedNow
             return
         }
         val smartStore = syncManager.smartStore
@@ -362,8 +364,10 @@ abstract class SyncDownTarget : SyncTarget {
             try {
                 smartStore.beginTransaction()
                 val toSave = recordsToSave(syncManager, soupName, records)
+                // Computed before the saver runs: a saver may consume or replace the entries of the array
+                val skippedNow = skippedRecords(records, toSave)
                 saveRecordsToLocalStore(syncManager, soupName, toSave, syncId)
-                skipped = skippedRecords(records, toSave)
+                skipped = skippedNow
                 smartStore.setTransactionSuccessful()
             } finally {
                 smartStore.endTransaction()

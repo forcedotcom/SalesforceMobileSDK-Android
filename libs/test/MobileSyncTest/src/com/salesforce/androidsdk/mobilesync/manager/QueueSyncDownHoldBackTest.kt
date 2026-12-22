@@ -137,10 +137,16 @@ class QueueSyncDownHoldBackTest {
     fun test_givenSkippedRecordOnFirstPageOnly_whenSyncDown_thenCapPersistsAcrossPages() {
         insertCleanRecord(ACCOUNTS, "001B")
         manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "local-b"))
-        serveAccounts(listOf(Rec("001A", "a", T1), Rec("001B", "b", T2), Rec("001C", "c", T3), Rec("001D", "d", T4)), pageSize = 2)
+        val created = manager.createSyncDown(SoqlSyncDownTarget(SOQL_SORTED), SyncOptions.optionsForSyncDown(MergeMode.LEAVE_IF_CHANGED), ACCOUNTS, null)
+        var persistedAfterPageOne: Long? = null
+        serveAccounts(listOf(Rec("001A", "a", T1), Rec("001B", "b", T2), Rec("001C", "c", T3), Rec("001D", "d", T4)), pageSize = 2) { page ->
+            if (page == 1) persistedAfterPageOne = stored(created)
+        }
 
-        val sync = runSyncDown(SOQL_SORTED, MergeMode.LEAVE_IF_CHANGED)
+        val sync = runCreated(created)
 
+        // Sorted target: the checkpoint is persisted page by page, already held below the skipped record after page one
+        assertEquals(T2 - 1, persistedAfterPageOne)
         assertEquals(SyncState.Status.DONE, sync.status)
         assertEquals(T2 - 1, stored(sync))
         assertEquals("d", name("001D"))
@@ -167,11 +173,20 @@ class QueueSyncDownHoldBackTest {
     fun test_givenUnsortedTarget_whenSyncDownSkipsRecord_thenCappedAtEndOfRun() {
         insertCleanRecord(ACCOUNTS, "001B")
         manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "local-b"))
-        serveAccounts(listOf(Rec("001A", "a", T1), Rec("001B", "b", T2), Rec("001C", "c", T3)))
+        val created = manager.createSyncDown(SoqlSyncDownTarget(SOQL_UNSORTED), SyncOptions.optionsForSyncDown(MergeMode.LEAVE_IF_CHANGED), ACCOUNTS, null)
+        val startValue = stored(created)
+        var persistedAfterPageOne: Long? = null
+        serveAccounts(listOf(Rec("001A", "a", T1), Rec("001B", "b", T2), Rec("001C", "c", T3)), pageSize = 2) { page ->
+            if (page == 1) persistedAfterPageOne = stored(created)
+        }
 
-        val sync = runSyncDown(SOQL_UNSORTED, MergeMode.LEAVE_IF_CHANGED)
+        val sync = runCreated(created)
 
+        // Unsorted target: nothing is persisted before the end of the run
+        assertEquals(startValue, persistedAfterPageOne)
+        assertEquals(SyncState.Status.DONE, sync.status)
         assertEquals(T2 - 1, stored(sync))
+        assertEquals("c", name("001C"))
     }
 
     @Test
@@ -189,6 +204,28 @@ class QueueSyncDownHoldBackTest {
     }
 
     @Test
+    fun test_givenCustomSaverThatConsumesTheArray_whenSyncDown_thenOnlyTheRecordsTheSdkSkippedHoldTheTimeStamp() {
+        insertCleanRecord(ACCOUNTS, "001B")
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "local-b"))
+        serveAccounts(listOf(Rec("001A", "a", T1), Rec("001B", "b", T2), Rec("001C", "c", T3)))
+        val target = object : SoqlSyncDownTarget(SOQL_SORTED) {
+            override fun saveRecordsToLocalStore(syncManager: SyncManager, soupName: String, records: JSONArray, syncId: Long) {
+                super.saveRecordsToLocalStore(syncManager, soupName, records, syncId)
+                while (records.length() > 0) records.remove(0) // the app's saver empties the array it was given
+            }
+        }
+
+        val sync = runTask(target, MergeMode.LEAVE_IF_CHANGED, start = -1)
+
+        // The records the saver consumed (A) are not mistaken for skipped ones: only B holds the time stamp
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(T2 - 1, sync.maxTimeStamp)
+        assertEquals("a", name("001A"))
+        assertEquals("c", name("001C"))
+        assertEquals("local-b", name("001B"))
+    }
+
+    @Test
     fun test_givenSkippedRecordWithoutDate_whenSyncDown_thenTimeStampStaysAtRunStart() {
         insertCleanRecord(ACCOUNTS, "001B")
         manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "local-b"))
@@ -201,6 +238,10 @@ class QueueSyncDownHoldBackTest {
 
         val sync = runTask(target, MergeMode.LEAVE_IF_CHANGED, start = T1 - 500)
 
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals("a", name("001A"))
+        assertEquals("c", name("001C"))
+        assertEquals("local-b", name("001B"))
         assertEquals(T1 - 500, sync.maxTimeStamp)
     }
 
@@ -217,6 +258,10 @@ class QueueSyncDownHoldBackTest {
 
         val sync = runTask(target, MergeMode.LEAVE_IF_CHANGED, start = T2 + 500)
 
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals("a", name("001A"))
+        assertEquals("c", name("001C"))
+        assertEquals("local-b", name("001B"))
         assertEquals(T2 + 500, sync.maxTimeStamp)
     }
 
@@ -246,6 +291,37 @@ class QueueSyncDownHoldBackTest {
         val fourth = runResync(third)
         assertEquals(listOf(T2 - 1), cutoffs.last())
         assertEquals(T3, stored(fourth))
+    }
+
+    @Test
+    fun test_givenSortedRunStoppedAtPageTwoAfterPageOneSkipped_whenReSync_thenCutoffIsStoppedCheckpointMinusOneMs() {
+        insertCleanRecord(ACCOUNTS, "001B")
+        manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "local-b"))
+        val created = manager.createSyncDown(SoqlSyncDownTarget(SOQL_SORTED), SyncOptions.optionsForSyncDown(MergeMode.LEAVE_IF_CHANGED), ACCOUNTS, null)
+        var stopAsked = false
+        serveAccounts(listOf(Rec("001A", "a", T1), Rec("001B", "b", T2), Rec("001C", "c", T3), Rec("001D", "d", T4)), pageSize = 2) { page ->
+            if (page == 1 && !stopAsked) { // the first run is asked to stop as it requests page two
+                stopAsked = true
+                manager.stop()
+            }
+        }
+
+        val stopped = runCreated(created)
+
+        assertEquals(SyncState.Status.STOPPED, stopped.status)
+        assertEquals(T2 - 1, stored(stopped)) // persisted checkpoint: held below the skipped record of page one
+        assertEquals("a", name("001A"))
+        assertEquals(null, name("001C")) // page two was not saved
+
+        manager.restart(false, null)
+        cleanRecord(ACCOUNTS, "001B")
+        val resync = runResync(stopped)
+
+        assertEquals(listOf(T2 - 2), cutoffs.last()) // reSync after a stop subtracts 1 ms from the stored value
+        assertEquals(SyncState.Status.DONE, resync.status)
+        assertEquals("b", name("001B"))
+        assertEquals("d", name("001D"))
+        assertEquals(T4, stored(resync))
     }
 
     // endregion
@@ -297,12 +373,25 @@ class QueueSyncDownHoldBackTest {
     fun test_givenBriefcaseWithDirtyRecord_whenSyncDown_thenHeldAtItsTargetLevelModificationDate() {
         insertCleanRecord(ACCOUNTS, "001B")
         manager.updateLocal(ACCOUNTS, "001B", JSONObject().put("Name", "local-b"))
-        val page = JSONArray().put(account("001A", "a", T1)).put(account("001B", "b", T2)).put(account("001C", "c", T3))
+        // The per-object field (SystemModstamp) is dated differently from the target-level LastModifiedDate: the hold-back
+        // must come from the target-level one (the one the checkpoint of the target is made of)
+        fun withStamp(r: JSONObject, ms: Long) = r.put("SystemModstamp", iso(ms))
+        val page = JSONArray().put(withStamp(account("001A", "a", T1), T3 + 900)).put(withStamp(account("001B", "b", T2), T1 + 300))
+            .put(withStamp(account("001C", "c", T3), T4 + 900))
+        val target = object : BriefcaseSyncDownTarget(
+            listOf(BriefcaseObjectInfo(ACCOUNTS, "Account", listOf("Id", "Name"), null, "SystemModstamp"))
+        ) {
+            override fun startFetch(syncManager: SyncManager, maxTimeStamp: Long): JSONArray = page
+            override fun continueFetch(syncManager: SyncManager): JSONArray? = null
+        }
 
-        val sync = runTask(briefcase(page), MergeMode.LEAVE_IF_CHANGED, start = -1)
+        val sync = runTask(target, MergeMode.LEAVE_IF_CHANGED, start = -1)
 
+        assertEquals(SyncState.Status.DONE, sync.status)
         assertEquals(T2 - 1, sync.maxTimeStamp)
         assertEquals("local-b", name("001B"))
+        assertEquals("a", name("001A"))
+        assertEquals("c", name("001C"))
     }
 
     @Test
@@ -319,6 +408,10 @@ class QueueSyncDownHoldBackTest {
 
         val sync = runTask(target, MergeMode.LEAVE_IF_CHANGED, start = T1 - 500)
 
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals("a", name("001A"))
+        assertEquals("c", name("001C"))
+        assertEquals("local-b", name("001B"))
         assertEquals(T1 - 500, sync.maxTimeStamp)
     }
 
@@ -440,6 +533,12 @@ class QueueSyncDownHoldBackTest {
 
     private fun runSyncDown(target: SyncDownTarget, mergeMode: MergeMode): SyncState {
         val sync = manager.createSyncDown(target, SyncOptions.optionsForSyncDown(mergeMode), ACCOUNTS, null)
+        val callbacks = SyncUpdateCallbackQueue(sync.id)
+        manager.runSync(sync, callbacks)
+        return waitTerminal(callbacks, sync.id)
+    }
+
+    private fun runCreated(sync: SyncState): SyncState {
         val callbacks = SyncUpdateCallbackQueue(sync.id)
         manager.runSync(sync, callbacks)
         return waitTerminal(callbacks, sync.id)
