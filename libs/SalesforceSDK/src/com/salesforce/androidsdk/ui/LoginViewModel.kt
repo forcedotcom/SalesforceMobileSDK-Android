@@ -555,9 +555,11 @@ open class LoginViewModel(
             clearCookies()
         }
         val effectiveConfig = oAuthConfigOverride ?: oAuthConfig
-        // Use the override's consumerKey directly when supplied; fall back to the computed
-        // consumerKey property (which also handles the deprecated clientId override).
-        val effectiveConsumerKey = if (oAuthConfigOverride != null) oAuthConfigOverride.consumerKey else consumerKey
+        // Mirror the effectiveConsumerKey logic from doCodeExchange: honour the deprecated
+        // clientId override for account creation too.
+        @Suppress("DEPRECATION")
+        val effectiveConsumerKey = if (clientId != bootConfig.remoteAccessConsumerKey) clientId
+                                   else effectiveConfig.consumerKey
         onAuthFlowComplete(
             tokenResponse = tr,
             loginServer = loginServer ?: selectedServer.value ?: "",
@@ -754,7 +756,12 @@ open class LoginViewModel(
             val verifier = codeVerifierOverride
                 ?: if (isUsingFrontDoorBridge) frontdoorBridgeCodeVerifier else codeVerifier
             val effectiveConfig = oAuthConfigOverride ?: oAuthConfig
-            val effectiveConsumerKey = if (oAuthConfigOverride != null) oAuthConfigOverride.consumerKey else consumerKey
+            // Preserve the deprecated clientId override regardless of which config is active.
+            // If clientId was set to a value other than the boot config's key, honour it for
+            // both the WebView path and the browser path. Otherwise, use the config's key.
+            @Suppress("DEPRECATION")
+            val effectiveConsumerKey = if (clientId != bootConfig.remoteAccessConsumerKey) clientId
+                                       else effectiveConfig.consumerKey
 
             // When the browser path sets pendingCredentialsIdOverrideSet=true, use the override
             // even if it is null (non-DPoP launch → generate a fresh UUID). This prevents
