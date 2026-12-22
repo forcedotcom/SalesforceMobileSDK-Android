@@ -740,6 +740,12 @@ class LoginViewModelTest {
      */
     @Test
     fun buildBrowserOnCompleted_nullCapturedId_doesNotStealLiveDpopId() {
+        // Declare mockVm here so it is accessible both inside runOnMainSync and in verify().
+        val mockVm = mockk<com.salesforce.androidsdk.ui.LoginViewModel>(relaxed = true)
+        every { mockVm.pendingCredentialsIdentifier } returns "live-dpop-id"
+        every { mockVm.authFinished } returns androidx.compose.runtime.mutableStateOf(false)
+        every { mockVm.singleServerCustomTabActivity } returns false
+
         mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
         val capturedCredId = slot<String>()
         every {
@@ -753,10 +759,6 @@ class LoginViewModelTest {
                 // Use a LoginActivity subclass with a mock ViewModel (same pattern as
                 // LoginActivityCancellationTest) so the Activity is not attached to the
                 // Application instance and viewModel access does not throw.
-                val mockVm = mockk<com.salesforce.androidsdk.ui.LoginViewModel>(relaxed = true)
-                every { mockVm.pendingCredentialsIdentifier } returns "live-dpop-id"
-                every { mockVm.authFinished } returns androidx.compose.runtime.mutableStateOf(false)
-                every { mockVm.singleServerCustomTabActivity } returns false
                 val activity = object : com.salesforce.androidsdk.ui.LoginActivity() {
                     override val viewModel = mockVm
                 }
@@ -778,9 +780,24 @@ class LoginViewModelTest {
             unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
         }
 
-        // If the browser callback correctly sets pendingCredentialsIdOverrideSet=true with
-        // null override, doCodeExchange generates a fresh UUID (not "live-dpop-id").
-        // The exchange throws immediately after capture, so capturedCredId is set.
+        // Assert that the production callback passed pendingCredentialsIdOverrideSet=true and
+        // pendingCredentialsIdOverride=null to onWebServerFlowComplete. This is the definitive
+        // check: if the flag were omitted, doCodeExchange would take the legacy branch and
+        // could steal a live DPoP ID.
+        verify {
+            mockVm.onWebServerFlowComplete(
+                any(),         // code
+                any(), any(),  // error callbacks
+                loginServer = any(),
+                codeVerifierOverride = any(),
+                oAuthConfigOverride = any(),
+                pendingCredentialsIdOverride = null,
+                pendingCredentialsIdOverrideSet = true,
+                consumerKeyOverride = any(),
+                onAuthFlowFinished = any(),
+            )
+        }
+        // Also verify exchange argument when the exchange was actually attempted.
         if (capturedCredId.isCaptured) {
             assertNotEquals(
                 "buildBrowserOnCompleted must not steal the live DPoP ID via browser path",
@@ -788,9 +805,6 @@ class LoginViewModelTest {
                 capturedCredId.captured,
             )
         }
-        // Note: if the exchange was not attempted (e.g. SDK setup missing), the test passes
-        // vacuously; the ViewModel-level test doCodeExchange_browserPathNullOverride_doesNotStealLiveDpopId
-        // provides definitive coverage. This test adds end-to-end callback-path coverage.
     }
 
     // endregion

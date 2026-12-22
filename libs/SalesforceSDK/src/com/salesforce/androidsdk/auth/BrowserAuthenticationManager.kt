@@ -410,7 +410,10 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         attemptOAuthConfig = savedState.getParcelable(KEY_OAUTH_CONFIG)
         attemptLoginServerUrl = savedState.getString(KEY_LOGIN_SERVER_URL, "")
         attemptPendingCredentialsId = savedState.getString(KEY_PENDING_CREDENTIALS_ID)
+        // Fall back to the config's own consumerKey when the bundle lacks the resolved key
+        // (older save format or first restore after key was added).
         attemptResolvedConsumerKey = savedState.getString(KEY_RESOLVED_CONSUMER_KEY, "")
+            .ifEmpty { attemptOAuthConfig?.consumerKey ?: "" }
     }
 
     // endregion

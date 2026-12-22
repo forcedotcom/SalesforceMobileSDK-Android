@@ -802,7 +802,8 @@ open class LoginViewModel(
                     id
                 }
                 else ->
-                    pendingCredentialsIdentifier?.also { pendingCredentialsIdentifier = null }
+                    // Use getAndSet for atomic read-and-clear on the legacy / WebView path.
+                    _pendingCredentialsIdentifier.getAndSet(null)
                         ?: java.util.UUID.randomUUID().toString()
             }
 
