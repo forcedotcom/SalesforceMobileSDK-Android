@@ -308,6 +308,7 @@ open class LoginActivity : FragmentActivity() {
         val codeVerifier: String,
         val loginServerUrl: String,
         val pendingCredentialsId: String?,
+        val resolvedConsumerKey: String,
     )
 
     @VisibleForTesting
@@ -997,6 +998,7 @@ open class LoginActivity : FragmentActivity() {
         launcher: androidx.activity.result.ActivityResultLauncher<Intent>,
         callbackSchemeRegistered: (String) -> Boolean = browserAuthManager::isCallbackSchemeRegistered,
     ) {
+        @Suppress("DEPRECATION") val snapConsumerKey = viewModel.consumerKey
         browserAuthManager.launch(
             url = loginUrl,
             launcher = launcher,
@@ -1008,6 +1010,7 @@ open class LoginActivity : FragmentActivity() {
             onCancelled = buildBrowserOnCancelled(),
             pendingCredentialsId = viewModel.pendingCredentialsIdentifier,
             loginServerUrl = viewModel.selectedServer.value ?: "",
+            resolvedConsumerKey = snapConsumerKey,
             topBarColor = viewModel.topBarColor,
             callbackSchemeRegistered = callbackSchemeRegistered,
         )
@@ -1081,11 +1084,13 @@ open class LoginActivity : FragmentActivity() {
             // Snapshot the entire attempt context NOW so the deferred launch uses the same
             // server, verifier, and DPoP key ID as the authorization URL — even if the user
             // changes server selection while the biometric prompt is on screen.
+            @Suppress("DEPRECATION")
             suppressedAttemptContext = DeferredAttemptContext(
                 oAuthConfig = viewModel.oAuthConfig,
                 codeVerifier = viewModel.codeVerifier ?: "",
                 loginServerUrl = viewModel.selectedServer.value ?: "",
                 pendingCredentialsId = viewModel.pendingCredentialsIdentifier,
+                resolvedConsumerKey = viewModel.consumerKey,
             )
         } else {
             launchBrowserCustomTab(url, customTabLauncher, isAdminLogin = false)
@@ -1121,14 +1126,15 @@ open class LoginActivity : FragmentActivity() {
         val pendingCredentialsId: String? =
             if (deferredContext != null) deferredContext.pendingCredentialsId
             else viewModel.pendingCredentialsIdentifier
+        @Suppress("DEPRECATION")
+        val resolvedConsumerKey: String = deferredContext?.resolvedConsumerKey ?: viewModel.consumerKey
         // A-marker and BW global must be registered BEFORE manager.launch() builds the
         // authorization URL, because getUserAgent() (called inside buildAuthorizeUrl) reads
-        // registered features into the sdkInfo URL parameter.  Pre-set the manager's completion
-        // flags so registerAuthTypeFeatureGlobal reads the correct isCompletedViaAdminTab value;
-        // manager.launch() will re-set them to identical values, which is harmless.
-        browserAuthManager.isCompletedViaBrowserTab = true
-        browserAuthManager.isCompletedViaAdminTab = isAdminLogin
-        registerAuthTypeFeatureGlobal()
+        // registered features into the sdkInfo URL parameter.  Pass isAdminLogin directly
+        // rather than pre-setting the manager flags: a failed scheme validation inside
+        // manager.launch() must not leave the manager's completion flags contaminated with
+        // this attempt's admin/non-admin classification.
+        registerAuthTypeFeatureGlobal(isAdminLaunch = isAdminLogin)
         SalesforceSDKManager.getInstance().registerUsedAppFeature(FEATURE_BROWSER_LOGIN)
 
         browserAuthManager.launch(
@@ -1145,6 +1151,7 @@ open class LoginActivity : FragmentActivity() {
             onLaunchFailed = { clearWebView() },
             loginServerUrl = loginServerUrl,
             pendingCredentialsId = pendingCredentialsId,
+            resolvedConsumerKey = resolvedConsumerKey,
             topBarColor = viewModel.topBarColor,
         )
     }
@@ -1175,6 +1182,7 @@ open class LoginActivity : FragmentActivity() {
                         oAuthConfigOverride = attempt.oAuthConfig,
                         pendingCredentialsIdOverride = attempt.pendingCredentialsId,
                         pendingCredentialsIdOverrideSet = true, // browser attempt: even null means non-DPoP, don't steal a live ID
+                        consumerKeyOverride = attempt.resolvedConsumerKey.ifEmpty { null },
                         onAuthFlowFinished = ::onAuthFlowFinished,
                     )
                 }
@@ -1388,7 +1396,16 @@ open class LoginActivity : FragmentActivity() {
         launchBrowserCustomTab(loginUrl, adminLoginCustomTabLauncher, isAdminLogin = true)
     }
 
-    internal fun registerAuthTypeFeatureGlobal() {
+    /**
+     * @param isAdminLaunch When supplied by the caller (e.g. [launchBrowserCustomTab]) the value
+     *   comes directly from the new launch parameters rather than from the manager's stored flags,
+     *   so a failed scheme validation cannot contaminate the flags of a live in-flight attempt.
+     *   Callers that do not supply this (e.g. from the debug-reload path) continue to read the
+     *   manager's current state.
+     */
+    internal fun registerAuthTypeFeatureGlobal(
+        isAdminLaunch: Boolean = browserAuthManager.isCompletedViaAdminTab,
+    ) {
         val sdkManager = SalesforceSDKManager.getInstance()
         val allAMarkers = listOf(
             FEATURE_AUTH_TYPE_WEB_SERVER_NON_HYBRID,
@@ -1400,7 +1417,7 @@ open class LoginActivity : FragmentActivity() {
         allAMarkers.forEach { sdkManager.unregisterUsedAppFeature(it) }
 
         val hybrid = sdkManager.useHybridAuthentication
-        val webServer = viewModel.useWebServerFlow() || browserAuthManager.isCompletedViaAdminTab
+        val webServer = viewModel.useWebServerFlow() || isAdminLaunch
         when {
             webServer && !hybrid -> sdkManager.registerUsedAppFeature(FEATURE_AUTH_TYPE_WEB_SERVER_NON_HYBRID)
             webServer && hybrid  -> sdkManager.registerUsedAppFeature(FEATURE_AUTH_TYPE_WEB_SERVER_HYBRID)

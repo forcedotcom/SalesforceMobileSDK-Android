@@ -229,9 +229,16 @@ open class LoginViewModel(
     /** Additional Auth Values used for login. */
     open var additionalParameters = hashMapOf<String, String>()
 
-    /** Credentials identifier pre-generated for a pending DPoP login; reused in doCodeExchange(). */
+    /**
+     * Credentials identifier pre-generated for a pending DPoP login; reused in doCodeExchange().
+     * Backed by an [AtomicReference] so compare-and-set at exchange time is race-free.
+     */
+    private val _pendingCredentialsIdentifier = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
     @VisibleForTesting
-    internal var pendingCredentialsIdentifier: String? = null
+    internal var pendingCredentialsIdentifier: String?
+        get() = _pendingCredentialsIdentifier.get()
+        set(value) { _pendingCredentialsIdentifier.set(value) }
 
     /** Connected App/External Client App client Id. */
     @Deprecated("Will be removed in Mobile SDK 14.0, please use " +
@@ -529,10 +536,16 @@ open class LoginViewModel(
          * and accidentally stealing a concurrent DPoP attempt's key.
          */
         pendingCredentialsIdOverrideSet: Boolean = false,
+        /**
+         * When non-null, used as the consumer key for token exchange and account creation.
+         * Captures the resolved `LoginViewModel.consumerKey` at launch time (including the
+         * deprecated `clientId` override) so changes after launch do not affect the exchange.
+         */
+        consumerKeyOverride: String? = null,
         tokenMigration: Boolean = false,
         onAuthFlowFinished: (proceed: () -> Unit) -> Unit = { proceed -> proceed() },
     ) = CoroutineScope(IO).launch {
-        doCodeExchange(code, onAuthFlowError, onAuthFlowSuccess, loginServer, codeVerifierOverride, oAuthConfigOverride, pendingCredentialsIdOverride, pendingCredentialsIdOverrideSet, tokenMigration, onAuthFlowFinished)
+        doCodeExchange(code, onAuthFlowError, onAuthFlowSuccess, loginServer, codeVerifierOverride, oAuthConfigOverride, pendingCredentialsIdOverride, pendingCredentialsIdOverrideSet, consumerKeyOverride, tokenMigration, onAuthFlowFinished)
     }
 
     /**
@@ -548,6 +561,8 @@ open class LoginViewModel(
         credentialsIdentifier: String? = null,
         /** When non-null, used for consumerKey and redirectUri instead of live [oAuthConfig]. */
         oAuthConfigOverride: OAuthConfig? = null,
+        /** When non-null, overrides the computed consumer key (browser path: launch-time snapshot). */
+        consumerKeyOverride: String? = null,
         onAuthFlowFinished: (proceed: () -> Unit) -> Unit = { proceed -> proceed() },
     ) {
         // Clear cookies after successful authentication to prevent automatic re-login if the user tries to add another user right away.
@@ -555,11 +570,10 @@ open class LoginViewModel(
             clearCookies()
         }
         val effectiveConfig = oAuthConfigOverride ?: oAuthConfig
-        // Mirror the effectiveConsumerKey logic from doCodeExchange: honour the deprecated
-        // clientId override for account creation too.
         @Suppress("DEPRECATION")
-        val effectiveConsumerKey = if (clientId != bootConfig.remoteAccessConsumerKey) clientId
-                                   else effectiveConfig.consumerKey
+        val effectiveConsumerKey = consumerKeyOverride
+            ?: if (clientId != bootConfig.remoteAccessConsumerKey) clientId
+               else effectiveConfig.consumerKey
         onAuthFlowComplete(
             tokenResponse = tr,
             loginServer = loginServer ?: selectedServer.value ?: "",
@@ -742,6 +756,8 @@ open class LoginViewModel(
         pendingCredentialsIdOverride: String? = null,
         /** See [onWebServerFlowComplete.pendingCredentialsIdOverrideSet]. */
         pendingCredentialsIdOverrideSet: Boolean = false,
+        /** See [onWebServerFlowComplete.consumerKeyOverride]. */
+        consumerKeyOverride: String? = null,
         tokenMigration: Boolean = false,
         onAuthFlowFinished: (proceed: () -> Unit) -> Unit = { proceed -> proceed() },
     ) = withContext(IO) {
@@ -756,12 +772,14 @@ open class LoginViewModel(
             val verifier = codeVerifierOverride
                 ?: if (isUsingFrontDoorBridge) frontdoorBridgeCodeVerifier else codeVerifier
             val effectiveConfig = oAuthConfigOverride ?: oAuthConfig
-            // Preserve the deprecated clientId override regardless of which config is active.
-            // If clientId was set to a value other than the boot config's key, honour it for
-            // both the WebView path and the browser path. Otherwise, use the config's key.
+            // Use the launch-time snapshot when available (browser path), falling back to
+            // the live computation (WebView / legacy path). The snapshot captures the deprecated
+            // clientId override at the moment the authorization URL was built so a later change
+            // to the override does not affect this attempt's exchange or account creation.
             @Suppress("DEPRECATION")
-            val effectiveConsumerKey = if (clientId != bootConfig.remoteAccessConsumerKey) clientId
-                                       else effectiveConfig.consumerKey
+            val effectiveConsumerKey = consumerKeyOverride
+                ?: if (clientId != bootConfig.remoteAccessConsumerKey) clientId
+                   else effectiveConfig.consumerKey
 
             // When the browser path sets pendingCredentialsIdOverrideSet=true, use the override
             // even if it is null (non-DPoP launch → generate a fresh UUID). This prevents
@@ -772,14 +790,14 @@ open class LoginViewModel(
             val credentialsIdentifier = when {
                 pendingCredentialsIdOverrideSet -> {
                     val id = pendingCredentialsIdOverride ?: java.util.UUID.randomUUID().toString()
-                    // Clear the ViewModel slot only when it still holds the same ID that was
-                    // just used. This prevents a subsequent add-account login from reusing a
-                    // key that was already bound to this authorization code. When the override is
-                    // null (non-DPoP launch) pendingCredentialsIdentifier may belong to a
-                    // concurrent DPoP attempt and must not be cleared (the null-credId isolation
-                    // guarantee); in that case the equality check is null != null-or-other → no-op.
-                    if (pendingCredentialsIdentifier == pendingCredentialsIdOverride) {
-                        pendingCredentialsIdentifier = null
+                    // Clear the ViewModel slot only when the override is non-null AND the slot
+                    // still holds that exact ID. Using compareAndSet makes the check-and-clear
+                    // atomic, preventing an older completion from clearing a new ID published
+                    // by a concurrent generateAuthorizationUrl after the read but before the write.
+                    // When the override is null (non-DPoP launch) the slot belongs to a concurrent
+                    // DPoP attempt and must never be touched.
+                    if (pendingCredentialsIdOverride != null) {
+                        _pendingCredentialsIdentifier.compareAndSet(pendingCredentialsIdOverride, null)
                     }
                     id
                 }
@@ -799,11 +817,8 @@ open class LoginViewModel(
                 credentialsIdentifier,
             )
             // Pass the ORIGINAL oAuthConfigOverride (not effectiveConfig) so the WebView path
-            // (oAuthConfigOverride == null) keeps using the consumerKey ViewModel property,
-            // which honours the deprecated clientId override. The browser path supplies a non-null
-            // oAuthConfigOverride and always wins. Using effectiveConfig would cause the WebView
-            // path to bypass the clientId getter because effectiveConfig is never null.
-            onAuthFlowComplete(tokenResponse, onAuthFlowError, onAuthFlowSuccess, tokenMigration, server, credentialsIdentifier, oAuthConfigOverride = oAuthConfigOverride, onAuthFlowFinished)
+            // (oAuthConfigOverride == null) keeps using the consumerKey ViewModel property.
+            onAuthFlowComplete(tokenResponse, onAuthFlowError, onAuthFlowSuccess, tokenMigration, server, credentialsIdentifier, oAuthConfigOverride = oAuthConfigOverride, consumerKeyOverride = consumerKeyOverride, onAuthFlowFinished)
         }.onFailure { throwable ->
             e(TAG, "Exception occurred while making token request", throwable)
             onAuthFlowError("Token Request Error", throwable.message, throwable)

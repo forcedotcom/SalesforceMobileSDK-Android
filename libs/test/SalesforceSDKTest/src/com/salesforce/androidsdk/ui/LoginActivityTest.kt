@@ -1193,7 +1193,7 @@ class LoginActivityTest {
         setSuppressedCustomTabUrl(activity, testUrl)
         LoginActivity::class.java.getDeclaredField("suppressedAttemptContext")
             .apply { isAccessible = true }
-            .set(activity, LoginActivity.DeferredAttemptContext(configA, verifierA, serverA, credIdA))
+            .set(activity, LoginActivity.DeferredAttemptContext(configA, verifierA, serverA, credIdA, ""))
         every { activity.onBiometricPromptDismissedWithoutSuccess() } answers { callOriginal() }
 
         activity.onBiometricPromptDismissedWithoutSuccess()
@@ -1204,7 +1204,7 @@ class LoginActivityTest {
                 url = testUrl,
                 launcher = any(),
                 isAdminLogin = eq(false),
-                deferredContext = LoginActivity.DeferredAttemptContext(configA, verifierA, serverA, credIdA),
+                deferredContext = LoginActivity.DeferredAttemptContext(configA, verifierA, serverA, credIdA, ""),
             )
         }
     }

@@ -87,6 +87,12 @@ internal data class BrowserAttemptContext(
      * Null for non-DPoP logins.
      */
     val pendingCredentialsId: String?,
+    /**
+     * The resolved consumer key at launch time — the value of `LoginViewModel.consumerKey`
+     * which honours the deprecated `clientId` override. Captured once so the exchange and
+     * account creation always use the key that was bound to the authorization URL.
+     */
+    val resolvedConsumerKey: String,
 )
 
 /**
@@ -164,6 +170,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
     @VisibleForTesting internal var attemptIsAdminLogin: Boolean = false
     @VisibleForTesting internal var attemptLoginServerUrl: String = ""
     @VisibleForTesting internal var attemptPendingCredentialsId: String? = null
+    @VisibleForTesting internal var attemptResolvedConsumerKey: String = ""
 
     // endregion
 
@@ -205,6 +212,10 @@ internal class BrowserAuthenticationManager(private val context: Context) {
      * @param pendingCredentialsId The [LoginViewModel.pendingCredentialsIdentifier] at launch
      *                         time, bound to the DPoP key used in the authorization request.
      *                         Null for non-DPoP logins.
+     * @param resolvedConsumerKey The resolved consumer key at launch time (`LoginViewModel.consumerKey`),
+     *                         capturing the deprecated `clientId` override at the moment the
+     *                         authorization URL was built so exchange and account creation use
+     *                         the same client ID even if the override changes later.
      * @param sdkManager       Defaults to [SalesforceSDKManager.getInstance]; override in tests.
      * @param callbackSchemeRegistered Override for testing; defaults to [isCallbackSchemeRegistered].
      */
@@ -221,6 +232,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         onLaunchFailed: (() -> Unit)? = null,
         loginServerUrl: String = "",
         pendingCredentialsId: String? = null,
+        resolvedConsumerKey: String = "",
         topBarColor: Color? = null,
         sdkManager: SalesforceSDKManager = SalesforceSDKManager.getInstance(),
         callbackSchemeRegistered: (String) -> Boolean = ::isCallbackSchemeRegistered,
@@ -261,6 +273,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         attemptIsAdminLogin = isAdminLogin
         attemptLoginServerUrl = loginServerUrl
         attemptPendingCredentialsId = pendingCredentialsId
+        attemptResolvedConsumerKey = resolvedConsumerKey
         // Mark browser-based; clear admin flag for non-admin so a previous admin completion
         // does not bleed into this one.
         isCompletedViaBrowserTab = true
@@ -343,7 +356,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
 
         val params = UriFragmentParser.parse(data)
         val error = params["error"]
-        val attempt = BrowserAttemptContext(config, attemptCodeVerifier ?: "", attemptIsAdminLogin, attemptLoginServerUrl, attemptPendingCredentialsId)
+        val attempt = BrowserAttemptContext(config, attemptCodeVerifier ?: "", attemptIsAdminLogin, attemptLoginServerUrl, attemptPendingCredentialsId, attemptResolvedConsumerKey)
         onCompleted?.invoke(params["code"], error, params["error_description"], attempt)
         return true
     }
@@ -377,6 +390,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         outState.putParcelable(KEY_OAUTH_CONFIG, attemptOAuthConfig)
         outState.putString(KEY_LOGIN_SERVER_URL, attemptLoginServerUrl)
         outState.putString(KEY_PENDING_CREDENTIALS_ID, attemptPendingCredentialsId)
+        outState.putString(KEY_RESOLVED_CONSUMER_KEY, attemptResolvedConsumerKey)
     }
 
     /**
@@ -396,6 +410,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         attemptOAuthConfig = savedState.getParcelable(KEY_OAUTH_CONFIG)
         attemptLoginServerUrl = savedState.getString(KEY_LOGIN_SERVER_URL, "")
         attemptPendingCredentialsId = savedState.getString(KEY_PENDING_CREDENTIALS_ID)
+        attemptResolvedConsumerKey = savedState.getString(KEY_RESOLVED_CONSUMER_KEY, "")
     }
 
     // endregion
@@ -487,5 +502,6 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         private const val KEY_OAUTH_CONFIG = "bam_oauth_config"
         private const val KEY_LOGIN_SERVER_URL = "bam_login_server_url"
         private const val KEY_PENDING_CREDENTIALS_ID = "bam_pending_credentials_id"
+        private const val KEY_RESOLVED_CONSUMER_KEY = "bam_resolved_consumer_key"
     }
 }
