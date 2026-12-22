@@ -138,23 +138,6 @@ class SyncQueueTest {
     }
 
     @Test
-    fun test_givenEmptyQueue_whenNextSequence_thenReturnsOne() {
-        SyncQueue.setupQueueSoupIfNeeded(store)
-
-        assertEquals(1L, SyncQueue.nextSequence(store))
-    }
-
-    @Test
-    fun test_givenQueueWithEntries_whenNextSequence_thenReturnsMaxPlusOne() {
-        SyncQueue.setupQueueSoupIfNeeded(store)
-        store.create(SyncQueue.QUEUE_SOUP, JSONObject().put(SyncQueue.SEQUENCE, 3))
-        store.create(SyncQueue.QUEUE_SOUP, JSONObject().put(SyncQueue.SEQUENCE, 10))
-        store.create(SyncQueue.QUEUE_SOUP, JSONObject().put(SyncQueue.SEQUENCE, 9))
-
-        assertEquals(11L, SyncQueue.nextSequence(store))
-    }
-
-    @Test
     fun test_givenSeveralRecordSoups_whenWritingToEach_thenSequencesAreMonotonicInWriteOrder() {
         val manager = SyncManager.getInstance(null, null, store)
         registerRecordSoup("soupA")
@@ -239,6 +222,44 @@ class SyncQueueTest {
             assertEquals(label, 0, queueEntries().length())
             assertEquals(label, 0, store.countQuery(QuerySpec.buildAllQuerySpec("soupA", null, null, 10)))
         }
+    }
+
+    @Test
+    fun test_givenNewEntries_whenWritten_thenNoSkipConflictCheckFieldAndIndexSpecsUnchanged() {
+        val manager = SyncManager.getInstance(null, null, store)
+        registerRecordSoup("soupA")
+        manager.createLocal("soupA", account("local_1"))
+
+        assertFalse(queueEntries().getJSONObject(0).has(SyncQueue.SKIP_CONFLICT_CHECK))
+        checkQueueIndexSpecs()
+    }
+
+    @Test
+    fun test_givenParkedEntryWithoutSkipMarker_whenRetried_thenMarkerPersistedAndOldEntriesLoad() {
+        val manager = SyncManager.getInstance(null, null, store)
+        registerRecordSoup("soupA")
+        // An entry as written before the marker existed (no attempts, no marker)
+        store.create(
+            SyncQueue.QUEUE_SOUP,
+            JSONObject()
+                .put(SyncQueue.SEQUENCE, 1)
+                .put(SyncQueue.SOUP_NAME, "soupA")
+                .put(SyncQueue.RECORD_ID, "001X")
+                .put(SyncQueue.SOBJECT_TYPE, "Account")
+                .put(SyncQueue.KIND, "UPDATE")
+                .put(SyncQueue.CHANGES, JSONObject().put("Name", "y"))
+                .put(SyncQueue.STATUS, "PARKED")
+        )
+        val listed = manager.listParkedEntries()
+        assertEquals(1, listed.size)
+        assertFalse(listed[0].optBoolean(SyncQueue.SKIP_CONFLICT_CHECK, false))
+
+        manager.retryParkedEntries(listOf(1L))
+
+        val entry = queueEntries().getJSONObject(0)
+        assertTrue(entry.getBoolean(SyncQueue.SKIP_CONFLICT_CHECK))
+        assertEquals("PENDING", entry.getString(SyncQueue.STATUS))
+        assertEquals(0, entry.getInt(SyncQueue.ATTEMPTS))
     }
 
     private fun expectedIndexSpecs() = listOf(

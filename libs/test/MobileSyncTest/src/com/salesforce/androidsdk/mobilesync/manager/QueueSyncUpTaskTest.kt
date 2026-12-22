@@ -1132,9 +1132,13 @@ class QueueSyncUpTaskTest {
         assertEquals(2, SyncQueue.pendingEntryIds(store).size)
     }
 
-    /** The replay loop is iterative: a long queue answered synchronously drains without growing the stack */
+    /**
+     * The replay loop is iterative: a long queue answered synchronously drains without growing the stack.
+     * The count cannot be lowered: with the loop made recursive, the instrumented-test stack held 4000 entries
+     * and overflowed at 5000, so a smaller queue would not catch a recursive replay.
+     */
     @Test
-    fun test_givenFiveThousandEntries_whenSyncUp_thenAllReplayed() {
+    fun test_givenLongQueueAnsweredSynchronously_whenSyncUp_thenAllReplayed() {
         val n = 5000
         for (i in 0 until n) manager.createLocal(ACCOUNTS, account("local_$i").put("Name", "n$i"))
 
@@ -1148,18 +1152,24 @@ class QueueSyncUpTaskTest {
     /** More entries referencing a local id than the page size of the queue queries: all of them are remapped */
     @Test
     fun test_givenMoreReferencingEntriesThanPageSize_whenCreateReplayed_thenAllRemapped() {
-        manager.createLocal(ACCOUNTS, account("local_p").put("Name", "p"))
-        val n = 2100
-        for (i in 0 until n) manager.createLocal(CONTACTS, contact("local_c$i").put("AccountId", "local_p"))
-        client.nextIds.add("001P")
-        client.onRequest = { if (client.requests.size == 1) manager.stop() } // right after the account CREATE
+        val oldPageSize = SyncQueue.queryPageSize
+        SyncQueue.queryPageSize = 3
+        try {
+            manager.createLocal(ACCOUNTS, account("local_p").put("Name", "p"))
+            val n = 8 // more than two pages
+            for (i in 0 until n) manager.createLocal(CONTACTS, contact("local_c$i").put("AccountId", "local_p"))
+            client.nextIds.add("001P")
+            client.onRequest = { if (client.requests.size == 1) manager.stop() } // right after the account CREATE
 
-        val sync = runQueueSync()
+            val sync = runQueueSync()
 
-        assertEquals(SyncState.Status.STOPPED, sync.status)
-        assertEquals(1, client.requests.size)
-        assertEquals(0, SyncQueue.findEntriesReferencing(store, "local_p").count { it.optJSONObject("changes")?.optString("AccountId") == "local_p" })
-        assertEquals(n, SyncQueue.findEntriesReferencing(store, "001P").size)
+            assertEquals(SyncState.Status.STOPPED, sync.status)
+            assertEquals(1, client.requests.size)
+            assertEquals(0, SyncQueue.findEntriesReferencing(store, "local_p").count { it.optJSONObject("changes")?.optString("AccountId") == "local_p" })
+            assertEquals(n, SyncQueue.findEntriesReferencing(store, "001P").size)
+        } finally {
+            SyncQueue.queryPageSize = oldPageSize
+        }
     }
 
     @Test
