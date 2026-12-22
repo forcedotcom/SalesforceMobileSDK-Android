@@ -231,29 +231,50 @@ class HttpAccessConscryptTest {
         assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
         val appProvider = Conscrypt.newProvider()
         val holding = java.util.concurrent.CountDownLatch(1)
-        val remover = Thread { HttpAccess.setBundledConscryptEnabled(false) }
+        val failures = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
+        val removerBlocked = java.util.concurrent.atomic.AtomicBoolean(false)
+        val remover = Thread {
+            try {
+                HttpAccess.setBundledConscryptEnabled(false)
+            } catch (t: Throwable) {
+                failures.add(t)
+            }
+        }
 
         // Another writer holds the Security monitor, the way Security's own writers do while
         // swapping providers, and replaces the SDK's provider before releasing it.
         val swapper = Thread {
-            synchronized(Security::class.java) {
-                holding.countDown()
-                remover.start()
-                // Wait until the removal is blocked, either on the monitor (checked under lock)
-                // or just before removeProvider (check outside the lock).
-                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
-                while (remover.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
-                    Thread.yield()
+            try {
+                synchronized(Security::class.java) {
+                    holding.countDown()
+                    remover.start()
+                    // Wait until the removal is blocked, either on the monitor (checked under lock)
+                    // or just before removeProvider (check outside the lock). Only swap once that
+                    // schedule is established, so the test cannot pass without reproducing the race.
+                    val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+                    while (remover.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                        Thread.yield()
+                    }
+                    if (remover.state == Thread.State.BLOCKED) {
+                        removerBlocked.set(true)
+                        Security.removeProvider(CONSCRYPT)
+                        Security.insertProviderAt(appProvider, 1)
+                    }
                 }
-                Security.removeProvider(CONSCRYPT)
-                Security.insertProviderAt(appProvider, 1)
+            } catch (t: Throwable) {
+                failures.add(t)
             }
         }
         swapper.start()
-        assertTrue(holding.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        assertTrue("swapper did not take the Security monitor", holding.await(10, java.util.concurrent.TimeUnit.SECONDS))
         swapper.join(15_000)
         remover.join(15_000)
 
+        // Establish the schedule and worker completion before looking at the outcome.
+        assertFalse("swapper did not terminate", swapper.isAlive)
+        assertFalse("remover did not terminate", remover.isAlive)
+        assertTrue("remover never reached the blocked point; the race was not reproduced", removerBlocked.get())
+        assertTrue("worker failures: $failures", failures.isEmpty())
         assertSame(appProvider, Security.getProvider(CONSCRYPT))
     }
 
