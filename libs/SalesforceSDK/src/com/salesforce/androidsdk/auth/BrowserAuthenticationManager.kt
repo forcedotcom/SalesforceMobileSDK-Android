@@ -219,7 +219,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
      * @param sdkManager       Defaults to [SalesforceSDKManager.getInstance]; override in tests.
      * @param callbackSchemeRegistered Override for testing; defaults to [isCallbackSchemeRegistered].
      */
-    @SuppressLint("ExperimentalApi")
+    @SuppressLint("ExperimentalApi", "ExperimentalInitialNavigationCanLeaveBrowser")
     fun launch(
         url: String,
         launcher: ActivityResultLauncher<Intent>,
@@ -450,6 +450,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
      */
     @VisibleForTesting
     @Suppress("DEPRECATION") // queryIntentActivities(Intent, Int) deprecated at API 33.
+    @SuppressLint("QueryPermissionsNeeded") // The manifest already declares <queries> for the browser package.
     internal fun isCallbackSchemeRegistered(redirectUri: String): Boolean {
         val uri = redirectUri.toUri()
         val probeUri = uri.buildUpon().scheme(uri.scheme?.lowercase()).build()
