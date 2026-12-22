@@ -39,6 +39,7 @@ import android.text.TextUtils;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.annotation.RestrictTo;
 
 import com.salesforce.androidsdk.app.Features;
 import com.salesforce.androidsdk.app.SalesforceSDKManager;
@@ -536,6 +537,21 @@ public class UserAccountManager {
 		}
 
 		return extras;
+	}
+
+	/**
+	 * Persists only the feature flags of an account, leaving the tokens and the other values as stored:
+	 * unlike {@link #updateAccount}, it cannot restore the values of a stale UserAccount snapshot.
+	 *
+	 * @param account Account object to update.
+	 * @param featureFlags Feature flags to store (an empty set clears them).
+	 */
+	@RestrictTo(RestrictTo.Scope.LIBRARY)
+	public void updateFeatureFlags(Account account, Set<String> featureFlags) {
+		final String value = featureFlags == null || featureFlags.isEmpty()
+				? null
+				: SalesforceSDKManager.encrypt(TextUtils.join(",", featureFlags), SalesforceSDKManager.getEncryptionKey());
+		accountManager.setUserData(account, AuthenticatorService.KEY_FEATURE_FLAGS, value);
 	}
 
 	/**

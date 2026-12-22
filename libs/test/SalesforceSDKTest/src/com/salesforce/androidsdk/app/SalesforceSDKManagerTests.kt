@@ -1182,11 +1182,11 @@ class SalesforceSDKManagerTests {
         sdkManager.synchronizeUserFeatureFlags(replacement)
 
         assertEquals(setOf(Features.FEATURE_DPOP, Features.FEATURE_RTR), replacement.featureFlags)
-        verify(exactly = 3) { sdkManager.userAccountManager.updateAccount(any(), any()) }
+        verify(exactly = 3) { sdkManager.userAccountManager.updateFeatureFlags(any(), any()) }
         // Once this snapshot agrees with the cache, repeated registration stays a no-op.
         sdkManager.registerUsedAppFeature(Features.FEATURE_DPOP, replacement)
         sdkManager.synchronizeUserFeatureFlags(replacement)
-        verify(exactly = 3) { sdkManager.userAccountManager.updateAccount(any(), any()) }
+        verify(exactly = 3) { sdkManager.userAccountManager.updateFeatureFlags(any(), any()) }
     }
 
     @Test
@@ -1201,10 +1201,10 @@ class SalesforceSDKManagerTests {
         sdkManager.synchronizeUserFeatureFlags(replacement)
 
         assertEquals(setOf(Features.FEATURE_RTR), replacement.featureFlags)
-        verify(exactly = 2) { sdkManager.userAccountManager.updateAccount(any(), any()) }
+        verify(exactly = 2) { sdkManager.userAccountManager.updateFeatureFlags(any(), any()) }
         sdkManager.unregisterUsedAppFeature(Features.FEATURE_DPOP, replacement)
         sdkManager.synchronizeUserFeatureFlags(replacement)
-        verify(exactly = 2) { sdkManager.userAccountManager.updateAccount(any(), any()) }
+        verify(exactly = 2) { sdkManager.userAccountManager.updateFeatureFlags(any(), any()) }
     }
 
     @Test
@@ -1224,7 +1224,7 @@ class SalesforceSDKManagerTests {
 
         try {
             verify(exactly = 1) {
-                sdkManager.userAccountManager.updateAccount(any(), any())
+                sdkManager.userAccountManager.updateFeatureFlags(any(), any())
             }
         } finally {
             sdkManager.unregisterUsedAppFeature(Features.FEATURE_RTR, userA)
@@ -1252,7 +1252,7 @@ class SalesforceSDKManagerTests {
          * second (no-op) unregister call must not add a third.
          */
         verify(exactly = 2) {
-            sdkManager.userAccountManager.updateAccount(any(), any())
+            sdkManager.userAccountManager.updateFeatureFlags(any(), any())
         }
     }
 
@@ -1276,7 +1276,7 @@ class SalesforceSDKManagerTests {
         sdkManager.unregisterUsedAppFeature(Features.FEATURE_RTR, userA)
 
         verify(exactly = 0) {
-            sdkManager.userAccountManager.updateAccount(any(), any())
+            sdkManager.userAccountManager.updateFeatureFlags(any(), any())
         }
     }
 
