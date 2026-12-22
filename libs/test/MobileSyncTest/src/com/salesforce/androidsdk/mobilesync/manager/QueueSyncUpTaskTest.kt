@@ -1131,9 +1131,13 @@ class QueueSyncUpTaskTest {
         assertEquals(2, SyncQueue.pendingEntryIds(store).size)
     }
 
-    /** The replay loop is iterative: a long queue answered synchronously drains without growing the stack */
+    /**
+     * The replay loop is iterative: a long queue answered synchronously drains without growing the stack.
+     * The count cannot be lowered: with the loop made recursive, the instrumented-test stack held 4000 entries
+     * and overflowed at 5000, so a smaller queue would not catch a recursive replay.
+     */
     @Test
-    fun test_givenFiveThousandEntries_whenSyncUp_thenAllReplayed() {
+    fun test_givenLongQueueAnsweredSynchronously_whenSyncUp_thenAllReplayed() {
         val n = 5000
         for (i in 0 until n) manager.createLocal(ACCOUNTS, account("local_$i").put("Name", "n$i"))
 
