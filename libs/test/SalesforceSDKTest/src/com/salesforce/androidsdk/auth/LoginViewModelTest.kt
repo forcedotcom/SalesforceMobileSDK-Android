@@ -636,6 +636,102 @@ class LoginViewModelTest {
         )
     }
 
+    /**
+     * Regression guard: when a browser attempt captured null for pendingCredentialsId (non-DPoP
+     * launch), completing that attempt must NOT use or consume a concurrent DPoP attempt's
+     * pendingCredentialsIdentifier from the ViewModel.
+     *
+     * Fixed by pendingCredentialsIdOverrideSet=true in buildBrowserOnCompleted; doCodeExchange
+     * now uses the override branch exclusively when that flag is set.
+     */
+    @Test
+    fun doCodeExchange_browserPathNullOverride_doesNotStealLiveDpopId() {
+        // A concurrent DPoP attempt set this ID after the browser launch.
+        viewModel.pendingCredentialsIdentifier = "live-dpop-id"
+
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        val capturedCredId = slot<String>()
+        every {
+            com.salesforce.androidsdk.auth.OAuth2.exchangeCode(
+                any(), any(), any(), any(), any(), any(), any(), capture(capturedCredId)
+            )
+        } throws RuntimeException("stop-after-capture")
+
+        try {
+            // Simulate the browser completion callback: pendingCredentialsIdOverrideSet=true,
+            // pendingCredentialsIdOverride=null (non-DPoP attempt captured null at launch time).
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                pendingCredentialsIdOverride = null,
+                pendingCredentialsIdOverrideSet = true,
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+
+        // Assert B (definitive): live ID was NOT consumed — still present in ViewModel.
+        assertEquals(
+            "Browser attempt must not consume a concurrent DPoP attempt's credentials ID",
+            "live-dpop-id",
+            viewModel.pendingCredentialsIdentifier,
+        )
+        // Assert A (corroborating): exchange received a fresh UUID, not the live DPoP ID.
+        assertTrue(
+            "capturedCredId was not set",
+            capturedCredId.isCaptured,
+        )
+        assertNotEquals(
+            "Exchange must not receive the concurrent DPoP attempt's credentials ID",
+            "live-dpop-id",
+            capturedCredId.captured,
+        )
+    }
+
+    /**
+     * Backward-compatibility guard: legacy / WebView callers that omit pendingCredentialsIdOverrideSet
+     * must still use and clear pendingCredentialsIdentifier from the ViewModel as before.
+     */
+    @Test
+    fun doCodeExchange_legacyPath_usesAndClearsLiveDpopId() {
+        viewModel.pendingCredentialsIdentifier = "live-dpop-id"
+
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        val capturedCredId = slot<String>()
+        every {
+            com.salesforce.androidsdk.auth.OAuth2.exchangeCode(
+                any(), any(), any(), any(), any(), any(), any(), capture(capturedCredId)
+            )
+        } throws RuntimeException("stop-after-capture")
+
+        try {
+            // Legacy / WebView call site: no pendingCredentialsIdOverrideSet (defaults to false).
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+
+        // Assert: exchange received the live DPoP ID.
+        assertTrue("capturedCredId was not set", capturedCredId.isCaptured)
+        assertEquals(
+            "Legacy path must use the ViewModel's pendingCredentialsIdentifier",
+            "live-dpop-id",
+            capturedCredId.captured,
+        )
+        // Assert: live ID was consumed (cleared).
+        assertNull(
+            "Legacy path must clear pendingCredentialsIdentifier after use",
+            viewModel.pendingCredentialsIdentifier,
+        )
+    }
+
     // endregion
 
     // region dpopOverride (migration per-call DPoP intent) Tests

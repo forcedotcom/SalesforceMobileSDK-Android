@@ -519,10 +519,20 @@ open class LoginViewModel(
          * When non-null, used as the DPoP key identifier instead of [pendingCredentialsIdentifier].
          */
         pendingCredentialsIdOverride: String? = null,
+        /**
+         * True when [pendingCredentialsIdOverride] was explicitly supplied by a browser attempt
+         * (even if the value is null for a non-DPoP login). False for legacy / WebView callers
+         * that do not supply the override at all.
+         *
+         * This flag distinguishes "browser attempt captured null" from "caller supplied nothing",
+         * preventing [doCodeExchange] from falling back to the live [pendingCredentialsIdentifier]
+         * and accidentally stealing a concurrent DPoP attempt's key.
+         */
+        pendingCredentialsIdOverrideSet: Boolean = false,
         tokenMigration: Boolean = false,
         onAuthFlowFinished: (proceed: () -> Unit) -> Unit = { proceed -> proceed() },
     ) = CoroutineScope(IO).launch {
-        doCodeExchange(code, onAuthFlowError, onAuthFlowSuccess, loginServer, codeVerifierOverride, oAuthConfigOverride, pendingCredentialsIdOverride, tokenMigration, onAuthFlowFinished)
+        doCodeExchange(code, onAuthFlowError, onAuthFlowSuccess, loginServer, codeVerifierOverride, oAuthConfigOverride, pendingCredentialsIdOverride, pendingCredentialsIdOverrideSet, tokenMigration, onAuthFlowFinished)
     }
 
     /**
@@ -728,6 +738,8 @@ open class LoginViewModel(
         oAuthConfigOverride: OAuthConfig? = null,
         /** See [onWebServerFlowComplete.pendingCredentialsIdOverride]. */
         pendingCredentialsIdOverride: String? = null,
+        /** See [onWebServerFlowComplete.pendingCredentialsIdOverrideSet]. */
+        pendingCredentialsIdOverrideSet: Boolean = false,
         tokenMigration: Boolean = false,
         onAuthFlowFinished: (proceed: () -> Unit) -> Unit = { proceed -> proceed() },
     ) = withContext(IO) {
@@ -744,9 +756,19 @@ open class LoginViewModel(
             val effectiveConfig = oAuthConfigOverride ?: oAuthConfig
             val effectiveConsumerKey = if (oAuthConfigOverride != null) oAuthConfigOverride.consumerKey else consumerKey
 
-            val credentialsIdentifier = pendingCredentialsIdOverride
-                ?: pendingCredentialsIdentifier?.also { pendingCredentialsIdentifier = null }
-                ?: java.util.UUID.randomUUID().toString()
+            // When the browser path sets pendingCredentialsIdOverrideSet=true, use the override
+            // even if it is null (non-DPoP launch → generate a fresh UUID). This prevents
+            // doCodeExchange from falling back to the live pendingCredentialsIdentifier, which
+            // could belong to a concurrent DPoP attempt. Legacy / WebView callers leave
+            // pendingCredentialsIdOverrideSet=false and continue to read-and-clear the ViewModel
+            // value as before.
+            val credentialsIdentifier = when {
+                pendingCredentialsIdOverrideSet ->
+                    pendingCredentialsIdOverride ?: java.util.UUID.randomUUID().toString()
+                else ->
+                    pendingCredentialsIdentifier?.also { pendingCredentialsIdentifier = null }
+                        ?: java.util.UUID.randomUUID().toString()
+            }
 
             val tokenResponse = exchangeCode(
                 HttpAccess.DEFAULT,

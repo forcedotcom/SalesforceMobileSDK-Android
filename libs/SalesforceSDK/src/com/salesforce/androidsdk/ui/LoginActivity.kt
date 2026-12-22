@@ -1174,6 +1174,7 @@ open class LoginActivity : FragmentActivity() {
                         codeVerifierOverride = attempt.codeVerifier,
                         oAuthConfigOverride = attempt.oAuthConfig,
                         pendingCredentialsIdOverride = attempt.pendingCredentialsId,
+                        pendingCredentialsIdOverrideSet = true, // browser attempt: even null means non-DPoP, don't steal a live ID
                         onAuthFlowFinished = ::onAuthFlowFinished,
                     )
                 }
