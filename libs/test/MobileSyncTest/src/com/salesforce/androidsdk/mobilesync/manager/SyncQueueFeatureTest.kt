@@ -149,6 +149,17 @@ class SyncQueueFeatureTest {
     }
 
     @Test
+    fun test_givenLastModifiedDateInChanges_whenUpdateLocal_thenRejectedAndFeatureIsNotRegistered() {
+        insertClean("001000000000001")
+        try {
+            newManager(null).updateLocal(SOUP, "001000000000001", JSONObject().put("Name", "x").put("LastModifiedDate", "y"))
+            fail("Expected a MobileSyncException")
+        } catch (_: MobileSyncException) {
+        }
+        assertFalse(isGlobalRegistered())
+    }
+
+    @Test
     fun test_givenStoppedManager_whenQueueReplayWorkerStarts_thenFeatureIsNotRegistered() {
         val manager = newManager(null)
         val sync = manager.createSyncUp(
