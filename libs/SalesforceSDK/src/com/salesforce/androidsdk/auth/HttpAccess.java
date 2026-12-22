@@ -195,10 +195,12 @@ public class HttpAccess {
      * Installs or removes the bundled provider in the process-wide provider list to match
      * the current settings. Only ever removes the provider instance MSDK installed.
      * <p>
-     * The {@code java.security.Security} registry has no atomic compare-and-remove, so the
-     * ownership check and the removal are two steps: another writer that replaces the SDK's
-     * provider between them could have its replacement removed. This window is narrow and
-     * is not guarded against.
+     * The {@code java.security.Security} registry has no compare-and-remove call, but its
+     * writers ({@code insertProviderAt}, {@code addProvider}, {@code removeProvider}) are
+     * synchronized on {@code Security.class}. The ownership check and the removal (and the
+     * absence check and the insertion) are therefore done while holding that monitor, so
+     * a writer going through the public {@code Security} API cannot swap the provider in
+     * between and have its replacement removed.
      */
     private static synchronized void updateProcessWideProvider() {
         try {
@@ -206,8 +208,14 @@ public class HttpAccess {
                 final Provider provider = getConscryptProvider();
                 if (Security.getProvider(provider.getName()) == null) {
                     // Validate that the provider works before promoting it for the whole process.
+                    // Done outside the Security lock: it runs provider code.
                     createConscryptSocketFactory(defaultTrustManager());
-                    Security.insertProviderAt(provider, 1);
+                    synchronized (Security.class) {
+                        // Re-checked under the lock; insertProviderAt itself ignores a same-name provider.
+                        if (Security.getProvider(provider.getName()) == null) {
+                            Security.insertProviderAt(provider, 1);
+                        }
+                    }
                 }
             } else {
                 removeOwnedProvider();
@@ -218,11 +226,20 @@ public class HttpAccess {
         updateFeatureFlags();
     }
 
-    /** Removes the bundled provider from {@code Security} if (and only if) it is the instance MSDK installed. */
+    /**
+     * Removes the bundled provider from {@code Security} if (and only if) it is the instance MSDK installed.
+     * The check and the removal run under the {@code Security.class} monitor that the registry's own
+     * writers use, so an app-installed replacement of the same name is never removed.
+     */
     private static void removeOwnedProvider() {
-        if (conscryptProvider != null
-                && Security.getProvider(conscryptProvider.getName()) == conscryptProvider) {
-            Security.removeProvider(conscryptProvider.getName());
+        final Provider owned = conscryptProvider;
+        if (owned == null) {
+            return;
+        }
+        synchronized (Security.class) {
+            if (Security.getProvider(owned.getName()) == owned) {
+                Security.removeProvider(owned.getName());
+            }
         }
     }
 

@@ -226,6 +226,38 @@ class HttpAccessConscryptTest {
     }
 
     @Test
+    fun test_givenProviderReplacedWhileRemovalInFlight_whenOptedOut_thenReplacementIsKept() {
+        httpAccess.createNewClientBuilder()
+        assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
+        val appProvider = Conscrypt.newProvider()
+        val holding = java.util.concurrent.CountDownLatch(1)
+        val remover = Thread { HttpAccess.setBundledConscryptEnabled(false) }
+
+        // Another writer holds the Security monitor, the way Security's own writers do while
+        // swapping providers, and replaces the SDK's provider before releasing it.
+        val swapper = Thread {
+            synchronized(Security::class.java) {
+                holding.countDown()
+                remover.start()
+                // Wait until the removal is blocked, either on the monitor (checked under lock)
+                // or just before removeProvider (check outside the lock).
+                val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10)
+                while (remover.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                    Thread.yield()
+                }
+                Security.removeProvider(CONSCRYPT)
+                Security.insertProviderAt(appProvider, 1)
+            }
+        }
+        swapper.start()
+        assertTrue(holding.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        swapper.join(15_000)
+        remover.join(15_000)
+
+        assertSame(appProvider, Security.getProvider(CONSCRYPT))
+    }
+
+    @Test
     fun test_givenDefaults_whenBuilderCreated_thenBothConscryptFeatureFlagsAreRegistered() {
         httpAccess.createNewClientBuilder()
         assertTrue(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))

@@ -89,9 +89,10 @@ To be sure nothing uses the bundled provider, call the settings first thing in `
   that create their own `SSLContext` or OkHttp client after the call get the bundled provider.
 - If another provider named "Conscrypt" is already installed (for example by the app), the SDK leaves it in
   place and does not insert its own. Turning the option off (or opting out) removes only the provider
-  instance the SDK installed. The check and the removal are two steps (`Security` has no atomic
-  compare-and-remove), so a provider that another component swaps in between them could be removed too;
-  this window is not guarded against.
+  instance the SDK installed. The check and the removal run while holding the `Security.class`
+  monitor that `Security`'s own writers (`insertProviderAt`, `addProvider`, `removeProvider`) use, so a
+  replacement installed through the public `Security` API is never removed. (A custom Android build that
+  does not synchronize those methods would reintroduce a narrow check-then-remove window.)
 - Apps that bundle their own Conscrypt artifact should check for duplicate classes; this has not been
   verified yet.
 
