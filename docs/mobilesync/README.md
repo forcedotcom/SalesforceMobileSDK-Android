@@ -159,12 +159,13 @@ This section covers the Android API and the behavior of the queue.
 #### Write calls
 
 ```kotlin
-fun createLocal(soupName: String, record: JSONObject): JSONObject
+fun createLocal(soupName: String, record: JSONObject, parent: LocalParent? = null): JSONObject
 fun updateLocal(soupName: String, id: String, changes: JSONObject): JSONObject
 fun deleteLocal(soupName: String, id: String): JSONObject
 ```
 
-- All three return the saved record.
+- All three return the saved record (`deleteLocal` of an unsent record that has descendants returns the removed record, see Parent links).
+- `createLocal` has `@JvmOverloads`: the 2-argument call, from Kotlin or Java, still works. `LocalParent` is a new public class.
 - They throw `MobileSyncException` (nothing is written) on invalid input or failed writes.
 - They block while holding the database lock, like other SmartStore calls, and do not require the manager to be accepting syncs.
 - The record soup must exist and index `Id`. The dirty flags (`__local__`, `__locally_created__`, `__locally_updated__`, `__locally_deleted__`) should be indexed as strings or left unindexed; an integer index is not supported (SmartStore leaves a boolean NULL in an integer index, so the default `LEAVE_IF_CHANGED` check cannot see the flag). The default check recognizes a dirty row by its flags (`'true'` or `1`) whether they are indexed as strings or not. A sync down that overrides `getIdsToSkip` replaces that check (see Sync down and the queue).
@@ -173,7 +174,7 @@ fun deleteLocal(soupName: String, id: String): JSONObject
 |---|---|---|---|
 | `createLocal` | Inserts the record (`attributes.type` required; `Id` absent or a local id, generated when absent; the input is not modified) | `__local__` and `__locally_created__` true, `__locally_updated__` and `__locally_deleted__` false | `kind` `CREATE`, `changes` = all non-internal fields |
 | `updateLocal` | Merges `changes` into the stored record | `__local__` and `__locally_updated__` true; `__locally_created__` preserved | `kind` `UPDATE`, `changes` = the given fields only |
-| `deleteLocal` | Keeps the record in its soup (soft delete) | `__local__` and `__locally_deleted__` true; others unchanged | `kind` `DELETE`, no `changes` |
+| `deleteLocal` | Keeps the record in its soup (soft delete), except an unsent record with descendants (see Parent links) | `__local__` and `__locally_deleted__` true; others unchanged | `kind` `DELETE`, no `changes` |
 
 Rules:
 
@@ -181,10 +182,25 @@ Rules:
 - `updateLocal` also rejects `LastModifiedDate` in `changes` (`MobileSyncException` "changes must not contain LastModifiedDate: the modification date is set by sync down", nothing written, not even a soup registration): the modification date is owned by sync down and is what the `LEAVE_IF_CHANGED` conflict check compares with the server's. If a target uses another `modificationDateFieldName`, the app must not write that field either (it cannot be detected here). `createLocal` is not affected: `CREATE` entries are exempt from the check, a later-run edit of the created record skips the retrieval only when the row has no baseline date, and an upsert onto a cached row keeps that row's baseline, so a later-run edit can conflict.
 - To clear a field pass `JSONObject.NULL` (`put(key, null)` removes the key from a `JSONObject` instead).
 - `updateLocal` and `deleteLocal` fail if the record is missing, already flagged deleted, or has no non-empty `attributes.type` (an entry without `sobjectType` could never be replayed). Nothing is written.
-- `deleteLocal` only flags the record and queues a DELETE. The record is removed when that DELETE is replayed.
+- `deleteLocal` flags the record and queues a DELETE. The record is removed when that DELETE is replayed. The exception is an unsent record that has `parentRef` descendants, which is removed at once (see Parent links).
 - `__display__` is neither written nor refreshed.
 - Local ids are unique in the store (they are used as references between soups). `createLocal` rejects a caller-supplied id already used by a record of another soup or by a queue entry of another soup. Generated local ids go through the same check.
 - A record soup must use either queue-based or flag-based sync up, never both. The write API sets the dirty flags that flag-based sync up reads, and a flag-based sync up does not read the queue.
+
+#### Parent links
+
+`createLocal(soupName, record, parent)` links a new record to a parent that is itself new or already synced, to any depth (a parent can have a parent, created in separate calls):
+
+```kotlin
+manager.createLocal("accounts", account)                                              // local id "local_a"
+manager.createLocal("contacts", contact, LocalParent("accounts", "local_a", "AccountId"))
+```
+
+- The row and the `CREATE` `changes` get `referenceField = parent.id`; the entry gets `parentRef` = the id of the parent row (a local id, or a server id as stored). Replay sends the parent first, remaps both ids once it has a server id, and parks the record, its dependants and their later edits whenever the parent entry is parked (transitively, also in a later run). Retry and discard of the root act on the whole tree.
+- The parent soup must exist and index `Id`; the parent row must exist and not be flagged deleted; a local parent must have a queued `CREATE`. `referenceField` must be a plain field name: not empty, not internal, not `LastModifiedDate`, no `_soup` prefix, no dot. If the record already holds a different value in `referenceField` the call fails; an absent, null or equal value is accepted. A record cannot be its own parent. A rejected call writes nothing.
+- A custom modification date field (`modificationDateFieldName`) cannot be detected: the app must not use it as `referenceField`.
+- `deleteLocal` of a record that was never sent (local id, queued `CREATE`) and that has descendants (found through `parentRef`, across soups) removes the record, all its descendants and all their queue entries in one transaction, and sends nothing: no `DELETE` entry is queued, and the removed record is returned. The rows of soups that no longer exist or no longer index `Id` are skipped. Local ids freed this way can be used again. It does not apply, and today's behavior (flag the record, queue a `DELETE`) is kept, when the `CREATE` of the record or of a descendant is `acceptedUnresolved`, or when one of these local ids is used in several soups (legacy data). A record without descendants, or with a server id, is unchanged.
+- Only `parentRef` links are followed: a record that holds the parent id in a lookup field set by hand, or an `UPDATE` of a server record that points to it, is not removed and keeps its queued entry (the reference is then remapped or fails like any other).
 
 #### Queue entries
 
@@ -195,7 +211,8 @@ An entry is `{sequence, soupName, recordId, sobjectType, kind, changes, status: 
 | `sequence` | Integer equal to the soup entry id of the entry (an AUTOINCREMENT column): unique, increasing in write order across all record soups, and never reused, even after the queue drains, so a sequence the app kept can not designate a newer entry. Order entries by it. (Entries written by older versions keep their sequence, which is lower than any new one) |
 | `status` | `PENDING` or `PARKED` |
 | `attempts`, `lastError` | Written by replay: the count and the error of the last failed attempt |
-| `base`, `parentRef` | Indexed. The write API does not write them yet; replay rewrites `parentRef` when present |
+| `base` | Indexed, reserved. The write API does not write it yet |
+| `parentRef` | Indexed. Written on a `CREATE` entry by `createLocal` with a `parent` (the id of the parent row as stored); never on an `UPDATE` or `DELETE`. Replay rewrites it to the server id and parks the entry while the parent is blocked |
 | `plainCreate`, `acceptedUnresolved` | Boolean markers written by replay on a CREATE (see Temp-id remapping and the 404 handling below) |
 
 Index specs: `sequence`, `attempts` (integer); `soupName`, `recordId`, `sobjectType`, `kind`, `status`, `parentRef` (string); `changes`, `base`, `lastError` (json1).
@@ -351,7 +368,7 @@ Behavior shared with iOS:
 - **Cross-soup copies:** copies of the same server id in other soups are not rewritten by the 404 re-create; under `OVERWRITE` each gets its own re-create, which can create a duplicate.
 - **`OVERWRITE` window:** an edit made between the page snapshot and its save is overwritten and its entries are dropped (the server wins, by design).
 - **Crash between a send and its commit:** a crash after a successful send leaves the entry, which is replayed on the next run.
-- Not covered yet: a write API that populates `parentRef`, per-field conflicts, batching, coalescing, Cordova / React Native bridges.
+- Not covered yet: re-parenting an existing record, per-field conflicts, batching, coalescing, Cordova / React Native bridges.
 
 ### Callbacks
 
