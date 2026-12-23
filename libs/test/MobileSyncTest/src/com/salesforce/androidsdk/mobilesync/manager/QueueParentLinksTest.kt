@@ -109,19 +109,27 @@ class QueueParentLinksTest {
     }
 
     @Test
-    fun test_givenQueuedTreeBeforeFirstReplay_whenParentCreateReplayed_thenStoredEntriesAreRemappedBeforeTheChildIsSent() {
+    fun test_givenQueuedTreeBeforeFirstReplay_whenParentCreateReplayed_thenStoredEntriesAreRemappedBeforeEachDescendantIsSent() {
         createTree()
         client.nextIds.addAll(listOf("001P", "003C", "001G"))
+        fun createEntry(recordId: String) = entryList().first { it.getString(SyncQueue.RECORD_ID) == recordId && it.getString(SyncQueue.KIND) == "CREATE" }
+        fun check(recordId: String, soup: String, field: String, serverId: String) {
+            val entry = createEntry(recordId)
+            assertEquals(serverId, entry.getString(SyncQueue.PARENT_REF))
+            assertEquals(serverId, entry.getJSONObject(SyncQueue.CHANGES).getString(field))
+            assertEquals(serverId, findRecord(soup, recordId)!!.getString(field))
+        }
+        var checked = 0
         client.onRequest = {
-            if (client.requests.size == 2) { // the child is being sent: its entry and row already point to the server id
-                val child = queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it) }.first { e -> e.getString(SyncQueue.KIND) == "CREATE" && e.getString(SyncQueue.SOUP_NAME) == CONTACTS } }
-                assertEquals("001P", child.getString(SyncQueue.PARENT_REF))
-                assertEquals("001P", findRecord(CONTACTS, "local_c")!!.getString("AccountId"))
+            when (client.requests.size) {
+                2 -> { check("local_c", CONTACTS, "AccountId", "001P"); checked++ }
+                3 -> { check("local_g", ACCOUNTS, "ContactId", "003C"); checked++ }
             }
         }
 
         assertEquals(SyncState.Status.DONE, runQueueSync().status)
         assertEquals(3, client.requests.size)
+        assertEquals(2, checked)
     }
 
     @Test
@@ -129,15 +137,17 @@ class QueueParentLinksTest {
         insertCleanRecord(ACCOUNTS, "001S", "Account")
         manager.updateLocal(ACCOUNTS, "001S", JSONObject().put("Phone", "1"))
         manager.createLocal(CONTACTS, contact("local_c"), LocalParent(ACCOUNTS, "001S", "AccountId"))
+        manager.updateLocal(ACCOUNTS, "001S", JSONObject().put("Phone", "2")) // after the child CREATE
         manager.createLocal(ACCOUNTS, account("local_g"), LocalParent(CONTACTS, "local_c", "ContactId"))
         manager.updateLocal(CONTACTS, "local_c", JSONObject().put("LastName", "later"))
         client.nextIds.addAll(listOf("003C", "001G"))
 
         assertEquals(SyncState.Status.DONE, runQueueSync().status)
 
-        assertEquals(listOf("PATCH Account/001S", "POST Contact", "POST Account", "PATCH Contact/003C"), client.requestLines())
+        assertEquals(listOf("PATCH Account/001S", "POST Contact", "PATCH Account/001S", "POST Account", "PATCH Contact/003C"), client.requestLines())
         assertEquals("001S", client.requests[1].getRequestBodyAsJson().getString("AccountId"))
-        assertEquals("003C", client.requests[2].getRequestBodyAsJson().getString("ContactId"))
+        assertEquals("2", client.requests[2].getRequestBodyAsJson().getString("Phone"))
+        assertEquals("003C", client.requests[3].getRequestBodyAsJson().getString("ContactId"))
         assertEquals(0, queueEntries().length())
     }
 
@@ -214,11 +224,14 @@ class QueueParentLinksTest {
         runQueueSync()
         client.requests.clear()
         client.responder = null
+        // A descendant written after the first run, while its parent is already parked
+        manager.createLocal(CONTACTS, contact("local_c2"), LocalParent(ACCOUNTS, "local_p", "AccountId"))
+        assertEquals(listOf("PARKED", "PARKED", "PARKED", "PENDING"), statuses())
 
         assertEquals(SyncState.Status.DONE, runQueueSync().status)
 
         assertEquals(0, client.requests.size)
-        assertEquals(listOf("PARKED", "PARKED", "PARKED"), statuses())
+        assertEquals(listOf("PARKED", "PARKED", "PARKED", "PARKED"), statuses())
     }
 
     @Test
@@ -237,14 +250,29 @@ class QueueParentLinksTest {
         assertEquals(listOf("PARKED", "PARKED"), statuses())
     }
 
+    /** Removes the lookup values from the stored CREATE payloads and the rows: parentRef is then the only link */
+    private fun stripLookups() {
+        for (entry in entryList()) {
+            if (entry.optString(SyncQueue.PARENT_REF).isEmpty()) continue
+            val field = if (entry.getString(SyncQueue.SOUP_NAME) == CONTACTS) "AccountId" else "ContactId"
+            entry.getJSONObject(SyncQueue.CHANGES).remove(field)
+            store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+            val row = findRecord(entry.getString(SyncQueue.SOUP_NAME), entry.getString(SyncQueue.RECORD_ID))!!
+            row.remove(field)
+            store.update(entry.getString(SyncQueue.SOUP_NAME), row, row.getLong(SmartStore.SOUP_ENTRY_ID))
+        }
+    }
+
     @Test
     fun test_givenParkedTree_whenRetryRoot_thenWholeTreeIsPendingAndReplayedInOrder() {
         createTree()
+        stripLookups()
         client.responder = { if (it.method == RestMethod.POST) Reply(400, REJECTED) else null }
         runQueueSync()
         client.requests.clear()
         client.responder = null
         client.nextIds.addAll(listOf("001P", "003C", "001G"))
+        assertEquals(listOf("PARKED", "PARKED", "PARKED"), statuses())
 
         manager.retryParkedEntries(listOf(entryList()[0].getLong(SyncQueue.SEQUENCE)))
 
@@ -257,6 +285,7 @@ class QueueParentLinksTest {
     @Test
     fun test_givenParkedTree_whenDiscardRoot_thenTreeAndItsRowsAreRemoved() {
         createTree()
+        stripLookups()
         client.responder = { if (it.method == RestMethod.POST) Reply(400, REJECTED) else null }
         runQueueSync()
 
@@ -264,6 +293,27 @@ class QueueParentLinksTest {
 
         assertEquals(0, queueEntries().length())
         assertNull(findRecord(ACCOUNTS, "local_p"))
+        assertNull(findRecord(CONTACTS, "local_c"))
+        assertNull(findRecord(ACCOUNTS, "local_g"))
+    }
+
+    @Test
+    fun test_givenParkedServerRootWithChildren_whenDiscardRoot_thenRootRowSurvivesCleanAndChildrenGone() {
+        insertCleanRecord(ACCOUNTS, "001S", "Account")
+        manager.updateLocal(ACCOUNTS, "001S", JSONObject().put("Phone", "1"))
+        manager.createLocal(CONTACTS, contact("local_c"), LocalParent(ACCOUNTS, "001S", "AccountId"))
+        manager.createLocal(ACCOUNTS, account("local_g"), LocalParent(CONTACTS, "local_c", "ContactId"))
+        stripLookups()
+        client.responder = { if (it.method == RestMethod.PATCH) Reply(400, REJECTED) else null }
+        runQueueSync()
+        assertEquals(listOf("PARKED", "PARKED", "PARKED"), statuses())
+
+        manager.discardParkedEntries(listOf(entryList()[0].getLong(SyncQueue.SEQUENCE)))
+
+        assertEquals(0, queueEntries().length())
+        val root = findRecord(ACCOUNTS, "001S")!!
+        assertEquals(false, root.getBoolean(SyncTarget.LOCAL))
+        assertEquals(false, root.getBoolean(SyncTarget.LOCALLY_UPDATED))
         assertNull(findRecord(CONTACTS, "local_c"))
         assertNull(findRecord(ACCOUNTS, "local_g"))
     }

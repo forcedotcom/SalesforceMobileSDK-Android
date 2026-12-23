@@ -240,7 +240,8 @@ object SyncQueue {
         if (store.hasSoup(QUEUE_SOUP)) result.addAll(queryAll(store, sql) { row -> row.getString(0) })
         for (other in store.allSoupNames) {
             if (other != soupName && other != QUEUE_SOUP && store.hasIndexForPath(other, ID_FIELD) &&
-                store.lookupSoupEntryId(other, ID_FIELD, id) != -1L
+                // A query, not lookupSoupEntryId: that one throws when several rows have the id
+                store.query(QuerySpec.buildExactQuerySpec(other, ID_FIELD, id, null, null, 1), 0).length() > 0
             ) {
                 result.add(other)
             }

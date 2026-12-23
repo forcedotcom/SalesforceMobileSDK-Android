@@ -564,8 +564,21 @@ class LocalWriteTest {
 
         assertFalse(entryOf("local_1").has(SyncQueue.PARENT_REF))
         assertFalse(entryOf("local_2").has(SyncQueue.PARENT_REF))
-        // The 2-argument signature is kept for Java callers and binary compatibility (@JvmOverloads)
-        assertNotNull(SyncManager::class.java.getMethod("createLocal", String::class.java, JSONObject::class.java))
+    }
+
+    @Test
+    fun test_givenGeneratedTwoArgumentJvmOverload_whenInvoked_thenRowAndEntryAreWritten() {
+        // The overload Java callers see (@JvmOverloads), invoked by reflection
+        val method = SyncManager::class.java.getMethod("createLocal", String::class.java, JSONObject::class.java)
+
+        val saved = method.invoke(manager, SOUP, account("local_java")) as JSONObject
+
+        assertEquals("local_java", saved.getString("Id"))
+        checkFlags(record("local_java"), local = true, created = true, updated = false, deleted = false)
+        val entry = singleEntry()
+        assertEquals("CREATE", entry.getString(SyncQueue.KIND))
+        assertEquals("local_java", entry.getString(SyncQueue.RECORD_ID))
+        assertFalse(entry.has(SyncQueue.PARENT_REF))
     }
 
     @Test
@@ -598,6 +611,7 @@ class LocalWriteTest {
         manager.deleteLocal(SOUP, "001D")
         insertCleanRecord("local_nocreate", name = "x", phone = "1") // a row, but no queued CREATE
 
+        val lastSequence = (0 until queueEntries().length()).maxOf { queueEntries().getJSONObject(it).getLong(SyncQueue.SEQUENCE) }
         assertParentWriteFails(parentOf("local_p", soup = "missingSoup"))
         assertParentWriteFails(parentOf("local_p", soup = SOUP_NO_ID_INDEX))
         assertParentWriteFails(parentOf("local_missing"))
@@ -614,6 +628,19 @@ class LocalWriteTest {
         // The next write is not affected by the failures
         manager.createLocal(CONTACTS, contact("local_ok"), parentOf("local_p"))
         assertEquals(1, count(CONTACTS))
+        assertEquals(lastSequence + 1, entryOf("local_ok").getLong(SyncQueue.SEQUENCE))
+    }
+
+    @Test
+    fun test_givenSameLocalIdTwiceInAnotherSoup_whenDeleteLocal_thenFallsBackToQueuedDeleteWithoutThrowing() {
+        manager.createLocal(SOUP, account("local_p"))
+        store.create(CONTACTS, contact("local_p").put(SyncTarget.LOCAL, false))
+        store.create(CONTACTS, contact("local_p").put(SyncTarget.LOCAL, false))
+
+        manager.deleteLocal(SOUP, "local_p")
+
+        checkFlags(record("local_p"), local = true, created = true, updated = false, deleted = true)
+        assertEquals("DELETE", queueEntries().getJSONObject(queueEntries().length() - 1).getString(SyncQueue.KIND))
     }
 
     @Test
