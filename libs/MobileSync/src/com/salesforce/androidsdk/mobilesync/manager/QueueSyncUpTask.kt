@@ -865,8 +865,14 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                     // The server record was just written: its later entries in this run are not compared with it
                     checkedRecords.add(entry.optString(SyncQueue.SOBJECT_TYPE) to orderKey(serverId))
                     // Rewrite the entries first: the check below must see them under the server id
-                    rewritePendingEntries(target, soupName, recordId, serverId)
+                    val referencingRows = rewritePendingEntries(target, soupName, recordId, serverId)
+                    // Only a local id is replaced in the rows (the entry rewrite above also runs for the 404 re-create, where
+                    // recordId is an old server id: top-level fields equal to it are legitimate values of other records)
+                    val remapRows = SyncTarget.isLocalId(recordId)
+                    if (remapRows) remapLookupRows(target, recordId, serverId, referencingRows)
                     if (record != null) {
+                        // A self-reference of the record is remapped before the merge below (fields copied from an existing row are not)
+                        if (remapRows) replaceLocalIdInRow(target, record, recordId, serverId)
                         var baseline: Any? = null // the last sync-down date of the record, if the soup already holds it
                         // The server record may already be in the soup (sync down, upsert that hit an existing record)
                         // The row may hold the same record under its other (15 / 18 chars) form of the id
@@ -957,10 +963,23 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     }
 
     /** Replaces [localId] (a local id, or the old id of a re-created record) by [serverId] in the entries (any status) that reference it: as `recordId` for the
-     * entries of [soupName] (the soup of the created record), as `parentRef` or `changes` value for any entry */
+     * entries of [soupName] (the soup of the created record), as `parentRef` or `changes` value for any entry.
+     *
+     * @return the `(soupName, recordId)` of the entries, other than those of the created record itself, whose top-level `changes`
+     * values hold [localId] exactly (read before the rewrite): the rows of these records may hold it too ([remapLookupRows]) */
     @Throws(JSONException::class)
-    private fun rewritePendingEntries(target: QueueSyncUpTarget, soupName: String, localId: String, serverId: String) {
+    private fun rewritePendingEntries(target: QueueSyncUpTarget, soupName: String, localId: String, serverId: String): Set<Pair<String, String>> {
+        val referencingRows = LinkedHashSet<Pair<String, String>>()
         for (pending in SyncQueue.findEntriesReferencing(store, localId)) {
+            // The entry query only pre-filters: the decoded values decide
+            val entrySoup = pending.optString(SyncQueue.SOUP_NAME)
+            val entryRecordId = pending.optString(SyncQueue.RECORD_ID)
+            if (!(entrySoup == soupName && entryRecordId == localId) &&
+                entrySoup.isNotEmpty() && entryRecordId.isNotEmpty() &&
+                pending.optJSONObject(SyncQueue.CHANGES)?.let { holdsExactly(it, localId) } == true
+            ) {
+                referencingRows.add(entrySoup to entryRecordId)
+            }
             // A local id in the external id field means a plain create: remapping must not turn it into an upsert
             val extField = target.externalIdFieldName
             // (the old server id of a re-created record is a valid external id: that create stays an upsert)
@@ -976,6 +995,46 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 updateOrThrow(SyncQueue.QUEUE_SOUP, pending, pending.getLong(SmartStore.SOUP_ENTRY_ID))
             }
         }
+        return referencingRows
+    }
+
+    /** True if a top-level value of [json] is the string [value] */
+    private fun holdsExactly(json: JSONObject, value: String): Boolean =
+        json.keys().asSequence().any { json.opt(it) == value }
+
+    /**
+     * Rewrites, in the record rows named by [rows], the top-level string fields that are exactly [localId] to [serverId], in place
+     * and inside the transaction of the replay. Soups that do not exist or do not index the id field, and rows that are gone, are
+     * skipped; a failed write throws (the transaction is rolled back and the CREATE is replayed again).
+     */
+    @Throws(JSONException::class)
+    private fun remapLookupRows(target: QueueSyncUpTarget, localId: String, serverId: String, rows: Set<Pair<String, String>>) {
+        for ((rowSoup, rowRecordId) in rows) {
+            val rowEntryId = findRecordEntryId(target, rowSoup, rowRecordId)
+            val row = rowOfRecord(target, rowSoup, rowEntryId, rowRecordId) ?: continue
+            if (replaceLocalIdInRow(target, row, localId, serverId)) {
+                beforeRowRemapWrite?.invoke(rowSoup, rowRecordId)
+                updateOrThrow(rowSoup, row, rowEntryId)
+            }
+        }
+    }
+
+    /**
+     * Sets to [serverId] the top-level string fields of [row] that are exactly [localId]. The id field, the internal
+     * fields (`__...__`) and the modification date are never touched.
+     * @return true if a field changed
+     */
+    @Throws(JSONException::class)
+    private fun replaceLocalIdInRow(target: QueueSyncUpTarget, row: JSONObject, localId: String, serverId: String): Boolean {
+        var modified = false
+        for (key in row.keys().asSequence().toList()) {
+            if (key == target.idFieldName || key == target.modificationDateFieldName || key.startsWith("__")) continue
+            if (row.opt(key) == localId) {
+                row.put(key, serverId)
+                modified = true
+            }
+        }
+        return modified
     }
 
     /** SmartStore answers null when it did not write: throwing rolls the whole transaction back */
@@ -1271,6 +1330,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         /** Test hook: called once the replay has read the queue (see [replayQueue]), before it replays anything */
         @Volatile
         internal var afterQueueRead: (() -> Unit)? = null
+
+        /** Test seam: called with (soup, record id) before a lookup field of another record's row is rewritten after a CREATE */
+        internal var beforeRowRemapWrite: ((String, String) -> Unit)? = null
 
         private val locks = ConcurrentHashMap<String, ReentrantLock>()
 

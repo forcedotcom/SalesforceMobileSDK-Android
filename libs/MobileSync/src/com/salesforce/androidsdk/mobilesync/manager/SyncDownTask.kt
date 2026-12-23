@@ -29,7 +29,9 @@ package com.salesforce.androidsdk.mobilesync.manager
 import com.salesforce.androidsdk.mobilesync.manager.SyncManager.SyncUpdateCallback
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget
 import com.salesforce.androidsdk.mobilesync.util.SyncState
+import com.salesforce.androidsdk.mobilesync.target.RefreshSyncDownTarget
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Runnable class responsible for running a sync down
@@ -45,11 +47,19 @@ class SyncDownTask(syncManager: SyncManager, sync: SyncState, callback: SyncUpda
             runPages(target, soupName, mergeMode, sync.maxTimeStamp)
         } finally {
             target.idsToSkipOfSync = null
+            target.skippedOfLastSave = emptyList()
         }
     }
 
     private fun runPages(target: SyncDownTarget, soupName: String, mergeMode: SyncState.MergeMode, startTimeStamp: Long) {
         var maxTimeStamp = startTimeStamp
+        // With LEAVE_IF_CHANGED the time stamp stays below the oldest record or tree left alone by the save, so that a later
+        // reSync fetches it again once it is no longer dirty. Run-local; Refresh computes its own cutoff and is not capped.
+        // (the stamp of a skipped record without a usable date holds the time stamp at where the run started)
+        var minSkipped = Long.MAX_VALUE
+        val holdBackEnabled = mergeMode == SyncState.MergeMode.LEAVE_IF_CHANGED && target !is RefreshSyncDownTarget
+        fun capped(timeStamp: Long): Long =
+            if (minSkipped == Long.MAX_VALUE) timeStamp else min(timeStamp, max(minSkipped - 1, startTimeStamp))
         var records = target.startFetch(syncManager, maxTimeStamp)
         var countSaved = 0
         val totalSize = target.totalSize
@@ -67,13 +77,20 @@ class SyncDownTask(syncManager: SyncManager, sync: SyncState, callback: SyncUpda
 
             // Save to smartstore.
             // (LEAVE_IF_CHANGED: dirty records are skipped inside the save transaction)
+            target.skippedOfLastSave = emptyList()
             target.saveRecordsToLocalStore(syncManager, soupName, recordsIn, sync.id, mergeMode)
+            if (holdBackEnabled) {
+                for (skipped in target.skippedOfLastSave) {
+                    val stamp = target.skippedTimeStamp(skipped)
+                    minSkipped = min(minSkipped, if (stamp < 0) startTimeStamp + 1 else stamp)
+                }
+            }
             countSaved += recordsIn.length()
             maxTimeStamp = max(maxTimeStamp, target.getLatestModificationTimeStamp(recordsIn))
 
             // Updating maxTimeStamp as we go if records are ordered by latest modification
             if (target.isSyncDownSortedByLatestModification) {
-                sync.maxTimeStamp = maxTimeStamp
+                sync.maxTimeStamp = capped(maxTimeStamp)
             }
 
             // Update sync status.
@@ -87,7 +104,7 @@ class SyncDownTask(syncManager: SyncManager, sync: SyncState, callback: SyncUpda
 
         // Updating maxTimeStamp once at the end if records are NOT ordered by latest modification
         if (!target.isSyncDownSortedByLatestModification) {
-            sync.maxTimeStamp = maxTimeStamp
+            sync.maxTimeStamp = capped(maxTimeStamp)
         }
     }
 }

@@ -351,20 +351,52 @@ abstract class SyncDownTarget : SyncTarget {
             return
         }
         if (hasCustomSaver()) {
-            saveRecordsToLocalStore(syncManager, soupName, recordsToSave(syncManager, soupName, records), syncId)
+            val toSave = recordsToSave(syncManager, soupName, records)
+            // Computed before the saver runs: a saver may consume or replace the entries of the array
+            val skippedNow = skippedRecords(records, toSave)
+            saveRecordsToLocalStore(syncManager, soupName, toSave, syncId)
+            skippedOfLastSave = skippedNow
             return
         }
         val smartStore = syncManager.smartStore
+        var skipped: List<JSONObject> = emptyList()
         synchronized(smartStore.database) {
             try {
                 smartStore.beginTransaction()
-                saveRecordsToLocalStore(syncManager, soupName, recordsToSave(syncManager, soupName, records), syncId)
+                val toSave = recordsToSave(syncManager, soupName, records)
+                // Computed before the saver runs: a saver may consume or replace the entries of the array
+                val skippedNow = skippedRecords(records, toSave)
+                saveRecordsToLocalStore(syncManager, soupName, toSave, syncId)
+                skipped = skippedNow
                 smartStore.setTransactionSuccessful()
             } finally {
                 smartStore.endTransaction()
             }
         }
+        // Published once the transaction is committed (an exception above leaves the previous, cleared, value)
+        skippedOfLastSave = skipped
     }
+
+    /**
+     * The records (trees for parent-children) that the last [MergeMode.LEAVE_IF_CHANGED] save left alone, with the
+     * 5-argument [saveRecordsToLocalStore]: the input records that [recordsToSave] did not return (compared by identity).
+     * Read by the sync down task to hold back the time stamp of the sync; cleared by the task before each page and at the end of the run.
+     * Not persisted.
+     */
+    internal var skippedOfLastSave: List<JSONObject> = emptyList()
+
+    private fun skippedRecords(records: JSONArray, toSave: JSONArray): List<JSONObject> {
+        val saved = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>())
+        for (i in 0 until toSave.length()) toSave.optJSONObject(i)?.let { saved.add(it) }
+        return (0 until records.length()).mapNotNull { records.optJSONObject(it) }.filter { it !in saved }
+    }
+
+    /**
+     * The modification time stamp of a record (tree) skipped by a save: the target's own [getLatestModificationTimeStamp]
+     * of that single record, -1 if it has no usable date.
+     */
+    @Throws(JSONException::class)
+    internal open fun skippedTimeStamp(record: JSONObject): Long = getLatestModificationTimeStamp(JSONArray().put(record))
 
     @Throws(JSONException::class)
     private fun removeWithIds(syncManager: SyncManager, soupName: String, records: JSONArray, idsToSkip: Set<String>, idField: String): JSONArray {
