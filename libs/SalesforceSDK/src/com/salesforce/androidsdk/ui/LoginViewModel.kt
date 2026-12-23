@@ -160,8 +160,13 @@ open class LoginViewModel(
     /** The Salesforce Identity API UI Bridge front door bridge URL for use in the web view when overriding the standard login URL */
     val frontDoorBridgeUrl = MediatorLiveData<String?>()
 
-    /** Callback invoked when [browserCustomTabUrl] is ready and should be launched in a browser custom tab. Set by the Activity. */
-    internal var onBrowserCustomTabReady: ((String) -> Unit)? = null
+    /**
+     * Callback invoked when [browserCustomTabUrl] is ready and should be launched in a browser
+     * custom tab. The second argument is the consumer key used to build the authorization URL,
+     * passed so the Activity can snapshot it at the same moment the URL is computed rather than
+     * re-reading the mutable [clientId] override later.
+     */
+    internal var onBrowserCustomTabReady: ((url: String, consumerKey: String) -> Unit)? = null
 
     var showServerPicker = mutableStateOf(false)
     var loading = mutableStateOf(false)
@@ -681,7 +686,7 @@ open class LoginViewModel(
         loading.value = true
 
         // Perform heavy work (config fetch, URL generation) on the IO dispatcher.
-        val (browserTabUrl, webViewUrl) = withContext(coroutineContext) {
+        val (browserTabUrl, webViewUrl, browserConsumerKey) = withContext(coroutineContext) {
             oAuthConfig = sdkManager.resolveOAuthConfigForLoginServer(server)
 
             val codeVerifier = getRandom128ByteKey().also { codeVerifier = it }
@@ -689,11 +694,16 @@ open class LoginViewModel(
 
             addDpopJktIfNeeded(server, sdkManager, additionalParameters)
 
+            // Capture consumerKey once here, before building the URL, so the Activity receives
+            // the same client ID that was embedded in the authorization URL — not a later read
+            // that could pick up a concurrent clientId change.
+            val capturedConsumerKey = consumerKey
+
             val webServerAuthorizationUrl = OAuth2.getAuthorizationUrl(
                 /* useWebServerAuthentication = */ true,
                 sdkManager.useHybridAuthentication,
                 URI(server),
-                consumerKey,
+                capturedConsumerKey,
                 oAuthConfig.redirectUri,
                 oAuthConfig.scopes?.toTypedArray(),
                 loginHint,
@@ -711,7 +721,7 @@ open class LoginViewModel(
                     false,
                     sdkManager.useHybridAuthentication,
                     URI(server),
-                    consumerKey,
+                    capturedConsumerKey,
                     oAuthConfig.redirectUri,
                     oAuthConfig.scopes?.toTypedArray(),
                     loginHint,
@@ -725,7 +735,7 @@ open class LoginViewModel(
             // The Salesforce Welcome login hint is only used once.
             loginHint = null
 
-            Pair(browserTabUrlValue, webViewUrlValue)
+            Triple(browserTabUrlValue, webViewUrlValue, capturedConsumerKey)
         }
 
         // Set LiveData values on the main thread.
@@ -736,9 +746,10 @@ open class LoginViewModel(
         // When a Custom Tab is the login surface the WebView is never used for login, so keep it blank.
         loginUrl.value = if (launchingCustomTab) ABOUT_BLANK else webViewUrl
 
-        // Launch the browser custom tab when applicable.
+        // Launch the browser custom tab when applicable, passing the consumer key captured
+        // at URL-generation time so the Activity does not re-read the mutable override.
         if (launchingCustomTab) {
-            onBrowserCustomTabReady?.invoke(browserTabUrl)
+            onBrowserCustomTabReady?.invoke(browserTabUrl, browserConsumerKey)
         }
     }
 
@@ -797,7 +808,15 @@ open class LoginViewModel(
                     // When the override is null (non-DPoP launch) the slot belongs to a concurrent
                     // DPoP attempt and must never be touched.
                     if (pendingCredentialsIdOverride != null) {
-                        _pendingCredentialsIdentifier.compareAndSet(pendingCredentialsIdOverride, null)
+                        // compareAndSet uses reference equality, but a bundle-restored String has the
+                        // same value in a different instance. Read the live reference first, check
+                        // by value (.equals), then CAS against the live reference so we atomically
+                        // clear the slot if it still holds the same string we just used — whether
+                        // that is the original instance or a restored one with equal content.
+                        val liveRef = _pendingCredentialsIdentifier.get()
+                        if (liveRef == pendingCredentialsIdOverride) {
+                            _pendingCredentialsIdentifier.compareAndSet(liveRef, null)
+                        }
                     }
                     id
                 }

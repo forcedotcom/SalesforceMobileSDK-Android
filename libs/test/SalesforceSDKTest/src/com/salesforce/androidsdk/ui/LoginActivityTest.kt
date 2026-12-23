@@ -235,7 +235,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any()) }
     }
 
     @Test
@@ -306,7 +306,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any()) }
     }
 
     /**
@@ -1009,11 +1009,11 @@ class LoginActivityTest {
         // Stub viewModel: the deferral path now captures context from it.
         every { activity.viewModel } returns vm
         setSuppressInitialCustomTabLaunch(activity, true)
-        every { activity.handleBrowserCustomTabReady(any()) } answers { callOriginal() }
+        every { activity.handleBrowserCustomTabReady(any(), any()) } answers { callOriginal() }
 
-        activity.handleBrowserCustomTabReady(testUrl)
+        activity.handleBrowserCustomTabReady(testUrl, "")
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any()) }
     }
 
     /**
@@ -1025,11 +1025,11 @@ class LoginActivityTest {
         val testUrl = "https://example.com/services/oauth2/authorize"
         val activity = mockk<LoginActivity>(relaxed = true)
         setSuppressInitialCustomTabLaunch(activity, false)
-        every { activity.handleBrowserCustomTabReady(any()) } answers { callOriginal() }
+        every { activity.handleBrowserCustomTabReady(any(), any()) } answers { callOriginal() }
 
-        activity.handleBrowserCustomTabReady(testUrl)
+        activity.handleBrowserCustomTabReady(testUrl, "")
 
-        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any()) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any(), any()) }
     }
 
     /**
@@ -1045,7 +1045,7 @@ class LoginActivityTest {
 
         activity.onBiometricPromptDismissedWithoutSuccess()
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any()) }
     }
 
     /**
@@ -1063,7 +1063,7 @@ class LoginActivityTest {
 
         activity.onBiometricPromptDismissedWithoutSuccess()
 
-        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any()) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any(), any()) }
     }
 
     // endregion
@@ -1162,9 +1162,9 @@ class LoginActivityTest {
         val activity = mockk<LoginActivity>(relaxed = true)
         every { activity.viewModel } returns viewModel
         setSuppressInitialCustomTabLaunch(activity, true)
-        every { activity.handleBrowserCustomTabReady(any()) } answers { callOriginal() }
+        every { activity.handleBrowserCustomTabReady(any(), any()) } answers { callOriginal() }
 
-        activity.handleBrowserCustomTabReady("https://serverA.salesforce.com/authorize")
+        activity.handleBrowserCustomTabReady("https://serverA.salesforce.com/authorize", "keyA")
 
         // Verify context was captured via the internal field.
         val ctx = LoginActivity::class.java
@@ -1177,7 +1177,7 @@ class LoginActivityTest {
         assertEquals(serverA, ctx?.loginServerUrl)
         assertEquals(credIdA, ctx?.pendingCredentialsId)
         // launchBrowserCustomTab must NOT have been called yet.
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any()) }
     }
 
     @Test
@@ -1259,6 +1259,45 @@ class LoginActivityTest {
                 pendingCredentialsIdOverrideSet = eq(true),
                 consumerKeyOverride = eq("snap-key"),
                 onAuthFlowFinished = any(),
+            )
+        }
+    }
+
+    /**
+     * Regression guard for Fix 1: [handleBrowserCustomTabReady] receives the consumer key from
+     * [LoginViewModel.generateAuthorizationUrl] and must pass it to [launchBrowserCustomTab] as
+     * [resolvedConsumerKeyOverride] without re-reading [LoginViewModel.consumerKey]. If the Activity
+     * re-read the ViewModel, a concurrent [clientId] change between URL generation and launch could
+     * silently produce a different client ID in the attempt context from the one in the URL.
+     */
+    @Test
+    fun handleBrowserCustomTabReady_passesConsumerKeyFromGenerationNotFromViewModel() {
+        val testUrl = "https://example.com/services/oauth2/authorize"
+        val consumerKeyFromGeneration = "consumer-key-at-url-build-time"
+
+        val selectedServer = mockk<androidx.lifecycle.MediatorLiveData<String>>(relaxed = true)
+        every { selectedServer.value } returns null
+        val vm = mockk<LoginViewModel>(relaxed = true)
+        every { vm.selectedServer } returns selectedServer
+        // ViewModel's consumerKey returns a DIFFERENT value — simulating a clientId change after URL gen.
+        @Suppress("DEPRECATION")
+        every { vm.consumerKey } returns "consumer-key-after-change"
+        val activity = mockk<LoginActivity>(relaxed = true)
+        every { activity.viewModel } returns vm
+        setSuppressInitialCustomTabLaunch(activity, false)
+        every { activity.handleBrowserCustomTabReady(any(), any()) } answers { callOriginal() }
+
+        activity.handleBrowserCustomTabReady(testUrl, consumerKeyFromGeneration)
+
+        // launchBrowserCustomTab must receive resolvedConsumerKeyOverride = consumerKeyFromGeneration,
+        // NOT the ViewModel's current "consumer-key-after-change".
+        verify(exactly = 1) {
+            activity.launchBrowserCustomTab(
+                url = testUrl,
+                launcher = any(),
+                isAdminLogin = eq(false),
+                deferredContext = null,
+                resolvedConsumerKeyOverride = eq(consumerKeyFromGeneration),
             )
         }
     }

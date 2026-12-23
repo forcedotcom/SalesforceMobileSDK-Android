@@ -1076,24 +1076,29 @@ open class LoginActivity : FragmentActivity() {
      * [suppressInitialCustomTabLaunch]), in which case the launch is deferred until the prompt is
      * dismissed (see [onBiometricPromptDismissedWithoutSuccess]) so the two don't race each other.
      */
+    /**
+     * @param consumerKey The consumer key used to build the authorization URL, passed from
+     *   [LoginViewModel.generateAuthorizationUrl] so this method does not re-read the mutable
+     *   `clientId` override and risk using a different value from what was in the URL.
+     */
     @VisibleForTesting
-    internal fun handleBrowserCustomTabReady(url: String) {
+    internal fun handleBrowserCustomTabReady(url: String, consumerKey: String) {
         if (suppressInitialCustomTabLaunch) {
             suppressInitialCustomTabLaunch = false
             suppressedCustomTabUrl = url
             // Snapshot the entire attempt context NOW so the deferred launch uses the same
-            // server, verifier, and DPoP key ID as the authorization URL — even if the user
-            // changes server selection while the biometric prompt is on screen.
-            @Suppress("DEPRECATION")
+            // server, verifier, DPoP key ID, and client ID as the authorization URL — even if
+            // any of them change while the biometric prompt is on screen.
             suppressedAttemptContext = DeferredAttemptContext(
                 oAuthConfig = viewModel.oAuthConfig,
                 codeVerifier = viewModel.codeVerifier ?: "",
                 loginServerUrl = viewModel.selectedServer.value ?: "",
                 pendingCredentialsId = viewModel.pendingCredentialsIdentifier,
-                resolvedConsumerKey = viewModel.consumerKey,
+                resolvedConsumerKey = consumerKey,  // ← from URL generation, not a new read
             )
         } else {
-            launchBrowserCustomTab(url, customTabLauncher, isAdminLogin = false)
+            launchBrowserCustomTab(url, customTabLauncher, isAdminLogin = false,
+                resolvedConsumerKeyOverride = consumerKey)
         }
     }
 
@@ -1117,6 +1122,13 @@ open class LoginActivity : FragmentActivity() {
          * could belong to a concurrent DPoP attempt.
          */
         deferredContext: DeferredAttemptContext? = null,
+        /**
+         * When non-null, used as the consumer key instead of re-reading [LoginViewModel.consumerKey].
+         * Supplied by [handleBrowserCustomTabReady] from the value passed by
+         * [LoginViewModel.generateAuthorizationUrl], which captures it at URL-build time to avoid
+         * a race with a concurrent [clientId] change.
+         */
+        resolvedConsumerKeyOverride: String? = null,
     ) {
         val oAuthConfig = deferredContext?.oAuthConfig ?: viewModel.oAuthConfig
         val codeVerifier = deferredContext?.codeVerifier ?: viewModel.codeVerifier ?: ""
@@ -1127,7 +1139,11 @@ open class LoginActivity : FragmentActivity() {
             if (deferredContext != null) deferredContext.pendingCredentialsId
             else viewModel.pendingCredentialsIdentifier
         @Suppress("DEPRECATION")
-        val resolvedConsumerKey: String = deferredContext?.resolvedConsumerKey ?: viewModel.consumerKey
+        val resolvedConsumerKey: String = when {
+            deferredContext != null -> deferredContext.resolvedConsumerKey
+            resolvedConsumerKeyOverride != null -> resolvedConsumerKeyOverride
+            else -> viewModel.consumerKey  // admin-launch or other caller without explicit override
+        }
         // A-marker and BW global must be registered BEFORE manager.launch() builds the
         // authorization URL, because getUserAgent() (called inside buildAuthorizeUrl) reads
         // registered features into the sdkInfo URL parameter.  Pass isAdminLogin directly

@@ -353,7 +353,7 @@ class LoginViewModelTest {
         every { sdkManagerMock.debugOverrideAppConfig } returns null
 
         val capturedUrls = mutableListOf<String>()
-        viewModel.onBrowserCustomTabReady = { url -> capturedUrls.add(url) }
+        viewModel.onBrowserCustomTabReady = { url, _ -> capturedUrls.add(url) }
 
         runBlocking { viewModel.generateAuthorizationUrl("test.salesforce.com", sdkManagerMock) }
 
@@ -415,7 +415,7 @@ class LoginViewModelTest {
         every { sdkManagerMock.debugOverrideAppConfig } returns null
 
         val capturedUrls = mutableListOf<String>()
-        vm.onBrowserCustomTabReady = { url -> capturedUrls.add(url) }
+        vm.onBrowserCustomTabReady = { url, _ -> capturedUrls.add(url) }
 
         runBlocking { vm.generateAuthorizationUrl("test.salesforce.com", sdkManagerMock) }
 
@@ -432,7 +432,7 @@ class LoginViewModelTest {
         every { sdkManagerMock.debugOverrideAppConfig } returns null
 
         val capturedUrls = mutableListOf<String>()
-        viewModel.onBrowserCustomTabReady = { url -> capturedUrls.add(url) }
+        viewModel.onBrowserCustomTabReady = { url, _ -> capturedUrls.add(url) }
 
         runBlocking { viewModel.generateAuthorizationUrl("test.salesforce.com", sdkManagerMock) }
 
@@ -633,6 +633,55 @@ class LoginViewModelTest {
             "pendingCredentialsIdentifier must be the same across pool-server redirects",
             firstCredId,
             secondCredId,
+        )
+    }
+
+    /**
+     * Regression guard for Fix 2: AtomicReference.compareAndSet uses reference equality.
+     * A bundle-restored String has the same value as the original but is a different instance.
+     * The credential-slot cleanup must still clear the slot even when the slot and the override
+     * hold equal values in distinct String instances (e.g., after process kill and restore).
+     */
+    @Test
+    fun doCodeExchange_credSlotCleared_evenWithDistinctStringInstances() {
+        // Simulate process-kill/restore: slot and override hold equal values in different instances.
+        val valueAtLaunch = "dpop-id-123"
+        val valueRestored = java.lang.String(valueAtLaunch) as String  // new instance, equal value
+        // Precondition: they are equal by value but NOT by reference.
+        assertEquals(valueAtLaunch, valueRestored)
+        assert(valueAtLaunch !== valueRestored) { "Test precondition: distinct instances required" }
+
+        // Arm the slot with the restored instance (as restoreState would do).
+        viewModel.pendingCredentialsIdentifier = valueRestored
+
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        val capturedCredId = slot<String>()
+        every {
+            com.salesforce.androidsdk.auth.OAuth2.exchangeCode(
+                any(), any(), any(), any(), any(), any(), any(), capture(capturedCredId)
+            )
+        } throws RuntimeException("stop-after-capture")
+
+        try {
+            // Browser path: override is the launch-time instance (valueAtLaunch).
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                pendingCredentialsIdOverride = valueAtLaunch,
+                pendingCredentialsIdOverrideSet = true,
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+
+        // The slot must have been cleared: value-based compare should have found the equal
+        // restored instance and CAS'd it out, even though it was a different object from
+        // the override passed in.
+        assertNull(
+            "Credential slot must be cleared even when slot and override are distinct String instances",
+            viewModel.pendingCredentialsIdentifier,
         )
     }
 
