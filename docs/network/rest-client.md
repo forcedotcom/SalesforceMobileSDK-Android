@@ -145,7 +145,7 @@ entry for unauthenticated clients), so account switches reuse connection pools a
 | Use your own `OkHttpClient` for a user | `restClient.setOkHttpClient(client)`. Start from the user's current client, `restClient.getOkHttpClient().newBuilder()`, which already has the `OAuthRefreshInterceptor` and the user-agent interceptor. See the warning below. |
 | Extra interceptors for one call | `sendSync(request, interceptors...)` |
 | Different `HttpAccess` | Pass it to the `RestClient` constructor, or assign `HttpAccess.DEFAULT`. |
-| TLS behavior | See `HttpAccess` (TLS versions, the bundled Conscrypt provider). |
+| TLS behavior | See [`tls.md`](tls.md) (TLS versions, the bundled Conscrypt provider). |
 
 ### Warning: custom OkHttp clients
 
