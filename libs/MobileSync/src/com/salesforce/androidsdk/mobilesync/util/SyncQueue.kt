@@ -334,8 +334,9 @@ object SyncQueue {
 
     /**
      * Deletes a record. An unsent record (local id, queued CREATE) is removed with its `parentRef` descendants, if any,
-     * and all their queue entries, without a request; any other record is flagged as deleted and a
-     * DELETE entry is queued.
+     * and all their queue entries, without a request, unless the CREATE of one of them is in flight (its request was
+     * sent and the answer is not processed yet: the record may exist on the server); any other record is flagged as
+     * deleted and a DELETE entry is queued.
      */
     internal fun deleteLocal(store: SmartStore, soupName: String, id: String, onSoupChecked: () -> Unit = {}): JSONObject {
         checkRecordSoup(store, soupName)
@@ -374,6 +375,7 @@ object SyncQueue {
         val own = entriesAfter(store, soupName, id, -1)
         val create = own.firstOrNull { it.optString(KIND) == Kind.CREATE.name } ?: return null
         if (create.optBoolean(ACCEPTED_UNRESOLVED, false)) return null
+        if (isInFlight(store, soupName, id)) return null
         val result = ArrayList<Pair<String, String>>()
         result.add(soupName to id)
         var next = 0
@@ -383,6 +385,7 @@ object SyncQueue {
             for (child in queryBySequence(store, SOUP_COLUMN, where, ::soupRow)) {
                 if (child.optBoolean(ACCEPTED_UNRESOLVED, false)) return null
                 val node = child.getString(SOUP_NAME) to child.getString(RECORD_ID)
+                if (isInFlight(store, node.first, node.second)) return null
                 if (node !in result) result.add(node)
             }
         }
@@ -391,6 +394,41 @@ object SyncQueue {
             if (soupsUsingId(store, treeSoup, treeId).any { it != treeSoup }) return null
         }
         return result
+    }
+
+    // endregion
+
+    // region In-flight CREATEs
+
+    /**
+     * CREATEs whose request was sent and whose answer is not processed yet, per store (by database path), as
+     * "soup NUL record id". In memory only: after a process death between the send and the answer nothing is
+     * left, which is the same window as an accepted CREATE whose answer was lost.
+     */
+    private val inFlightCreates = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+
+    private fun inFlightKey(soupName: String, recordId: String) = "$soupName\u0000$recordId"
+
+    private fun isInFlight(store: SmartStore, soupName: String, recordId: String): Boolean =
+        inFlightCreates[store.database.path]?.contains(inFlightKey(soupName, recordId)) == true
+
+    /**
+     * Marks the CREATE of a record as in flight, right before its request is sent. Done under the monitor of
+     * the database, like [inTransaction], with the entry read again: a [deleteLocal] that ran before removed the
+     * entry (false is returned: nothing must be sent), one that runs after sees the mark.
+     */
+    internal fun markInFlight(store: SmartStore, entryId: Long, soupName: String, recordId: String): Boolean =
+        synchronized(store.database) {
+            val entry = readEntry(store, entryId)
+            if (entry == null || entry.optString(STATUS) != Status.PENDING.name) return false
+            inFlightCreates.getOrPut(store.database.path) { java.util.concurrent.ConcurrentHashMap.newKeySet() }
+                .add(inFlightKey(soupName, recordId))
+            true
+        }
+
+    /** Clears the mark of [markInFlight], whatever the outcome of the request */
+    internal fun clearInFlight(store: SmartStore, soupName: String, recordId: String) {
+        inFlightCreates[store.database.path]?.remove(inFlightKey(soupName, recordId))
     }
 
     // endregion

@@ -810,8 +810,11 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      * created with [createLocal] and a [LocalParent] (if any), in the same transaction and
      * without a request: their rows (in any soup that exists and indexes `Id`) and all their queue entries are
      * deleted, no DELETE entry is queued, and the record is returned as it was stored. This does not apply when the
-     * CREATE of the record or of a descendant was accepted by the server without being confirmed, or when one of
-     * these local ids is used in several soups: the record is then flagged as above. A record that only holds the
+     * CREATE of the record or of a descendant was accepted by the server without being confirmed, when one of them
+     * is in flight (its request was sent and the answer is not processed yet: the DELETE queued is remapped to the
+     * server id and sent by the next sync, the descendants are untouched), or when one of
+     * these local ids is used in several soups: the record is then flagged as above. In flight is tracked in memory:
+     * after a process death between the send and the answer nothing is left, and the server may keep the record. A record that only holds the
      * id in a lookup field set by hand (or in an update) is not removed.
      *
      * A record soup must use either queue-based or flag-based sync up, never both: this API sets the

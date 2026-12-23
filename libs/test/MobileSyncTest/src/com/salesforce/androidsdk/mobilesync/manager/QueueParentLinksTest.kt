@@ -389,6 +389,134 @@ class QueueParentLinksTest {
 
     // endregion
 
+    // region In-flight CREATE (deleteLocal while the request is out)
+
+    @Test
+    fun test_givenCreateInFlight_whenDeleteLocalBeforeAnswer_thenDeleteQueuedRemappedAndSentAfterCreate() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        client.nextIds.add("001SERVER")
+        var deletedEntries = -1
+        client.onRequest = {
+            if (client.requests.size == 1) {
+                manager.deleteLocal(ACCOUNTS, "local_1")
+                deletedEntries = entryList().count { it.getString(SyncQueue.KIND) == "DELETE" }
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(1, deletedEntries)
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // The DELETE was queued after the run read the queue: it waits for the next run, remapped to the server id
+        assertEquals(listOf("POST Account"), client.requestLines())
+        val delete = entryList().single()
+        assertEquals("DELETE", delete.getString(SyncQueue.KIND))
+        assertEquals("001SERVER", delete.getString(SyncQueue.RECORD_ID))
+        assertEquals(SyncState.Status.DONE, runQueueSync().status)
+        assertEquals(listOf("POST Account", "DELETE Account/001SERVER"), client.requestLines())
+        assertEquals(0, queueEntries().length())
+        assertNull(findRecord(ACCOUNTS, "local_1"))
+        assertNull(findRecord(ACCOUNTS, "001SERVER"))
+    }
+
+    @Test
+    fun test_givenRootCreateInFlightWithChild_whenDeleteLocalRoot_thenFallbackAndChildUntouched() {
+        manager.createLocal(ACCOUNTS, account("local_p"))
+        manager.createLocal(CONTACTS, contact("local_c"), LocalParent(ACCOUNTS, "local_p", "AccountId"))
+        client.nextIds.addAll(listOf("001P", "003C"))
+        var kinds: List<String> = emptyList()
+        var childRow: JSONObject? = null
+        client.onRequest = {
+            if (client.requests.size == 1) {
+                manager.deleteLocal(ACCOUNTS, "local_p")
+                kinds = entryList().map { it.getString(SyncQueue.RECORD_ID) + ":" + it.getString(SyncQueue.KIND) }
+                childRow = findRecord(CONTACTS, "local_c")
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(listOf("local_p:CREATE", "local_c:CREATE", "local_p:DELETE"), kinds)
+        assertNotNull(childRow)
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("POST Account", "POST Contact"), client.requestLines())
+        assertEquals("001P", client.requests[1].getRequestBodyAsJson().getString("AccountId"))
+        assertEquals(SyncState.Status.DONE, runQueueSync().status)
+        assertEquals(listOf("POST Account", "POST Contact", "DELETE Account/001P"), client.requestLines())
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenOtherCreateInFlight_whenDeleteLocalOfUnstartedChild_thenStillRemovedWithoutDelete() {
+        manager.createLocal(ACCOUNTS, account("local_p"))
+        manager.createLocal(CONTACTS, contact("local_c"), LocalParent(ACCOUNTS, "local_p", "AccountId"))
+        var kinds: List<String> = emptyList()
+        client.onRequest = {
+            if (client.requests.size == 1) {
+                manager.deleteLocal(CONTACTS, "local_c")
+                kinds = entryList().map { it.getString(SyncQueue.RECORD_ID) + ":" + it.getString(SyncQueue.KIND) }
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(listOf("local_p:CREATE"), kinds)
+        assertNull(findRecord(CONTACTS, "local_c"))
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("POST Account"), client.requestLines())
+    }
+
+    @Test
+    fun test_givenCreateDiscardedBeforeSend_whenMarkInFlight_thenRefusedAndNothingMarked() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        val entryId = entryList().first().getLong(SmartStore.SOUP_ENTRY_ID)
+        manager.deleteLocal(ACCOUNTS, "local_1")
+
+        assertEquals(false, SyncQueue.markInFlight(store, entryId, ACCOUNTS, "local_1"))
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        manager.deleteLocal(ACCOUNTS, "local_1")
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenCreateAnswered_whenLaterUnsentRecordDeleted_thenCascadeAgain() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        assertEquals(SyncState.Status.DONE, runQueueSync().status)
+        manager.createLocal(ACCOUNTS, account("local_1"))
+
+        manager.deleteLocal(ACCOUNTS, "local_1")
+
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenCreateRejected_whenSameLocalIdCreatedAndDeleted_thenCascade() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        client.responder = { Reply(400, REJECTED) }
+        runQueueSync()
+        manager.deleteLocal(ACCOUNTS, "local_1")
+        manager.createLocal(ACCOUNTS, account("local_1"))
+
+        manager.deleteLocal(ACCOUNTS, "local_1")
+
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenCreateRequestThrows_whenDeleteLocalAfterwards_thenCascade() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        client.responder = { throw java.io.IOException("offline") }
+        assertEquals(SyncState.Status.FAILED, runQueueSync().status)
+        assertEquals(1, client.requests.size)
+
+        manager.deleteLocal(ACCOUNTS, "local_1")
+
+        assertEquals(0, queueEntries().length())
+        assertNull(findRecord(ACCOUNTS, "local_1"))
+    }
+
+    // endregion
+
     private fun entryList(): List<JSONObject> = queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it) } }
 
     private fun statuses(): List<String> = entryList().map { it.getString(SyncQueue.STATUS) }

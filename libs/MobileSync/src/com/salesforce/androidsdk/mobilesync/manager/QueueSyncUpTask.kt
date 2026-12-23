@@ -566,36 +566,45 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val decision = conflictCheck(target, entryId, entry, kind, soupName, recordId, sobjectType, recordEntryId)
         if (decision == CheckDecision.HANDLED) return
 
-        // A record that was never sent cannot exist on the server: nothing to delete there
-        val result = if (kind == SyncQueue.Kind.DELETE && SyncTarget.isLocalId(recordId)) {
-            QueueSyncUpTarget.ReplayResult(Outcome.SUCCESS, serverChanged = false)
-        } else if (decision == CheckDecision.ALREADY_DELETED) {
-            // The check found the record already gone: the DELETE is done
-            QueueSyncUpTarget.ReplayResult(Outcome.SUCCESS, serverChanged = false)
-        } else try {
-            target.replay(syncManager, kind, sobjectType, recordId, changes, target.isPlainCreate(entry))
-        } catch (e: Exception) {
-            // No usable answer (IOException, unparseable body, missing id...): the sync fails
-            recordFailure(target, entryId, entry, e.message ?: e.toString())
-            throw e
-        }
-        when (result.outcome) {
-            Outcome.SUCCESS -> {
-                // Only a write the server accepted (2xx) can move an external id
-                if (result.serverChanged) serverWriteSucceeded()
-                onSuccess(target, entryId, entry, kind, soupName, recordId, recordEntryId, result.serverId)
+        // A CREATE is marked in flight before it is sent, so that deleteLocal does not drop its entry while the server may
+        // create the record. False: the entry was discarded since it was read, nothing to send
+        val rawRecordId = entry.optString(SyncQueue.RECORD_ID)
+        val inFlight = kind == SyncQueue.Kind.CREATE && decision == CheckDecision.SEND
+        if (inFlight && !SyncQueue.markInFlight(store, entryId, soupName, rawRecordId)) return
+        try {
+            // A record that was never sent cannot exist on the server: nothing to delete there
+            val result = if (kind == SyncQueue.Kind.DELETE && SyncTarget.isLocalId(recordId)) {
+                QueueSyncUpTarget.ReplayResult(Outcome.SUCCESS, serverChanged = false)
+            } else if (decision == CheckDecision.ALREADY_DELETED) {
+                // The check found the record already gone: the DELETE is done
+                QueueSyncUpTarget.ReplayResult(Outcome.SUCCESS, serverChanged = false)
+            } else try {
+                target.replay(syncManager, kind, sobjectType, recordId, changes, target.isPlainCreate(entry))
+            } catch (e: Exception) {
+                // No usable answer (IOException, unparseable body, missing id...): the sync fails
+                recordFailure(target, entryId, entry, e.message ?: e.toString())
+                throw e
             }
-            Outcome.RECORD_ERROR ->
-                if (kind == SyncQueue.Kind.UPDATE && result.isRecordGone) {
-                    recordGone(target, entryId, entry, soupName, recordId, sobjectType, recordEntryId, result.error ?: "Unknown error")
-                } else {
-                    permanentError(target, entryId, entry, soupName, recordId, recordEntryId, result.error ?: "Unknown error")
+            when (result.outcome) {
+                Outcome.SUCCESS -> {
+                    // Only a write the server accepted (2xx) can move an external id
+                    if (result.serverChanged) serverWriteSucceeded()
+                    onSuccess(target, entryId, entry, kind, soupName, recordId, recordEntryId, result.serverId)
                 }
-            Outcome.TRANSPORT_ERROR -> {
-                if (result.accepted) entry.put(SyncQueue.ACCEPTED_UNRESOLVED, true) // persisted by recordFailure
-                recordFailure(target, entryId, entry, result.error ?: "Unknown error")
-                throw MobileSyncException("Sync up of $kind $sobjectType $recordId failed: ${result.error}")
+                Outcome.RECORD_ERROR ->
+                    if (kind == SyncQueue.Kind.UPDATE && result.isRecordGone) {
+                        recordGone(target, entryId, entry, soupName, recordId, sobjectType, recordEntryId, result.error ?: "Unknown error")
+                    } else {
+                        permanentError(target, entryId, entry, soupName, recordId, recordEntryId, result.error ?: "Unknown error")
+                    }
+                Outcome.TRANSPORT_ERROR -> {
+                    if (result.accepted) entry.put(SyncQueue.ACCEPTED_UNRESOLVED, true) // persisted by recordFailure
+                    recordFailure(target, entryId, entry, result.error ?: "Unknown error")
+                    throw MobileSyncException("Sync up of $kind $sobjectType $recordId failed: ${result.error}")
+                }
             }
+        } finally {
+            if (inFlight) SyncQueue.clearInFlight(store, soupName, rawRecordId)
         }
     }
 
