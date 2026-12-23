@@ -1158,6 +1158,9 @@ class LoginActivityTest {
         every { viewModel.codeVerifier } returns verifierA
         every { viewModel.selectedServer } returns serverLiveData
         every { viewModel.pendingCredentialsIdentifier } returns credIdA
+        // Stub viewModel.consumerKey to a different value from the callback arg to prove the
+        // callback arg (not a ViewModel re-read) is stored in suppressedAttemptContext.
+        @Suppress("DEPRECATION") every { viewModel.consumerKey } returns "vm-key"
 
         val activity = mockk<LoginActivity>(relaxed = true)
         every { activity.viewModel } returns viewModel
@@ -1176,6 +1179,8 @@ class LoginActivityTest {
         assertEquals(verifierA, ctx?.codeVerifier)
         assertEquals(serverA, ctx?.loginServerUrl)
         assertEquals(credIdA, ctx?.pendingCredentialsId)
+        // resolvedConsumerKey must come from the callback arg ("keyA"), not the stubbed ViewModel ("vm-key").
+        assertEquals("keyA", ctx?.resolvedConsumerKey)
         // launchBrowserCustomTab must NOT have been called yet.
         verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any()) }
     }
@@ -1193,18 +1198,20 @@ class LoginActivityTest {
         setSuppressedCustomTabUrl(activity, testUrl)
         LoginActivity::class.java.getDeclaredField("suppressedAttemptContext")
             .apply { isAccessible = true }
-            .set(activity, LoginActivity.DeferredAttemptContext(configA, verifierA, serverA, credIdA, ""))
+            .set(activity, LoginActivity.DeferredAttemptContext(configA, verifierA, serverA, credIdA, "cb-key"))
         every { activity.onBiometricPromptDismissedWithoutSuccess() } answers { callOriginal() }
 
         activity.onBiometricPromptDismissedWithoutSuccess()
 
         // launchBrowserCustomTab must be called with the deferred A context, not live ViewModel.
+        // resolvedConsumerKey must be "cb-key" from the deferred context, verifying the stored
+        // callback value (not a live ViewModel re-read) reaches the eventual launch.
         verify(exactly = 1) {
             activity.launchBrowserCustomTab(
                 url = testUrl,
                 launcher = any(),
                 isAdminLogin = eq(false),
-                deferredContext = LoginActivity.DeferredAttemptContext(configA, verifierA, serverA, credIdA, ""),
+                deferredContext = LoginActivity.DeferredAttemptContext(configA, verifierA, serverA, credIdA, "cb-key"),
             )
         }
     }

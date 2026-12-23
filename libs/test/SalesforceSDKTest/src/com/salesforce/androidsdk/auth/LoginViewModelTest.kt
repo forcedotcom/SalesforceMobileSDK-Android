@@ -343,6 +343,64 @@ class LoginViewModelTest {
         )
     }
 
+    /**
+     * Regression guard: the consumer key passed to `onBrowserCustomTabReady` must be the same
+     * value used in `OAuth2.getAuthorizationUrl` — not a re-read that could pick up a concurrent
+     * `clientId` change. Injects the mutation inside the stub so it fires deterministically during
+     * URL generation, before the callback.
+     */
+    @Test
+    @Suppress("DEPRECATION")
+    fun generateAuthorizationUrl_consumerKeyPassedThroughCallback_notReReadAtCallbackTime() {
+        val originalKey = bootConfig.remoteAccessConsumerKey + "_original"
+        val changedKey  = bootConfig.remoteAccessConsumerKey + "_changed"
+        viewModel.clientId = originalKey  // override so consumerKey != bootConfig value
+
+        val sdkManagerMock = mockk<SalesforceSDKManager>(relaxed = true)
+        every { sdkManagerMock.isDebugBuild } returns false
+        every { sdkManagerMock.useHybridAuthentication } returns false
+        every { sdkManagerMock.isBrowserLoginEnabled } returns true
+        every { sdkManagerMock.appConfigForLoginHost } returns { _ -> null }
+        every { sdkManagerMock.debugOverrideAppConfig } returns null
+
+        val capturedConsumerKeyInUrl = slot<String>()
+        val capturedCallbackConsumerKeys = mutableListOf<String>()
+        viewModel.onBrowserCustomTabReady = { _, consumerKey -> capturedCallbackConsumerKeys.add(consumerKey) }
+
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        try {
+            every {
+                com.salesforce.androidsdk.auth.OAuth2.getAuthorizationUrl(
+                    any(), any(), any(), capture(capturedConsumerKeyInUrl), any(), any(), any(), any(), any(), any()
+                )
+            } answers {
+                // Inject clientId change here — simulates a concurrent mutation that occurs
+                // after the coroutine captured the key but before the callback fires.
+                viewModel.clientId = changedKey
+                callOriginal()
+            }
+
+            runBlocking { viewModel.generateAuthorizationUrl("test.salesforce.com", sdkManagerMock) }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+            viewModel.clientId = bootConfig.remoteAccessConsumerKey  // restore
+        }
+
+        // getAuthorizationUrl must have received the original key.
+        assertTrue("capturedConsumerKeyInUrl was not set", capturedConsumerKeyInUrl.isCaptured)
+        assertEquals(originalKey, capturedConsumerKeyInUrl.captured)
+
+        // The callback must also carry the original key, not the mutated one.
+        // If the implementation re-reads viewModel.consumerKey at callback time, it would
+        // return changedKey (since the mutation fired inside getAuthorizationUrl).
+        assertEquals(1, capturedCallbackConsumerKeys.size)
+        assertEquals(
+            "onBrowserCustomTabReady must carry the key used to build the URL, not a later re-read",
+            originalKey,
+            capturedCallbackConsumerKeys.single(),
+        )
+    }
+
     @Test
     fun generateAuthorizationUrl_InvokesOnBrowserCustomTabReady_WhenBrowserLoginEnabled() {
         val sdkManagerMock = mockk<SalesforceSDKManager>(relaxed = true)
