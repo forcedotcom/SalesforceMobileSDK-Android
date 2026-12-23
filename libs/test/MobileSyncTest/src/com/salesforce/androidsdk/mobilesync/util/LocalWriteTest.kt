@@ -460,14 +460,14 @@ class LocalWriteTest {
     }
 
     @Test
-    fun test_givenLocallyCreatedAndUpdatedRecord_whenDeleteLocal_thenCreatedAndUpdatedFlagsUnchanged() {
+    fun test_givenLocallyCreatedAndUpdatedRecord_whenDeleteLocal_thenRowAndAllEntriesAreRemoved() {
         manager.createLocal(SOUP, account("local_1"))
         manager.updateLocal(SOUP, "local_1", JSONObject().put("Name", "renamed"))
 
-        manager.deleteLocal(SOUP, "local_1")
+        val returned = manager.deleteLocal(SOUP, "local_1")
 
-        checkFlags(record("local_1"), local = true, created = true, updated = true, deleted = true)
-        assertEquals(3, count(SyncQueue.QUEUE_SOUP))
+        assertEquals("renamed", returned.getString("Name"))
+        assertNothingWritten()
     }
 
     @Test
@@ -664,15 +664,14 @@ class LocalWriteTest {
     }
 
     @Test
-    fun test_givenUnsentRecordWithoutDescendants_whenDeleteLocal_thenFlaggedAndDeleteEntryAndSecondCallFails() {
+    fun test_givenUnsentRecordWithoutDescendants_whenDeleteLocal_thenRemovedWithoutDeleteEntryAndSecondCallFails() {
         manager.createLocal(SOUP, account("local_1"))
 
         manager.deleteLocal(SOUP, "local_1")
 
-        checkFlags(record("local_1"), local = true, created = true, updated = false, deleted = true)
-        assertEquals(listOf("CREATE", "DELETE"), (0 until queueEntries().length()).map { queueEntries().getJSONObject(it).getString(SyncQueue.KIND) })
+        assertNothingWritten()
         val e = assertWriteFails { manager.deleteLocal(SOUP, "local_1") }
-        assertTrue(e.message!!, e.message!!.contains("already deleted"))
+        assertTrue(e.message!!, e.message!!.contains("does not exist"))
     }
 
     @Test

@@ -504,7 +504,7 @@ class QueueErrorPolicyTest {
         manager.createLocal(ACCOUNTS, account("local_a").put("ExtId__c", "X"))
         client.responder = { Reply(400, REJECTED) }
         runQueueSync(QueueSyncUpTarget("ExtId__c")) // the upsert is rejected and parked
-        manager.deleteLocal(ACCOUNTS, "local_a")
+        seedDelete(ACCOUNTS, "local_a")
         client.requests.clear()
         client.responder = { if (it.method == RestMethod.GET) Reply(503, "[]") else null }
 
@@ -648,7 +648,7 @@ class QueueErrorPolicyTest {
     @Test
     fun test_givenUpsertRejectedInThisRun_whenLocalRecordDeletedAfterIt_thenDeleteDoesNotNeedTheNetwork() {
         manager.createLocal(ACCOUNTS, account("local_a").put("ExtId__c", "X"))
-        manager.deleteLocal(ACCOUNTS, "local_a")
+        seedDelete(ACCOUNTS, "local_a")
         client.responder = { if (it.method == RestMethod.GET) Reply(503, "[]") else Reply(400, REJECTED) }
 
         val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
@@ -690,7 +690,7 @@ class QueueErrorPolicyTest {
         client.onRequest = {
             if (it.method.name == "PATCH" && !deleted) {
                 deleted = true
-                manager.deleteLocal(ACCOUNTS, "local_a")
+                seedDelete(ACCOUNTS, "local_a")
             }
         }
         client.responder = {
@@ -1340,7 +1340,7 @@ class QueueErrorPolicyTest {
         client.requests.clear()
         client.responder = null
         manager.updateLocal(ACCOUNTS, "local_1", JSONObject().put("Phone", "p"))
-        manager.deleteLocal(ACCOUNTS, "local_1")
+        seedDelete(ACCOUNTS, "local_1")
 
         val sync = runQueueSync()
 
@@ -1491,6 +1491,28 @@ class QueueErrorPolicyTest {
     // endregion
 
     // region Helpers
+
+    /**
+     * Queues a DELETE of an unsent record the way a write made before deleteLocal removed unsent records would have:
+     * the row is flagged deleted and a DELETE entry follows its CREATE (deleteLocal itself now removes such a record).
+     */
+    private fun seedDelete(soupName: String, id: String) {
+        val row = findRecord(soupName, id)!!
+        row.put(SyncTarget.LOCAL, true)
+        row.put(SyncTarget.LOCALLY_DELETED, true)
+        store.update(soupName, row, row.getLong(SmartStore.SOUP_ENTRY_ID))
+        val entry = JSONObject()
+            .put(SyncQueue.SEQUENCE, 0L)
+            .put(SyncQueue.SOUP_NAME, soupName)
+            .put(SyncQueue.RECORD_ID, id)
+            .put(SyncQueue.SOBJECT_TYPE, row.getJSONObject("attributes").getString("type"))
+            .put(SyncQueue.KIND, "DELETE")
+            .put(SyncQueue.STATUS, "PENDING")
+            .put(SyncQueue.ATTEMPTS, 0)
+        val created = store.create(SyncQueue.QUEUE_SOUP, entry, false)
+        created.put(SyncQueue.SEQUENCE, created.getLong(SmartStore.SOUP_ENTRY_ID))
+        store.update(SyncQueue.QUEUE_SOUP, created, created.getLong(SmartStore.SOUP_ENTRY_ID), false)
+    }
 
     private fun unparkAll() {
         SyncQueue.unpark(store, SyncQueue.parkedEntries(store).map { it.getLong(SmartStore.SOUP_ENTRY_ID) })

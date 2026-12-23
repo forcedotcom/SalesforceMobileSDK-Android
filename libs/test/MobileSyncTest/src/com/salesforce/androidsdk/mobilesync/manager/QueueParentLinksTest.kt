@@ -293,15 +293,32 @@ class QueueParentLinksTest {
     }
 
     @Test
-    fun test_givenRejectedUnsentRecordWithoutDescendants_whenDeleteLocal_thenFlaggedAndDeleteEntryQueuedAsBefore() {
+    fun test_givenRejectedOrParkedCreateWithoutDescendants_whenDeleteLocal_thenRemovedAndNothingSent() {
         manager.createLocal(ACCOUNTS, account("local_1"))
         client.responder = { Reply(400, REJECTED) }
         runQueueSync()
+        assertEquals(listOf("PARKED"), statuses())
         client.requests.clear()
+        client.responder = null
 
         manager.deleteLocal(ACCOUNTS, "local_1")
 
-        assertEquals(listOf("CREATE", "DELETE"), entryList().map { it.getString(SyncQueue.KIND) })
+        assertEquals(0, queueEntries().length())
+        assertNull(findRecord(ACCOUNTS, "local_1"))
+        assertEquals(SyncState.Status.DONE, runQueueSync().status)
+        assertEquals(0, client.requests.size)
+    }
+
+    @Test
+    fun test_givenUnsentRecordWithoutDescendants_whenDeleteLocalThenSyncUp_thenNoRequest() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        manager.updateLocal(ACCOUNTS, "local_1", JSONObject().put("Phone", "1"))
+
+        manager.deleteLocal(ACCOUNTS, "local_1")
+
+        assertEquals(0, queueEntries().length())
+        assertEquals(SyncState.Status.DONE, runQueueSync().status)
+        assertEquals(0, client.requests.size)
     }
 
     @Test

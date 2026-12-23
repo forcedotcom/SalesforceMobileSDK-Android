@@ -248,7 +248,7 @@ class QueueConflictCheckTest {
     @Test
     fun test_givenLocalIdDelete_whenSyncUp_thenNoRetrieveRecordRemoved() {
         manager.createLocal(ACCOUNTS, account("local_1"))
-        manager.deleteLocal(ACCOUNTS, "local_1")
+        seedDelete(ACCOUNTS, "local_1")
         client.nextIds.add("001N1")
 
         val sync = runQueueSync()
@@ -568,6 +568,28 @@ class QueueConflictCheckTest {
             val state = callbacks.getNextSyncUpdate(sync.id)
             if (state.status != SyncState.Status.RUNNING && state.status != SyncState.Status.NEW) return state
         }
+    }
+
+    /**
+     * Queues a DELETE of an unsent record the way a write made before deleteLocal removed unsent records would have:
+     * the row is flagged deleted and a DELETE entry follows its CREATE (deleteLocal itself now removes such a record).
+     */
+    private fun seedDelete(soupName: String, id: String) {
+        val row = findRecord(soupName, id)!!
+        row.put(SyncTarget.LOCAL, true)
+        row.put(SyncTarget.LOCALLY_DELETED, true)
+        store.update(soupName, row, row.getLong(SmartStore.SOUP_ENTRY_ID))
+        val entry = JSONObject()
+            .put(SyncQueue.SEQUENCE, 0L)
+            .put(SyncQueue.SOUP_NAME, soupName)
+            .put(SyncQueue.RECORD_ID, id)
+            .put(SyncQueue.SOBJECT_TYPE, row.getJSONObject("attributes").getString("type"))
+            .put(SyncQueue.KIND, "DELETE")
+            .put(SyncQueue.STATUS, "PENDING")
+            .put(SyncQueue.ATTEMPTS, 0)
+        val created = store.create(SyncQueue.QUEUE_SOUP, entry, false)
+        created.put(SyncQueue.SEQUENCE, created.getLong(SmartStore.SOUP_ENTRY_ID))
+        store.update(SyncQueue.QUEUE_SOUP, created, created.getLong(SmartStore.SOUP_ENTRY_ID), false)
     }
 
     private fun findRecord(soupName: String, id: String): JSONObject? {

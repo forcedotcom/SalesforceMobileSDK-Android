@@ -332,8 +332,8 @@ object SyncQueue {
     }
 
     /**
-     * Deletes a record. An unsent record (local id, queued CREATE) that has `parentRef` descendants is removed
-     * with all of them and their queue entries, without a request; any other record is flagged as deleted and a
+     * Deletes a record. An unsent record (local id, queued CREATE) is removed with its `parentRef` descendants, if any,
+     * and all their queue entries, without a request; any other record is flagged as deleted and a
      * DELETE entry is queued.
      */
     internal fun deleteLocal(store: SmartStore, soupName: String, id: String, onSoupChecked: () -> Unit = {}): JSONObject {
@@ -365,8 +365,8 @@ object SyncQueue {
     }
 
     /**
-     * Returns the (soup, id) of the record and its `parentRef` descendants when the record is unsent with at
-     * least one descendant and the whole tree can safely be removed, else null.
+     * Returns the (soup, id) of the record and its `parentRef` descendants when the record is unsent (local id,
+     * queued CREATE, not acceptedUnresolved) and the whole tree can safely be removed, else null.
      */
     private fun unsentTree(store: SmartStore, soupName: String, id: String): List<Pair<String, String>>? {
         if (!SyncTarget.isLocalId(id)) return null
@@ -385,7 +385,6 @@ object SyncQueue {
                 if (node !in result) result.add(node)
             }
         }
-        if (result.size == 1) return null
         for ((treeSoup, treeId) in result) {
             // A local id used in several soups is ambiguous: keep today's behavior
             if (soupsUsingId(store, treeSoup, treeId).any { it != treeSoup }) return null

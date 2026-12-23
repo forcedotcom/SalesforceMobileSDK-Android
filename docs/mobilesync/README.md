@@ -164,7 +164,7 @@ fun updateLocal(soupName: String, id: String, changes: JSONObject): JSONObject
 fun deleteLocal(soupName: String, id: String): JSONObject
 ```
 
-- All three return the saved record (`deleteLocal` of an unsent record that has descendants returns the removed record, see Parent links).
+- All three return the saved record (`deleteLocal` of an unsent record returns the removed record, see Deleting an unsent record).
 - `createLocal` has `@JvmOverloads`: the 2-argument call, from Kotlin or Java, still works. `LocalParent` is a new public class.
 - They throw `MobileSyncException` (nothing is written) on invalid input or failed writes.
 - They block while holding the database lock, like other SmartStore calls, and do not require the manager to be accepting syncs.
@@ -174,7 +174,7 @@ fun deleteLocal(soupName: String, id: String): JSONObject
 |---|---|---|---|
 | `createLocal` | Inserts the record (`attributes.type` required; `Id` absent or a local id, generated when absent; the input is not modified) | `__local__` and `__locally_created__` true, `__locally_updated__` and `__locally_deleted__` false | `kind` `CREATE`, `changes` = all non-internal fields |
 | `updateLocal` | Merges `changes` into the stored record | `__local__` and `__locally_updated__` true; `__locally_created__` preserved | `kind` `UPDATE`, `changes` = the given fields only |
-| `deleteLocal` | Keeps the record in its soup (soft delete), except an unsent record with descendants (see Parent links) | `__local__` and `__locally_deleted__` true; others unchanged | `kind` `DELETE`, no `changes` |
+| `deleteLocal` | Keeps the record in its soup (soft delete), except an unsent record, which is removed (see Deleting an unsent record) | `__local__` and `__locally_deleted__` true; others unchanged | `kind` `DELETE`, no `changes` |
 
 Rules:
 
@@ -182,7 +182,7 @@ Rules:
 - `updateLocal` also rejects `LastModifiedDate` in `changes` (`MobileSyncException` "changes must not contain LastModifiedDate: the modification date is set by sync down", nothing written, not even a soup registration): the modification date is owned by sync down and is what the `LEAVE_IF_CHANGED` conflict check compares with the server's. If a target uses another `modificationDateFieldName`, the app must not write that field either (it cannot be detected here). `createLocal` is not affected: `CREATE` entries are exempt from the check, a later-run edit of the created record skips the retrieval only when the row has no baseline date, and an upsert onto a cached row keeps that row's baseline, so a later-run edit can conflict.
 - To clear a field pass `JSONObject.NULL` (`put(key, null)` removes the key from a `JSONObject` instead).
 - `updateLocal` and `deleteLocal` fail if the record is missing, already flagged deleted, or has no non-empty `attributes.type` (an entry without `sobjectType` could never be replayed). Nothing is written.
-- `deleteLocal` flags the record and queues a DELETE. The record is removed when that DELETE is replayed. The exception is an unsent record that has `parentRef` descendants, which is removed at once (see Parent links).
+- `deleteLocal` flags the record and queues a DELETE. The record is removed when that DELETE is replayed. The exception is an unsent record (local id, queued `CREATE`), which is removed at once with its `parentRef` descendants (see Deleting an unsent record).
 - `__display__` is neither written nor refreshed.
 - Local ids are unique in the store (they are used as references between soups). `createLocal` rejects a caller-supplied id already used by a record of another soup or by a queue entry of another soup. Generated local ids go through the same check.
 - A record soup must use either queue-based or flag-based sync up, never both. The write API sets the dirty flags that flag-based sync up reads, and a flag-based sync up does not read the queue.
@@ -199,8 +199,16 @@ manager.createLocal("contacts", contact, LocalParent("accounts", "local_a", "Acc
 - The row and the `CREATE` `changes` get `referenceField = parent.id`; the entry gets `parentRef` = the id of the parent row (a local id, or a server id as stored). Replay sends the parent first, remaps both ids once it has a server id, and parks the record, its dependants and their later edits whenever the parent entry is parked (transitively, also in a later run). Retry and discard of the root act on the whole tree.
 - The parent soup must exist and index `Id`; the parent row must exist and not be flagged deleted; a local parent must have a queued `CREATE`. `referenceField` must be a plain field name: not empty, not internal, not `LastModifiedDate`, no `_soup` prefix, no dot. If the record already holds a different value in `referenceField` the call fails; an absent, null or equal value is accepted. A record cannot be its own parent. A rejected call writes nothing.
 - A custom modification date field (`modificationDateFieldName`) cannot be detected: the app must not use it as `referenceField`.
-- `deleteLocal` of a record that was never sent (local id, queued `CREATE`) and that has descendants (found through `parentRef`, across soups) removes the record, all its descendants and all their queue entries in one transaction, and sends nothing: no `DELETE` entry is queued, and the removed record is returned. The rows of soups that no longer exist or no longer index `Id` are skipped. Local ids freed this way can be used again. It does not apply, and today's behavior (flag the record, queue a `DELETE`) is kept, when the `CREATE` of the record or of a descendant is `acceptedUnresolved`, or when one of these local ids is used in several soups (legacy data). A record without descendants, or with a server id, is unchanged.
 - Only `parentRef` links are followed: a record that holds the parent id in a lookup field set by hand, or an `UPDATE` of a server record that points to it, is not removed and keeps its queued entry (the reference is then remapped or fails like any other).
+
+#### Deleting an unsent record
+
+`deleteLocal` of a record that was never sent (local id, queued `CREATE` entry in any status, not `acceptedUnresolved`) removes it at once, whether or not it has descendants: the row, all its queue entries (any kind or status), and the rows and entries of its `parentRef` descendants (found through `parentRef` of `CREATE` entries, across soups) are deleted in one transaction. Nothing is sent and no `DELETE` entry is queued; the removed record is returned, and a second `deleteLocal` of it reports that it does not exist. This replaces the earlier behavior (flag the row and queue a `DELETE`, which the replay then sent to the server id after the `CREATE`).
+
+- The existing checks run first (soup, missing or already deleted record, `attributes.type`). Rows of soups that no longer exist or no longer index `Id` are skipped. Local ids freed this way can be used again.
+- Today's behavior (flag the row, queue a `DELETE`) is kept for a server-id record, for a record without a `CREATE` entry, when the `CREATE` of the record or of a descendant is `acceptedUnresolved` (the server may already hold it), and when one of these local ids is used in several soups (legacy data).
+- The replay still handles a `DELETE` entry of a local id (entries written before the upgrade).
+- Not removed: a record that holds the id only in a lookup field set by hand, or an `UPDATE` of a server record that points to it. Its entry stays queued with an id that no longer exists; the replay sends it and the server rejects it (parked like any permanent error).
 
 #### Queue entries
 

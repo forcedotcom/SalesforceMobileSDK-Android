@@ -806,8 +806,8 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      *
      * `__local__` and `__locally_deleted__` are set to true; the other flags are unchanged.
      *
-     * Exception: a record that was never sent (local id, queued CREATE) and that has descendants created with
-     * [createLocal] and a [LocalParent] is removed with all its descendants instead, in the same transaction and
+     * Exception: a record that was never sent (local id, queued CREATE) is removed instead, with its descendants
+     * created with [createLocal] and a [LocalParent] (if any), in the same transaction and
      * without a request: their rows (in any soup that exists and indexes `Id`) and all their queue entries are
      * deleted, no DELETE entry is queued, and the record is returned as it was stored. This does not apply when the
      * CREATE of the record or of a descendant was accepted by the server without being confirmed, or when one of
@@ -820,7 +820,7 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      *
      * @param soupName Name of the record soup
      * @param id Id of the record (local or server id)
-     * @return The saved (flagged) record, or the removed record for an unsent record with descendants
+     * @return The saved (flagged) record, or the removed record for an unsent record
      * @throws MobileSyncException if the soup is missing or has no `Id` index, the record is
      * missing or already flagged deleted, or a write fails. Nothing is written in that case.
      */
