@@ -1212,4 +1212,56 @@ class LoginActivityTest {
     // endregion
 
     // isCallbackSchemeRegistered tests moved to BrowserAuthenticationManagerTest
+
+    // region onCompleted — consumerKeyOverride delegation
+
+    /**
+     * Verifies that [LoginActivity.buildBrowserOnCompleted] forwards
+     * [com.salesforce.androidsdk.auth.BrowserAttemptContext.resolvedConsumerKey] as
+     * `consumerKeyOverride` when it calls [LoginViewModel.onWebServerFlowComplete], ensuring the
+     * launch-time consumer key (which may differ from the live `clientId` override) reaches both
+     * token exchange and account creation.
+     */
+    @Test
+    fun loginActivity_onCompleted_passesAttemptContextDirectlyToExchange() {
+        val snappedConfig = com.salesforce.androidsdk.config.OAuthConfig(
+            "snap-config-key",  // intentionally different from consumerKeyOverride so the test
+                               // proves the override wins, not the config fallback
+            "snap://cb",
+        )
+        val mockVm = mockk<LoginViewModel>(relaxed = true)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val activity = object : LoginActivity() {
+                override val viewModel = mockVm
+            }
+            val attempt = com.salesforce.androidsdk.auth.BrowserAttemptContext(
+                oAuthConfig = snappedConfig,
+                codeVerifier = "snap",
+                isAdminLogin = false,
+                loginServerUrl = "https://acme.my.salesforce.com",
+                pendingCredentialsId = "cred-id-123",
+                resolvedConsumerKey = "snap-key",
+            )
+            // Fire the production buildBrowserOnCompleted callback (success path)
+            activity.browserAuthManager.onCompleted?.invoke("AUTH_CODE", null, null, attempt)
+        }
+
+        // Assert the callback forwards all override params including consumerKeyOverride.
+        verify {
+            mockVm.onWebServerFlowComplete(
+                any(),
+                any(), any(),
+                loginServer = eq("https://acme.my.salesforce.com"),
+                codeVerifierOverride = eq("snap"),
+                oAuthConfigOverride = eq(snappedConfig),
+                pendingCredentialsIdOverride = eq("cred-id-123"),
+                pendingCredentialsIdOverrideSet = eq(true),
+                consumerKeyOverride = eq("snap-key"),
+                onAuthFlowFinished = any(),
+            )
+        }
+    }
+
+    // endregion
 }

@@ -807,6 +807,65 @@ class LoginViewModelTest {
         }
     }
 
+    /**
+     * Full-chain regression guard: verifies that [LoginViewModel.onWebServerFlowComplete] carries
+     * [consumerKeyOverride] through [LoginViewModel.doCodeExchange] and [onAuthFlowComplete] so both
+     * token exchange and account creation use the launch-time consumer key rather than the live
+     * ViewModel value.
+     *
+     * Uses intentionally different values: [snappedConfig].consumerKey = "snap-config-key" vs
+     * consumerKeyOverride = "snap-key". If consumerKeyOverride were ignored, exchange would receive
+     * "snap-config-key" and the assertion would fail.
+     */
+    @Test
+    fun onWebServerFlowComplete_consumerKeyOverride_reachesExchange() {
+        // Full-chain test: consumerKeyOverride must reach exchangeCode even when
+        // oAuthConfigOverride has a different consumerKey ("snap-config-key" vs "snap-key").
+        // Because effectiveConsumerKey is computed once and passed to both exchangeCode and
+        // onAuthFlowComplete, verifying exchangeCode is sufficient to prove both consumers use it.
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+
+        val capturedConsumerKey = slot<String>()
+        val capturedRedirectUri = slot<String>()
+        val snappedConfig = OAuthConfig(
+            "snap-config-key",  // different from consumerKeyOverride so the test proves override wins
+            "snap://cb",
+        )
+
+        try {
+            every {
+                com.salesforce.androidsdk.auth.OAuth2.exchangeCode(
+                    any(), any(), capture(capturedConsumerKey), any(), any(), capture(capturedRedirectUri), any(), any()
+                )
+            } throws RuntimeException("stop-after-capture")
+
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                loginServer = "https://snap.my.salesforce.com",
+                codeVerifierOverride = "snap-v",
+                oAuthConfigOverride = snappedConfig,  // consumerKey="snap-config-key", redirectUri="snap://cb"
+                pendingCredentialsIdOverride = "snap-cred-id",
+                pendingCredentialsIdOverrideSet = true,
+                consumerKeyOverride = "snap-key",   // must win over snappedConfig.consumerKey
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+
+        // consumerKeyOverride ("snap-key") must win over oAuthConfigOverride.consumerKey ("snap-config-key").
+        assertTrue("capturedConsumerKey was not set", capturedConsumerKey.isCaptured)
+        assertEquals("snap-key", capturedConsumerKey.captured)
+        assertEquals("snap://cb", capturedRedirectUri.captured)
+        assertNotEquals(
+            "consumerKeyOverride must win over oAuthConfig.consumerKey",
+            "snap-config-key",
+            capturedConsumerKey.captured,
+        )
+    }
+
     // endregion
 
     // region dpopOverride (migration per-call DPoP intent) Tests
