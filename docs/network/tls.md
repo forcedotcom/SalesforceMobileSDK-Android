@@ -40,6 +40,20 @@ clients and installs it process-wide:
   process-wide. If the bundled provider itself fails after it was installed, the SDK withdraws the process-wide
   install it made. If no other provider can be configured, the SDK removes the bundled provider it installed.
 - The bundled provider is installed process-wide only after a trial `SSLContext` built from it succeeded.
+- A failure of the scoped setup for a builder skips the process-wide promotion trial for that builder, so a
+  provider the failure just withdrew is not installed again while the builder falls back.
+- **Non-TLS impact of process-wide mode.** `Security.insertProviderAt` promotes the whole JCA provider, not only TLS,
+  so the provider is first for every algorithm it offers (ciphers, signatures, key factories, message digests).
+  Tests with the provider at position 1 verify that unqualified `Cipher` (AES/GCM, RSA/PKCS1), `Signature`
+  (SHA256withECDSA) and `Mac` (HmacSHA256) lookups still work with Android Keystore keys, on the API 31 to 37
+  emulators. They do not cover every algorithm or every library; an app with unusual JCA usage can opt out with
+  `setBundledConscryptProcessWide(false)`.
+- **Independent clients.** Tests with the provider promoted check that a plain `OkHttpClient` and an unqualified
+  `SSLContext.getInstance("TLS")` initialized without trust managers accept a certificate from the test app's
+  network security configuration and reject one from another CA.
+- **Feature flags are the last observed state.** `CS` and `CP` are refreshed when SDK code runs (settings changes,
+  `HttpAccess.init`, client creation). If an app removes or replaces the provider through `java.security.Security`
+  while clients are cached, requests keep reporting the last observed state until the SDK refreshes it.
 - A server that does not support ML-KEM (or TLS 1.3) still works: the handshake falls back to classical key
   exchange or TLS 1.2.
 - Cost: about 3 to 3.5 MB per ABI of native library and classes added to the app.

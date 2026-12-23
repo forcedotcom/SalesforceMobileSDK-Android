@@ -104,6 +104,10 @@ public class HttpAccess {
     @VisibleForTesting
     static volatile boolean forceBundledSetupFailure = false;
 
+    /** Test hook: fail after the bundled socket factory was created, while configuring the client. */
+    @VisibleForTesting
+    static volatile boolean forceBundledConfigureFailure = false;
+
     // Bundled Conscrypt provider; created lazily.
     private static Provider conscryptProvider;
 
@@ -270,6 +274,11 @@ public class HttpAccess {
      * ({@link Features#FEATURE_CONSCRYPT_SCOPED} and {@link Features#FEATURE_CONSCRYPT_PROCESS_WIDE}).
      * Does nothing until {@link SalesforceSDKManager} is initialized; the flags are registered
      * by the next call after that (HttpAccess initialization or client creation).
+     * <p>
+     * The flags are the state the SDK last observed, refreshed when SDK code runs (settings changes,
+     * {@code init}, client creation). If an app removes or replaces the provider through
+     * {@code java.security.Security} while clients are cached, requests keep reporting the last observed
+     * state until the SDK refreshes it.
      */
     private static synchronized void updateFeatureFlags() {
         if (!SalesforceSDKManager.hasInstance()) {
@@ -362,8 +371,11 @@ public class HttpAccess {
                 .readTimeout(READ_TIMEOUT, TimeUnit.SECONDS)
                 .addNetworkInterceptor(new UserAgentInterceptor());
         if (bundledConscryptEnabled) {
-            applyBundledConscrypt(builder);
-            updateProcessWideProvider();
+            // Not promoted again after a failure of the scoped setup: the failure may just have withdrawn
+            // the provider, and a factory-only trial could install it again while this builder fell back.
+            if (applyBundledConscrypt(builder)) {
+                updateProcessWideProvider();
+            }
         } else {
             // Corrects the feature flags if a builder in flight published them before the opt-out.
             updateFeatureFlags();
@@ -375,19 +387,25 @@ public class HttpAccess {
      * Configures the builder to use the bundled Conscrypt provider, keeping the platform's
      * default trust manager. Leaves the builder unchanged if initialization fails.
      */
-    private static synchronized void applyBundledConscrypt(OkHttpClient.Builder builder) {
+    private static synchronized boolean applyBundledConscrypt(OkHttpClient.Builder builder) {
         // Re-checked under the lock so that an opt-out cannot be overtaken by a builder in flight.
         if (!bundledConscryptEnabled) {
             bundledConscryptInUse = false;
             updateFeatureFlags();
-            return;
+            return false;
         }
+        boolean succeeded = false;
         boolean providerFailed = false;
         try {
             final X509TrustManager trustManager = defaultTrustManager();
             try {
-                builder.sslSocketFactory(createConscryptSocketFactory(trustManager), trustManager);
+                final SSLSocketFactory factory = createConscryptSocketFactory(trustManager);
+                if (forceBundledConfigureFailure) {
+                    throw new IllegalStateException("Bundled client configuration failure forced by a test");
+                }
+                builder.sslSocketFactory(factory, trustManager);
                 bundledConscryptInUse = true;
+                succeeded = true;
             } catch (Exception | LinkageError e) {
                 providerFailed = true;
                 throw e;
@@ -406,6 +424,7 @@ public class HttpAccess {
             }
         }
         updateFeatureFlags();
+        return succeeded;
     }
 
     /**

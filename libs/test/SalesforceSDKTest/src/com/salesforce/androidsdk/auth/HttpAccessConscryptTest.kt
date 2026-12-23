@@ -89,6 +89,7 @@ class HttpAccessConscryptTest {
     @After
     fun tearDown() {
         HttpAccess.forceBundledSetupFailure = false
+        HttpAccess.forceBundledConfigureFailure = false
         HttpAccess.setBundledConscryptEnabled(originalEnabled)
         HttpAccess.setBundledConscryptProcessWide(originalProcessWide)
         // Restore the exact provider objects in their original order (identity, not names).
@@ -144,6 +145,19 @@ class HttpAccessConscryptTest {
         // The bundled provider failed, so its process-wide promotion is withdrawn even though the fallback worked.
         assertNull(Security.getProvider(CONSCRYPT))
         assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+    }
+
+    @Test
+    fun test_givenBundledConfigurationFailsAfterFactoryCreation_whenBuilderCreated_thenProviderIsNotPromotedAgain() {
+        httpAccess.createNewClientBuilder()
+        assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
+        // The factory can be created, but configuring the client fails: the withdrawal must stick.
+        HttpAccess.forceBundledConfigureFailure = true
+        val client = httpAccess.createNewClientBuilder().build()
+        assertTrue(HttpAccess.isDeviceSocketFactory(client.sslSocketFactory))
+        assertNull(Security.getProvider(CONSCRYPT))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
     }
 
     @Test
@@ -430,6 +444,158 @@ class HttpAccessConscryptTest {
     private fun promoteAndAssertProvider() {
         httpAccess.createNewClientBuilder()
         assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
+    }
+
+    // Independent clients: they do not get the SDK's explicit trust manager, so promotion must not change their trust.
+
+    @Test
+    fun test_givenPromotedProvider_whenIndependentOkHttpClientRequestsNscTrustedServer_thenAccepted() {
+        val server = startLocalhostServer(loadNscServerCertificate())
+        try {
+            promoteAndAssertProvider()
+            okhttp3.OkHttpClient().newCall(Request.Builder().url(server.url("/")).build()).execute().use {
+                assertEquals(200, it.code)
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun test_givenPromotedProvider_whenIndependentOkHttpClientRequestsUntrustedServer_thenRejected() {
+        val server = startLocalhostServer(HeldCertificate.Builder().addSubjectAlternativeName("localhost").build())
+        try {
+            promoteAndAssertProvider()
+            okhttp3.OkHttpClient().newCall(Request.Builder().url(server.url("/")).build()).execute().close()
+            fail("Expected the handshake to fail")
+        } catch (e: SSLException) {
+            assertCertificateFailure(e)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun test_givenPromotedProvider_whenDefaultSslContextWithNullTrustManagersRequestsNscTrustedServer_thenAccepted() {
+        val server = startLocalhostServer(loadNscServerCertificate())
+        try {
+            promoteAndAssertProvider()
+            assertEquals(200, httpsUrlConnectionStatus(server))
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun test_givenPromotedProvider_whenDefaultSslContextWithNullTrustManagersRequestsUntrustedServer_thenRejected() {
+        val server = startLocalhostServer(HeldCertificate.Builder().addSubjectAlternativeName("localhost").build())
+        try {
+            promoteAndAssertProvider()
+            httpsUrlConnectionStatus(server)
+            fail("Expected the handshake to fail")
+        } catch (e: SSLException) {
+            assertCertificateFailure(e)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    /** A request through an unqualified `SSLContext.getInstance("TLS")` initialized without trust managers. */
+    private fun httpsUrlConnectionStatus(server: MockWebServer): Int {
+        val context = SSLContext.getInstance("TLS").apply { init(null, null, null) }
+        val connection = server.url("/").toUrl().openConnection() as javax.net.ssl.HttpsURLConnection
+        connection.sslSocketFactory = context.socketFactory
+        try {
+            return connection.responseCode
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun assertCertificateFailure(e: SSLException) {
+        assertTrue("Unexpected failure: $e", generateSequence<Throwable>(e) { it.cause }
+            .any { it is CertificateException || it is CertPathValidatorException })
+    }
+
+    // Non-TLS JCA lookups: promotion puts the provider first for every algorithm it offers, so unqualified
+    // Cipher/Signature/Mac lookups must still work with Android Keystore keys.
+
+    private val keystoreAliases = mutableListOf<String>()
+
+    private fun keystoreAlias(name: String) = "conscrypt_test_$name".also { keystoreAliases.add(it) }
+
+    @After
+    fun deleteKeystoreAliases() {
+        val keyStore = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        keystoreAliases.forEach { runCatching { keyStore.deleteEntry(it) } }
+    }
+
+    @Test
+    fun test_givenPromotedProvider_whenUnqualifiedAesGcmWithKeystoreKey_thenEncryptsAndDecrypts() {
+        promoteAndAssertProvider()
+        val spec = android.security.keystore.KeyGenParameterSpec.Builder(keystoreAlias("aes"),
+            android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+            .build()
+        val key = javax.crypto.KeyGenerator.getInstance(android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            .apply { init(spec) }.generateKey()
+        val plain = "secret".toByteArray()
+        val encrypt = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        encrypt.init(javax.crypto.Cipher.ENCRYPT_MODE, key)
+        val encrypted = encrypt.doFinal(plain)
+        val decrypt = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        decrypt.init(javax.crypto.Cipher.DECRYPT_MODE, key, javax.crypto.spec.GCMParameterSpec(128, encrypt.iv))
+        assertTrue(plain.contentEquals(decrypt.doFinal(encrypted)))
+    }
+
+    @Test
+    fun test_givenPromotedProvider_whenUnqualifiedEcdsaWithKeystoreKey_thenSignsAndVerifies() {
+        promoteAndAssertProvider()
+        val spec = android.security.keystore.KeyGenParameterSpec.Builder(keystoreAlias("ec"),
+            android.security.keystore.KeyProperties.PURPOSE_SIGN or android.security.keystore.KeyProperties.PURPOSE_VERIFY)
+            .setDigests(android.security.keystore.KeyProperties.DIGEST_SHA256)
+            .build()
+        val pair = java.security.KeyPairGenerator.getInstance(android.security.keystore.KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore")
+            .apply { initialize(spec) }.generateKeyPair()
+        val data = "data".toByteArray()
+        val signature = java.security.Signature.getInstance("SHA256withECDSA")
+        signature.initSign(pair.private)
+        signature.update(data)
+        val signed = signature.sign()
+        val verify = java.security.Signature.getInstance("SHA256withECDSA")
+        verify.initVerify(pair.public)
+        verify.update(data)
+        assertTrue(verify.verify(signed))
+    }
+
+    @Test
+    fun test_givenPromotedProvider_whenUnqualifiedHmacWithKeystoreKey_thenComputesMac() {
+        promoteAndAssertProvider()
+        val spec = android.security.keystore.KeyGenParameterSpec.Builder(keystoreAlias("hmac"),
+            android.security.keystore.KeyProperties.PURPOSE_SIGN).build()
+        val key = javax.crypto.KeyGenerator.getInstance(android.security.keystore.KeyProperties.KEY_ALGORITHM_HMAC_SHA256, "AndroidKeyStore")
+            .apply { init(spec) }.generateKey()
+        val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+        mac.init(key)
+        assertEquals(32, mac.doFinal("data".toByteArray()).size)
+    }
+
+    @Test
+    fun test_givenPromotedProvider_whenUnqualifiedRsaWithKeystoreKey_thenEncryptsAndDecrypts() {
+        promoteAndAssertProvider()
+        val spec = android.security.keystore.KeyGenParameterSpec.Builder(keystoreAlias("rsa"),
+            android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+            .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_RSA_PKCS1)
+            .build()
+        val pair = java.security.KeyPairGenerator.getInstance(android.security.keystore.KeyProperties.KEY_ALGORITHM_RSA, "AndroidKeyStore")
+            .apply { initialize(spec) }.generateKeyPair()
+        val plain = "secret".toByteArray()
+        val encrypt = javax.crypto.Cipher.getInstance("RSA/ECB/PKCS1Padding")
+        encrypt.init(javax.crypto.Cipher.ENCRYPT_MODE, pair.public)
+        val decrypt = javax.crypto.Cipher.getInstance("RSA/ECB/PKCS1Padding")
+        decrypt.init(javax.crypto.Cipher.DECRYPT_MODE, pair.private)
+        assertTrue(plain.contentEquals(decrypt.doFinal(encrypt.doFinal(plain))))
     }
 
     private fun loadNscServerCertificate(): HeldCertificate {
