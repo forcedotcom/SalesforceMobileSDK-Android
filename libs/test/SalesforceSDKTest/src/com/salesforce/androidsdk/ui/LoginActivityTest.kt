@@ -235,7 +235,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     @Test
@@ -306,7 +306,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     /**
@@ -984,6 +984,14 @@ class LoginActivityTest {
 
     // endregion
 
+    private fun emptyAttemptSnapshot() = LoginViewModel.LaunchAttemptSnapshot(
+        loginServerUrl = "",
+        oAuthConfig = com.salesforce.androidsdk.config.OAuthConfig("", ""),
+        codeVerifier = "",
+        pendingCredentialsId = null,
+        resolvedConsumerKey = "",
+    )
+
     // region handleBrowserCustomTabReady / onBiometricPromptDismissedWithoutSuccess
     // (one-shot suppression of the lock-time Custom Tab launch race)
     //
@@ -1001,19 +1009,13 @@ class LoginActivityTest {
     @Test
     fun handleBrowserCustomTabReady_whenSuppressionArmed_doesNotLaunch() {
         val testUrl = "https://example.com/services/oauth2/authorize"
-        val selectedServer = mockk<androidx.lifecycle.MediatorLiveData<String>>(relaxed = true)
-        every { selectedServer.value } returns null
-        val vm = mockk<LoginViewModel>(relaxed = true)
-        every { vm.selectedServer } returns selectedServer
         val activity = mockk<LoginActivity>(relaxed = true)
-        // Stub viewModel: the deferral path now captures context from it.
-        every { activity.viewModel } returns vm
         setSuppressInitialCustomTabLaunch(activity, true)
         every { activity.handleBrowserCustomTabReady(any(), any()) } answers { callOriginal() }
 
-        activity.handleBrowserCustomTabReady(testUrl, "")
+        activity.handleBrowserCustomTabReady(testUrl, emptyAttemptSnapshot())
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     /**
@@ -1027,9 +1029,9 @@ class LoginActivityTest {
         setSuppressInitialCustomTabLaunch(activity, false)
         every { activity.handleBrowserCustomTabReady(any(), any()) } answers { callOriginal() }
 
-        activity.handleBrowserCustomTabReady(testUrl, "")
+        activity.handleBrowserCustomTabReady(testUrl, emptyAttemptSnapshot())
 
-        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any(), any()) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any()) }
     }
 
     /**
@@ -1045,7 +1047,7 @@ class LoginActivityTest {
 
         activity.onBiometricPromptDismissedWithoutSuccess()
 
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     /**
@@ -1063,7 +1065,7 @@ class LoginActivityTest {
 
         activity.onBiometricPromptDismissedWithoutSuccess()
 
-        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any(), any()) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any()) }
     }
 
     // endregion
@@ -1151,38 +1153,29 @@ class LoginActivityTest {
         val serverA = "https://serverA.salesforce.com"
         val credIdA = "credA"
 
-        val serverLiveData = mockk<androidx.lifecycle.MediatorLiveData<String>>(relaxed = true)
-        every { serverLiveData.value } returns serverA
-        val viewModel = mockk<LoginViewModel>(relaxed = true)
-        every { viewModel.oAuthConfig } returns configA
-        every { viewModel.codeVerifier } returns verifierA
-        every { viewModel.selectedServer } returns serverLiveData
-        every { viewModel.pendingCredentialsIdentifier } returns credIdA
-        // Stub viewModel.consumerKey to a different value from the callback arg to prove the
-        // callback arg (not a ViewModel re-read) is stored in suppressedAttemptContext.
-        @Suppress("DEPRECATION") every { viewModel.consumerKey } returns "vm-key"
+        val snapshot = LoginViewModel.LaunchAttemptSnapshot(
+            loginServerUrl = serverA,
+            oAuthConfig = configA,
+            codeVerifier = verifierA,
+            pendingCredentialsId = credIdA,
+            resolvedConsumerKey = "keyA",
+        )
 
+        // handleBrowserCustomTabReady now takes a snapshot directly — no ViewModel reads needed.
         val activity = mockk<LoginActivity>(relaxed = true)
-        every { activity.viewModel } returns viewModel
         setSuppressInitialCustomTabLaunch(activity, true)
         every { activity.handleBrowserCustomTabReady(any(), any()) } answers { callOriginal() }
 
-        activity.handleBrowserCustomTabReady("https://serverA.salesforce.com/authorize", "keyA")
+        activity.handleBrowserCustomTabReady("https://serverA.salesforce.com/authorize", snapshot)
 
-        // Verify context was captured via the internal field.
-        val ctx = LoginActivity::class.java
+        // Verify the snapshot was stored verbatim — no ViewModel re-read, no field-by-field copy.
+        val stored = LoginActivity::class.java
             .getDeclaredField("suppressedAttemptContext")
             .apply { isAccessible = true }
-            .get(activity) as? LoginActivity.DeferredAttemptContext
-        assertNotNull("suppressedAttemptContext should be set", ctx)
-        assertEquals(configA, ctx?.oAuthConfig)
-        assertEquals(verifierA, ctx?.codeVerifier)
-        assertEquals(serverA, ctx?.loginServerUrl)
-        assertEquals(credIdA, ctx?.pendingCredentialsId)
-        // resolvedConsumerKey must come from the callback arg ("keyA"), not the stubbed ViewModel ("vm-key").
-        assertEquals("keyA", ctx?.resolvedConsumerKey)
+            .get(activity) as? LoginViewModel.LaunchAttemptSnapshot
+        assertEquals("suppressedAttemptContext should equal the passed snapshot", snapshot, stored)
         // launchBrowserCustomTab must NOT have been called yet.
-        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     @Test
@@ -1196,22 +1189,28 @@ class LoginActivityTest {
         val activity = mockk<LoginActivity>(relaxed = true)
         // Pre-arm the deferred state as if handleBrowserCustomTabReady captured server A context.
         setSuppressedCustomTabUrl(activity, testUrl)
+        val deferredCtx = LoginViewModel.LaunchAttemptSnapshot(
+            loginServerUrl = serverA,
+            oAuthConfig = configA,
+            codeVerifier = verifierA,
+            pendingCredentialsId = credIdA,
+            resolvedConsumerKey = "cb-key",
+        )
         LoginActivity::class.java.getDeclaredField("suppressedAttemptContext")
             .apply { isAccessible = true }
-            .set(activity, LoginActivity.DeferredAttemptContext(configA, verifierA, serverA, credIdA, "cb-key"))
+            .set(activity, deferredCtx)
         every { activity.onBiometricPromptDismissedWithoutSuccess() } answers { callOriginal() }
 
         activity.onBiometricPromptDismissedWithoutSuccess()
 
-        // launchBrowserCustomTab must be called with the deferred A context, not live ViewModel.
-        // resolvedConsumerKey must be "cb-key" from the deferred context, verifying the stored
-        // callback value (not a live ViewModel re-read) reaches the eventual launch.
+        // launchBrowserCustomTab must be called with the deferred snapshot, not a live ViewModel read.
+        // resolvedConsumerKey "cb-key" must be in the deferredContext, not read fresh from the ViewModel.
         verify(exactly = 1) {
             activity.launchBrowserCustomTab(
                 url = testUrl,
                 launcher = any(),
                 isAdminLogin = eq(false),
-                deferredContext = LoginActivity.DeferredAttemptContext(configA, verifierA, serverA, credIdA, "cb-key"),
+                deferredContext = eq(deferredCtx),
             )
         }
     }
@@ -1271,40 +1270,38 @@ class LoginActivityTest {
     }
 
     /**
-     * Regression guard for Fix 1: [handleBrowserCustomTabReady] receives the consumer key from
-     * [LoginViewModel.generateAuthorizationUrl] and must pass it to [launchBrowserCustomTab] as
-     * [resolvedConsumerKeyOverride] without re-reading [LoginViewModel.consumerKey]. If the Activity
-     * re-read the ViewModel, a concurrent [clientId] change between URL generation and launch could
-     * silently produce a different client ID in the attempt context from the one in the URL.
+     * Regression guard: [handleBrowserCustomTabReady] must forward the [LoginViewModel.LaunchAttemptSnapshot]
+     * it receives verbatim to [launchBrowserCustomTab] as [deferredContext]. The snapshot carries
+     * every input that was used to build the authorization URL — including the consumer key captured
+     * at URL-build time — so no live ViewModel field is re-read between URL generation and launch.
      */
     @Test
-    fun handleBrowserCustomTabReady_passesConsumerKeyFromGenerationNotFromViewModel() {
+    fun handleBrowserCustomTabReady_passesSnapshotFromGenerationNotFromViewModel() {
         val testUrl = "https://example.com/services/oauth2/authorize"
-        val consumerKeyFromGeneration = "consumer-key-at-url-build-time"
+        val config = com.salesforce.androidsdk.config.OAuthConfig("consumer-key-at-url-build-time", "testsfdc://cb")
 
-        val selectedServer = mockk<androidx.lifecycle.MediatorLiveData<String>>(relaxed = true)
-        every { selectedServer.value } returns null
-        val vm = mockk<LoginViewModel>(relaxed = true)
-        every { vm.selectedServer } returns selectedServer
-        // ViewModel's consumerKey returns a DIFFERENT value — simulating a clientId change after URL gen.
-        @Suppress("DEPRECATION")
-        every { vm.consumerKey } returns "consumer-key-after-change"
+        val snapshot = LoginViewModel.LaunchAttemptSnapshot(
+            loginServerUrl = "https://example.com",
+            oAuthConfig = config,
+            codeVerifier = "verifier-at-url-build-time",
+            pendingCredentialsId = null,
+            resolvedConsumerKey = "consumer-key-at-url-build-time",
+        )
+
         val activity = mockk<LoginActivity>(relaxed = true)
-        every { activity.viewModel } returns vm
         setSuppressInitialCustomTabLaunch(activity, false)
         every { activity.handleBrowserCustomTabReady(any(), any()) } answers { callOriginal() }
 
-        activity.handleBrowserCustomTabReady(testUrl, consumerKeyFromGeneration)
+        activity.handleBrowserCustomTabReady(testUrl, snapshot)
 
-        // launchBrowserCustomTab must receive resolvedConsumerKeyOverride = consumerKeyFromGeneration,
-        // NOT the ViewModel's current "consumer-key-after-change".
+        // launchBrowserCustomTab must receive the snapshot verbatim as deferredContext —
+        // the Activity must not re-read any ViewModel field or drop the snapshot.
         verify(exactly = 1) {
             activity.launchBrowserCustomTab(
                 url = testUrl,
                 launcher = any(),
                 isAdminLogin = eq(false),
-                deferredContext = null,
-                resolvedConsumerKeyOverride = eq(consumerKeyFromGeneration),
+                deferredContext = eq(snapshot),
             )
         }
     }

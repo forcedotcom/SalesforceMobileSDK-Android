@@ -161,12 +161,31 @@ open class LoginViewModel(
     val frontDoorBridgeUrl = MediatorLiveData<String?>()
 
     /**
-     * Callback invoked when [browserCustomTabUrl] is ready and should be launched in a browser
-     * custom tab. The second argument is the consumer key used to build the authorization URL,
-     * passed so the Activity can snapshot it at the same moment the URL is computed rather than
-     * re-reading the mutable [clientId] override later.
+     * Snapshot of all attempt inputs captured at the time the authorization URL is built by
+     * [generateAuthorizationUrl]. Passed to [onBrowserCustomTabReady] and stored here for the
+     * admin launch path so every launch pairs its URL with the exact inputs that produced it.
      */
-    internal var onBrowserCustomTabReady: ((url: String, consumerKey: String) -> Unit)? = null
+    internal data class LaunchAttemptSnapshot(
+        val loginServerUrl: String,
+        val oAuthConfig: OAuthConfig,
+        val codeVerifier: String,
+        val pendingCredentialsId: String?,
+        val resolvedConsumerKey: String,
+    )
+
+    /**
+     * Snapshot of the most recently built authorization URL's attempt inputs. Stored here so
+     * [LoginActivity.launchLoginForAdminsAction] can retrieve the same inputs that produced
+     * [browserCustomTabUrl] without re-reading the live ViewModel state.
+     */
+    internal var pendingLaunchAttemptSnapshot: LaunchAttemptSnapshot? = null
+
+    /**
+     * Callback invoked when [browserCustomTabUrl] is ready. The second argument is a full
+     * [LaunchAttemptSnapshot] capturing all inputs used to build the URL — the Activity uses
+     * this to populate the attempt context without re-reading any live ViewModel field.
+     */
+    internal var onBrowserCustomTabReady: ((url: String, snapshot: LaunchAttemptSnapshot) -> Unit)? = null
 
     var showServerPicker = mutableStateOf(false)
     var loading = mutableStateOf(false)
@@ -686,7 +705,7 @@ open class LoginViewModel(
         loading.value = true
 
         // Perform heavy work (config fetch, URL generation) on the IO dispatcher.
-        val (browserTabUrl, webViewUrl, browserConsumerKey) = withContext(coroutineContext) {
+        val (browserTabUrl, webViewUrl, attemptSnapshot) = withContext(coroutineContext) {
             oAuthConfig = sdkManager.resolveOAuthConfigForLoginServer(server)
 
             val codeVerifier = getRandom128ByteKey().also { codeVerifier = it }
@@ -694,10 +713,13 @@ open class LoginViewModel(
 
             addDpopJktIfNeeded(server, sdkManager, additionalParameters)
 
-            // Capture consumerKey once here, before building the URL, so the Activity receives
-            // the same client ID that was embedded in the authorization URL — not a later read
-            // that could pick up a concurrent clientId change.
+            // Capture ALL attempt inputs now, so the Activity receives the same values that
+            // were used to build this URL — no later read can pick up a concurrent change to
+            // any of these fields (oAuthConfig, codeVerifier, server, pendingCredentialsIdentifier, clientId).
             val capturedConsumerKey = consumerKey
+            val capturedOAuthConfig = oAuthConfig
+            val capturedCodeVerifier = codeVerifier
+            val capturedPendingCredentialsId = pendingCredentialsIdentifier
 
             val webServerAuthorizationUrl = OAuth2.getAuthorizationUrl(
                 /* useWebServerAuthentication = */ true,
@@ -735,21 +757,29 @@ open class LoginViewModel(
             // The Salesforce Welcome login hint is only used once.
             loginHint = null
 
-            Triple(browserTabUrlValue, webViewUrlValue, capturedConsumerKey)
+            val snapshot = LaunchAttemptSnapshot(
+                loginServerUrl = server,
+                oAuthConfig = capturedOAuthConfig,
+                codeVerifier = capturedCodeVerifier,
+                pendingCredentialsId = capturedPendingCredentialsId,
+                resolvedConsumerKey = capturedConsumerKey,
+            )
+            Triple(browserTabUrlValue, webViewUrlValue, snapshot)
         }
 
         // Set LiveData values on the main thread.
         browserCustomTabUrl.value = browserTabUrl
+        pendingLaunchAttemptSnapshot = attemptSnapshot  // stored for the admin launch path
 
         val launchingCustomTab = (sdkManager.isBrowserLoginEnabled || singleServerCustomTabActivity)
                 && !isUsingFrontDoorBridge
         // When a Custom Tab is the login surface the WebView is never used for login, so keep it blank.
         loginUrl.value = if (launchingCustomTab) ABOUT_BLANK else webViewUrl
 
-        // Launch the browser custom tab when applicable, passing the consumer key captured
-        // at URL-generation time so the Activity does not re-read the mutable override.
+        // Launch the browser custom tab when applicable, passing the full attempt snapshot so the
+        // Activity does not re-read any live ViewModel field for this URL's inputs.
         if (launchingCustomTab) {
-            onBrowserCustomTabReady?.invoke(browserTabUrl, browserConsumerKey)
+            onBrowserCustomTabReady?.invoke(browserTabUrl, attemptSnapshot)
         }
     }
 

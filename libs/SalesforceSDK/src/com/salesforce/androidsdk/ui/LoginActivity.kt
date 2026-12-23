@@ -300,16 +300,9 @@ open class LoginActivity : FragmentActivity() {
      * which time the ViewModel may have advanced to a different server or verifier.
      */
     @VisibleForTesting
-    internal var suppressedAttemptContext: DeferredAttemptContext? = null
+    internal var suppressedAttemptContext: LoginViewModel.LaunchAttemptSnapshot? = null
 
-    /** Immutable snapshot of ViewModel state captured when a Custom Tab launch is deferred. */
-    internal data class DeferredAttemptContext(
-        val oAuthConfig: com.salesforce.androidsdk.config.OAuthConfig,
-        val codeVerifier: String,
-        val loginServerUrl: String,
-        val pendingCredentialsId: String?,
-        val resolvedConsumerKey: String,
-    )
+
 
     @VisibleForTesting
     internal val sharedBrowserSession: Boolean
@@ -1082,23 +1075,19 @@ open class LoginActivity : FragmentActivity() {
      *   `clientId` override and risk using a different value from what was in the URL.
      */
     @VisibleForTesting
-    internal fun handleBrowserCustomTabReady(url: String, consumerKey: String) {
+    /**
+     * @param snapshot The full attempt snapshot built by [LoginViewModel.generateAuthorizationUrl]
+     *   alongside the URL. Contains every input that was used to build the authorization URL;
+     *   the Activity passes it directly to the launch path so no live ViewModel field is re-read.
+     */
+    internal fun handleBrowserCustomTabReady(url: String, snapshot: LoginViewModel.LaunchAttemptSnapshot) {
         if (suppressInitialCustomTabLaunch) {
             suppressInitialCustomTabLaunch = false
             suppressedCustomTabUrl = url
-            // Snapshot the entire attempt context NOW so the deferred launch uses the same
-            // server, verifier, DPoP key ID, and client ID as the authorization URL — even if
-            // any of them change while the biometric prompt is on screen.
-            suppressedAttemptContext = DeferredAttemptContext(
-                oAuthConfig = viewModel.oAuthConfig,
-                codeVerifier = viewModel.codeVerifier ?: "",
-                loginServerUrl = viewModel.selectedServer.value ?: "",
-                pendingCredentialsId = viewModel.pendingCredentialsIdentifier,
-                resolvedConsumerKey = consumerKey,  // ← from URL generation, not a new read
-            )
+            suppressedAttemptContext = snapshot  // store the URL-generation snapshot for deferred launch
         } else {
             launchBrowserCustomTab(url, customTabLauncher, isAdminLogin = false,
-                resolvedConsumerKeyOverride = consumerKey)
+                deferredContext = snapshot)
         }
     }
 
@@ -1121,14 +1110,7 @@ open class LoginActivity : FragmentActivity() {
          * must NOT fall back to the ViewModel's current pendingCredentialsIdentifier, which
          * could belong to a concurrent DPoP attempt.
          */
-        deferredContext: DeferredAttemptContext? = null,
-        /**
-         * When non-null, used as the consumer key instead of re-reading [LoginViewModel.consumerKey].
-         * Supplied by [handleBrowserCustomTabReady] from the value passed by
-         * [LoginViewModel.generateAuthorizationUrl], which captures it at URL-build time to avoid
-         * a race with a concurrent [clientId] change.
-         */
-        resolvedConsumerKeyOverride: String? = null,
+        deferredContext: LoginViewModel.LaunchAttemptSnapshot? = null,
     ) {
         val oAuthConfig = deferredContext?.oAuthConfig ?: viewModel.oAuthConfig
         val codeVerifier = deferredContext?.codeVerifier ?: viewModel.codeVerifier ?: ""
@@ -1139,11 +1121,8 @@ open class LoginActivity : FragmentActivity() {
             if (deferredContext != null) deferredContext.pendingCredentialsId
             else viewModel.pendingCredentialsIdentifier
         @Suppress("DEPRECATION")
-        val resolvedConsumerKey: String = when {
-            deferredContext != null -> deferredContext.resolvedConsumerKey
-            resolvedConsumerKeyOverride != null -> resolvedConsumerKeyOverride
-            else -> viewModel.consumerKey  // admin-launch or other caller without explicit override
-        }
+        val resolvedConsumerKey: String =
+            deferredContext?.resolvedConsumerKey ?: viewModel.consumerKey
         // A-marker and BW global must be registered BEFORE manager.launch() builds the
         // authorization URL, because getUserAgent() (called inside buildAuthorizeUrl) reads
         // registered features into the sdkInfo URL parameter.  Pass isAdminLogin directly
@@ -1409,7 +1388,11 @@ open class LoginActivity : FragmentActivity() {
             return
         }
         val loginUrl = viewModel.browserCustomTabUrl.value ?: return
-        launchBrowserCustomTab(loginUrl, adminLoginCustomTabLauncher, isAdminLogin = true)
+        // Use the snapshot stored at URL-generation time so the admin tab uses the same
+        // server, config, verifier, and client ID as the already-built authorization URL.
+        val snapshot = viewModel.pendingLaunchAttemptSnapshot
+        launchBrowserCustomTab(loginUrl, adminLoginCustomTabLauncher, isAdminLogin = true,
+            deferredContext = snapshot)
     }
 
     /**

@@ -56,6 +56,8 @@ import io.mockk.unmockkObject
 import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
 import io.mockk.verify
+import io.mockk.Runs
+import io.mockk.just
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -365,7 +367,7 @@ class LoginViewModelTest {
 
         val capturedConsumerKeyInUrl = slot<String>()
         val capturedCallbackConsumerKeys = mutableListOf<String>()
-        viewModel.onBrowserCustomTabReady = { _, consumerKey -> capturedCallbackConsumerKeys.add(consumerKey) }
+        viewModel.onBrowserCustomTabReady = { _, snapshot -> capturedCallbackConsumerKeys.add(snapshot.resolvedConsumerKey) }
 
         mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
         try {
@@ -971,6 +973,107 @@ class LoginViewModelTest {
             "snap-config-key",
             capturedConsumerKey.captured,
         )
+    }
+
+    /**
+     * Full-chain regression: snapshot values from URL generation time must reach BOTH
+     * [OAuth2.exchangeCode] and [LoginViewModel.onAuthFlowComplete] even after the ViewModel's
+     * live server/config/key fields have been mutated. If `onWebServerFlowComplete` re-read any
+     * live field instead of using the override params, changing it after URL generation would
+     * silently mismatch the token exchange server and the account-creation consumer key.
+     */
+    @Test
+    fun onWebServerFlowComplete_snapshotValues_reachBothExchangeAndAccountCreation() {
+        val snappedConfig = OAuthConfig("snap-config-key", "snap://cb")
+        val originalServer = "https://snap.my.salesforce.com"
+        val originalVerifier = "snap-verifier"
+        val originalConsumerKey = "snap-consumer-key"
+
+        // Intercept both OAuth2.exchangeCode and the top-level onAuthFlowComplete so we can
+        // verify the same snapshot values reach both token exchange and account creation.
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        mockkStatic("com.salesforce.androidsdk.auth.AuthenticationUtilitiesKt")
+
+        val capturedExchangeServer = slot<java.net.URI>()
+        val capturedExchangeConsumerKey = slot<String>()
+        val capturedExchangeRedirectUri = slot<String>()
+        val capturedAFCConsumerKey = slot<String>()
+        val capturedAFCLoginServer = slot<String>()
+
+        try {
+            every {
+                com.salesforce.androidsdk.auth.OAuth2.exchangeCode(
+                    any(),
+                    capture(capturedExchangeServer),
+                    capture(capturedExchangeConsumerKey),
+                    any(),
+                    any(),
+                    capture(capturedExchangeRedirectUri),
+                    any(),
+                    any(),
+                )
+            } returns mockk<com.salesforce.androidsdk.auth.OAuth2.TokenEndpointResponse>(relaxed = true)
+
+            // Intercept the account-creation step without running the real AccountManager chain.
+            coEvery {
+                com.salesforce.androidsdk.auth.onAuthFlowComplete(
+                    tokenResponse = any(),
+                    loginServer = capture(capturedAFCLoginServer),
+                    consumerKey = capture(capturedAFCConsumerKey),
+                    redirectUri = any(),
+                    onAuthFlowError = any(),
+                    onAuthFlowSuccess = any(),
+                    buildAccountName = any(),
+                    nativeLogin = any(),
+                    tokenMigration = any(),
+                    credentialsIdentifier = any(),
+                    context = any(),
+                    userAccountManager = any(),
+                    blockIntegrationUser = any(),
+                    runtimeConfig = any(),
+                    updateLoggingPrefs = any(),
+                    fetchUserIdentity = any(),
+                    fetchUserIdentityResult = any(),
+                    startMainActivity = any(),
+                    setAdministratorPreferences = any(),
+                    addAccount = any(),
+                    persistScreenLockFeature = any(),
+                    handleScreenLockPolicy = any(),
+                    handleBiometricAuthPolicy = any(),
+                    handleDuplicateUserAccount = any(),
+                    onAuthFlowFinished = any(),
+                )
+            } just Runs
+
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                loginServer = originalServer,
+                codeVerifierOverride = originalVerifier,
+                oAuthConfigOverride = snappedConfig,
+                pendingCredentialsIdOverride = null,
+                pendingCredentialsIdOverrideSet = true,
+                consumerKeyOverride = originalConsumerKey,
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+            unmockkStatic("com.salesforce.androidsdk.auth.AuthenticationUtilitiesKt")
+        }
+
+        // --- token exchange ---
+        assertTrue("exchange server captured", capturedExchangeServer.isCaptured)
+        assertEquals(originalServer, capturedExchangeServer.captured.toString())
+        assertTrue("exchange consumerKey captured", capturedExchangeConsumerKey.isCaptured)
+        assertEquals(originalConsumerKey, capturedExchangeConsumerKey.captured)
+        assertEquals("snap://cb", capturedExchangeRedirectUri.captured)
+
+        // --- account creation (onAuthFlowComplete) ---
+        assertTrue("onAuthFlowComplete loginServer captured", capturedAFCLoginServer.isCaptured)
+        assertEquals("snapshot loginServer must reach account creation", originalServer, capturedAFCLoginServer.captured)
+        assertTrue("onAuthFlowComplete consumerKey captured", capturedAFCConsumerKey.isCaptured)
+        assertEquals("snapshot consumerKey must reach account creation", originalConsumerKey, capturedAFCConsumerKey.captured)
     }
 
     // endregion
