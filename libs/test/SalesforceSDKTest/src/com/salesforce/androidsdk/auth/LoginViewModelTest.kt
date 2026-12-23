@@ -56,6 +56,8 @@ import io.mockk.unmockkObject
 import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
 import io.mockk.verify
+import io.mockk.Runs
+import io.mockk.just
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -343,6 +345,64 @@ class LoginViewModelTest {
         )
     }
 
+    /**
+     * Regression guard: the consumer key passed to `onBrowserCustomTabReady` must be the same
+     * value used in `OAuth2.getAuthorizationUrl` — not a re-read that could pick up a concurrent
+     * `clientId` change. Injects the mutation inside the stub so it fires deterministically during
+     * URL generation, before the callback.
+     */
+    @Test
+    @Suppress("DEPRECATION")
+    fun generateAuthorizationUrl_consumerKeyPassedThroughCallback_notReReadAtCallbackTime() {
+        val originalKey = bootConfig.remoteAccessConsumerKey + "_original"
+        val changedKey  = bootConfig.remoteAccessConsumerKey + "_changed"
+        viewModel.clientId = originalKey  // override so consumerKey != bootConfig value
+
+        val sdkManagerMock = mockk<SalesforceSDKManager>(relaxed = true)
+        every { sdkManagerMock.isDebugBuild } returns false
+        every { sdkManagerMock.useHybridAuthentication } returns false
+        every { sdkManagerMock.isBrowserLoginEnabled } returns true
+        every { sdkManagerMock.appConfigForLoginHost } returns { _ -> null }
+        every { sdkManagerMock.debugOverrideAppConfig } returns null
+
+        val capturedConsumerKeyInUrl = slot<String>()
+        val capturedCallbackConsumerKeys = mutableListOf<String>()
+        viewModel.onBrowserCustomTabReady = { _, snapshot -> capturedCallbackConsumerKeys.add(snapshot.resolvedConsumerKey) }
+
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        try {
+            every {
+                com.salesforce.androidsdk.auth.OAuth2.getAuthorizationUrl(
+                    any(), any(), any(), capture(capturedConsumerKeyInUrl), any(), any(), any(), any(), any(), any()
+                )
+            } answers {
+                // Inject clientId change here — simulates a concurrent mutation that occurs
+                // after the coroutine captured the key but before the callback fires.
+                viewModel.clientId = changedKey
+                callOriginal()
+            }
+
+            runBlocking { viewModel.generateAuthorizationUrl("test.salesforce.com", sdkManagerMock) }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+            viewModel.clientId = bootConfig.remoteAccessConsumerKey  // restore
+        }
+
+        // getAuthorizationUrl must have received the original key.
+        assertTrue("capturedConsumerKeyInUrl was not set", capturedConsumerKeyInUrl.isCaptured)
+        assertEquals(originalKey, capturedConsumerKeyInUrl.captured)
+
+        // The callback must also carry the original key, not the mutated one.
+        // If the implementation re-reads viewModel.consumerKey at callback time, it would
+        // return changedKey (since the mutation fired inside getAuthorizationUrl).
+        assertEquals(1, capturedCallbackConsumerKeys.size)
+        assertEquals(
+            "onBrowserCustomTabReady must carry the key used to build the URL, not a later re-read",
+            originalKey,
+            capturedCallbackConsumerKeys.single(),
+        )
+    }
+
     @Test
     fun generateAuthorizationUrl_InvokesOnBrowserCustomTabReady_WhenBrowserLoginEnabled() {
         val sdkManagerMock = mockk<SalesforceSDKManager>(relaxed = true)
@@ -353,7 +413,7 @@ class LoginViewModelTest {
         every { sdkManagerMock.debugOverrideAppConfig } returns null
 
         val capturedUrls = mutableListOf<String>()
-        viewModel.onBrowserCustomTabReady = { url -> capturedUrls.add(url) }
+        viewModel.onBrowserCustomTabReady = { url, _ -> capturedUrls.add(url) }
 
         runBlocking { viewModel.generateAuthorizationUrl("test.salesforce.com", sdkManagerMock) }
 
@@ -415,7 +475,7 @@ class LoginViewModelTest {
         every { sdkManagerMock.debugOverrideAppConfig } returns null
 
         val capturedUrls = mutableListOf<String>()
-        vm.onBrowserCustomTabReady = { url -> capturedUrls.add(url) }
+        vm.onBrowserCustomTabReady = { url, _ -> capturedUrls.add(url) }
 
         runBlocking { vm.generateAuthorizationUrl("test.salesforce.com", sdkManagerMock) }
 
@@ -432,7 +492,7 @@ class LoginViewModelTest {
         every { sdkManagerMock.debugOverrideAppConfig } returns null
 
         val capturedUrls = mutableListOf<String>()
-        viewModel.onBrowserCustomTabReady = { url -> capturedUrls.add(url) }
+        viewModel.onBrowserCustomTabReady = { url, _ -> capturedUrls.add(url) }
 
         runBlocking { viewModel.generateAuthorizationUrl("test.salesforce.com", sdkManagerMock) }
 
@@ -634,6 +694,386 @@ class LoginViewModelTest {
             firstCredId,
             secondCredId,
         )
+    }
+
+    /**
+     * Regression guard for Fix 2: AtomicReference.compareAndSet uses reference equality.
+     * A bundle-restored String has the same value as the original but is a different instance.
+     * The credential-slot cleanup must still clear the slot even when the slot and the override
+     * hold equal values in distinct String instances (e.g., after process kill and restore).
+     */
+    @Test
+    fun doCodeExchange_credSlotCleared_evenWithDistinctStringInstances() {
+        // Simulate process-kill/restore: slot and override hold equal values in different instances.
+        val valueAtLaunch = "dpop-id-123"
+        val valueRestored = java.lang.String(valueAtLaunch) as String  // new instance, equal value
+        // Precondition: they are equal by value but NOT by reference.
+        assertEquals(valueAtLaunch, valueRestored)
+        assert(valueAtLaunch !== valueRestored) { "Test precondition: distinct instances required" }
+
+        // Arm the slot with the restored instance (as restoreState would do).
+        viewModel.pendingCredentialsIdentifier = valueRestored
+
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        val capturedCredId = slot<String>()
+        every {
+            com.salesforce.androidsdk.auth.OAuth2.exchangeCode(
+                any(), any(), any(), any(), any(), any(), any(), capture(capturedCredId)
+            )
+        } throws RuntimeException("stop-after-capture")
+
+        try {
+            // Browser path: override is the launch-time instance (valueAtLaunch).
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                pendingCredentialsIdOverride = valueAtLaunch,
+                pendingCredentialsIdOverrideSet = true,
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+
+        // The slot must have been cleared: value-based compare should have found the equal
+        // restored instance and CAS'd it out, even though it was a different object from
+        // the override passed in.
+        assertNull(
+            "Credential slot must be cleared even when slot and override are distinct String instances",
+            viewModel.pendingCredentialsIdentifier,
+        )
+    }
+
+    /**
+     * Regression guard: when a browser attempt captured null for pendingCredentialsId (non-DPoP
+     * launch), completing that attempt must NOT use or consume a concurrent DPoP attempt's
+     * pendingCredentialsIdentifier from the ViewModel.
+     *
+     * Fixed by pendingCredentialsIdOverrideSet=true in buildBrowserOnCompleted; doCodeExchange
+     * now uses the override branch exclusively when that flag is set.
+     */
+    @Test
+    fun doCodeExchange_browserPathNullOverride_doesNotStealLiveDpopId() {
+        // A concurrent DPoP attempt set this ID after the browser launch.
+        viewModel.pendingCredentialsIdentifier = "live-dpop-id"
+
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        val capturedCredId = slot<String>()
+        every {
+            com.salesforce.androidsdk.auth.OAuth2.exchangeCode(
+                any(), any(), any(), any(), any(), any(), any(), capture(capturedCredId)
+            )
+        } throws RuntimeException("stop-after-capture")
+
+        try {
+            // Simulate the browser completion callback: pendingCredentialsIdOverrideSet=true,
+            // pendingCredentialsIdOverride=null (non-DPoP attempt captured null at launch time).
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                pendingCredentialsIdOverride = null,
+                pendingCredentialsIdOverrideSet = true,
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+
+        // Assert B (definitive): live ID was NOT consumed — still present in ViewModel.
+        assertEquals(
+            "Browser attempt must not consume a concurrent DPoP attempt's credentials ID",
+            "live-dpop-id",
+            viewModel.pendingCredentialsIdentifier,
+        )
+        // Assert A (corroborating): exchange received a fresh UUID, not the live DPoP ID.
+        assertTrue(
+            "capturedCredId was not set",
+            capturedCredId.isCaptured,
+        )
+        assertNotEquals(
+            "Exchange must not receive the concurrent DPoP attempt's credentials ID",
+            "live-dpop-id",
+            capturedCredId.captured,
+        )
+    }
+
+    /**
+     * Backward-compatibility guard: legacy / WebView callers that omit pendingCredentialsIdOverrideSet
+     * must still use and clear pendingCredentialsIdentifier from the ViewModel as before.
+     */
+    @Test
+    fun doCodeExchange_legacyPath_usesAndClearsLiveDpopId() {
+        viewModel.pendingCredentialsIdentifier = "live-dpop-id"
+
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        val capturedCredId = slot<String>()
+        every {
+            com.salesforce.androidsdk.auth.OAuth2.exchangeCode(
+                any(), any(), any(), any(), any(), any(), any(), capture(capturedCredId)
+            )
+        } throws RuntimeException("stop-after-capture")
+
+        try {
+            // Legacy / WebView call site: no pendingCredentialsIdOverrideSet (defaults to false).
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+
+        // Assert: exchange received the live DPoP ID.
+        assertTrue("capturedCredId was not set", capturedCredId.isCaptured)
+        assertEquals(
+            "Legacy path must use the ViewModel's pendingCredentialsIdentifier",
+            "live-dpop-id",
+            capturedCredId.captured,
+        )
+        // Assert: live ID was consumed (cleared).
+        assertNull(
+            "Legacy path must clear pendingCredentialsIdentifier after use",
+            viewModel.pendingCredentialsIdentifier,
+        )
+    }
+
+    /**
+     * Regression guard (Activity-level): the null-ID isolation must be enforced by the production
+     * [com.salesforce.androidsdk.ui.LoginActivity.buildBrowserOnCompleted] callback, not just by a
+     * direct ViewModel call. Drives the exchange through the real Activity callback so a regression
+     * in the callback (e.g. forgetting pendingCredentialsIdOverrideSet=true) would be caught here.
+     */
+    @Test
+    fun buildBrowserOnCompleted_nullCapturedId_doesNotStealLiveDpopId() {
+        // Declare mockVm here so it is accessible both inside runOnMainSync and in verify().
+        val mockVm = mockk<com.salesforce.androidsdk.ui.LoginViewModel>(relaxed = true)
+        every { mockVm.pendingCredentialsIdentifier } returns "live-dpop-id"
+        every { mockVm.authFinished } returns androidx.compose.runtime.mutableStateOf(false)
+        every { mockVm.singleServerCustomTabActivity } returns false
+
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        val capturedCredId = slot<String>()
+        every {
+            com.salesforce.androidsdk.auth.OAuth2.exchangeCode(
+                any(), any(), any(), any(), any(), any(), any(), capture(capturedCredId)
+            )
+        } throws RuntimeException("stop-after-capture")
+
+        try {
+            InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                // Use a LoginActivity subclass with a mock ViewModel (same pattern as
+                // LoginActivityCancellationTest) so the Activity is not attached to the
+                // Application instance and viewModel access does not throw.
+                val activity = object : com.salesforce.androidsdk.ui.LoginActivity() {
+                    override val viewModel = mockVm
+                }
+                // Fire the real production buildBrowserOnCompleted callback with null credId.
+                val attempt = com.salesforce.androidsdk.auth.BrowserAttemptContext(
+                    oAuthConfig = com.salesforce.androidsdk.config.OAuthConfig(
+                        bootConfig.remoteAccessConsumerKey,
+                        bootConfig.oauthRedirectURI,
+                    ),
+                    codeVerifier = "test-verifier",
+                    isAdminLogin = false,
+                    loginServerUrl = "https://test.salesforce.com",
+                    pendingCredentialsId = null,
+                    resolvedConsumerKey = bootConfig.remoteAccessConsumerKey,
+                )
+                activity.browserAuthManager.onCompleted?.invoke("AUTH_CODE", null, null, attempt)
+            }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+
+        // Assert that the production callback passed pendingCredentialsIdOverrideSet=true and
+        // pendingCredentialsIdOverride=null to onWebServerFlowComplete. This is the definitive
+        // check: if the flag were omitted, doCodeExchange would take the legacy branch and
+        // could steal a live DPoP ID.
+        verify {
+            mockVm.onWebServerFlowComplete(
+                any(),         // code
+                any(), any(),  // error callbacks
+                loginServer = any(),
+                codeVerifierOverride = any(),
+                oAuthConfigOverride = any(),
+                pendingCredentialsIdOverride = null,
+                pendingCredentialsIdOverrideSet = true,
+                consumerKeyOverride = any(),
+                onAuthFlowFinished = any(),
+            )
+        }
+        // Also verify exchange argument when the exchange was actually attempted.
+        if (capturedCredId.isCaptured) {
+            assertNotEquals(
+                "buildBrowserOnCompleted must not steal the live DPoP ID via browser path",
+                "live-dpop-id",
+                capturedCredId.captured,
+            )
+        }
+    }
+
+    /**
+     * Full-chain regression guard: verifies that [LoginViewModel.onWebServerFlowComplete] carries
+     * [consumerKeyOverride] through [LoginViewModel.doCodeExchange] and [onAuthFlowComplete] so both
+     * token exchange and account creation use the launch-time consumer key rather than the live
+     * ViewModel value.
+     *
+     * Uses intentionally different values: [snappedConfig].consumerKey = "snap-config-key" vs
+     * consumerKeyOverride = "snap-key". If consumerKeyOverride were ignored, exchange would receive
+     * "snap-config-key" and the assertion would fail.
+     */
+    @Test
+    fun onWebServerFlowComplete_consumerKeyOverride_reachesExchange() {
+        // Full-chain test: consumerKeyOverride must reach exchangeCode even when
+        // oAuthConfigOverride has a different consumerKey ("snap-config-key" vs "snap-key").
+        // Because effectiveConsumerKey is computed once and passed to both exchangeCode and
+        // onAuthFlowComplete, verifying exchangeCode is sufficient to prove both consumers use it.
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+
+        val capturedConsumerKey = slot<String>()
+        val capturedRedirectUri = slot<String>()
+        val snappedConfig = OAuthConfig(
+            "snap-config-key",  // different from consumerKeyOverride so the test proves override wins
+            "snap://cb",
+        )
+
+        try {
+            every {
+                com.salesforce.androidsdk.auth.OAuth2.exchangeCode(
+                    any(), any(), capture(capturedConsumerKey), any(), any(), capture(capturedRedirectUri), any(), any()
+                )
+            } throws RuntimeException("stop-after-capture")
+
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                loginServer = "https://snap.my.salesforce.com",
+                codeVerifierOverride = "snap-v",
+                oAuthConfigOverride = snappedConfig,  // consumerKey="snap-config-key", redirectUri="snap://cb"
+                pendingCredentialsIdOverride = "snap-cred-id",
+                pendingCredentialsIdOverrideSet = true,
+                consumerKeyOverride = "snap-key",   // must win over snappedConfig.consumerKey
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+
+        // consumerKeyOverride ("snap-key") must win over oAuthConfigOverride.consumerKey ("snap-config-key").
+        assertTrue("capturedConsumerKey was not set", capturedConsumerKey.isCaptured)
+        assertEquals("snap-key", capturedConsumerKey.captured)
+        assertEquals("snap://cb", capturedRedirectUri.captured)
+        assertNotEquals(
+            "consumerKeyOverride must win over oAuthConfig.consumerKey",
+            "snap-config-key",
+            capturedConsumerKey.captured,
+        )
+    }
+
+    /**
+     * Full-chain regression: snapshot values from URL generation time must reach BOTH
+     * [OAuth2.exchangeCode] and [LoginViewModel.onAuthFlowComplete] even after the ViewModel's
+     * live server/config/key fields have been mutated. If `onWebServerFlowComplete` re-read any
+     * live field instead of using the override params, changing it after URL generation would
+     * silently mismatch the token exchange server and the account-creation consumer key.
+     */
+    @Test
+    fun onWebServerFlowComplete_snapshotValues_reachBothExchangeAndAccountCreation() {
+        val snappedConfig = OAuthConfig("snap-config-key", "snap://cb")
+        val originalServer = "https://snap.my.salesforce.com"
+        val originalVerifier = "snap-verifier"
+        val originalConsumerKey = "snap-consumer-key"
+
+        // Intercept both OAuth2.exchangeCode and the top-level onAuthFlowComplete so we can
+        // verify the same snapshot values reach both token exchange and account creation.
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        mockkStatic("com.salesforce.androidsdk.auth.AuthenticationUtilitiesKt")
+
+        val capturedExchangeServer = slot<java.net.URI>()
+        val capturedExchangeConsumerKey = slot<String>()
+        val capturedExchangeRedirectUri = slot<String>()
+        val capturedAFCConsumerKey = slot<String>()
+        val capturedAFCLoginServer = slot<String>()
+
+        try {
+            every {
+                com.salesforce.androidsdk.auth.OAuth2.exchangeCode(
+                    any(),
+                    capture(capturedExchangeServer),
+                    capture(capturedExchangeConsumerKey),
+                    any(),
+                    any(),
+                    capture(capturedExchangeRedirectUri),
+                    any(),
+                    any(),
+                )
+            } returns mockk<com.salesforce.androidsdk.auth.OAuth2.TokenEndpointResponse>(relaxed = true)
+
+            // Intercept the account-creation step without running the real AccountManager chain.
+            coEvery {
+                com.salesforce.androidsdk.auth.onAuthFlowComplete(
+                    tokenResponse = any(),
+                    loginServer = capture(capturedAFCLoginServer),
+                    consumerKey = capture(capturedAFCConsumerKey),
+                    redirectUri = any(),
+                    onAuthFlowError = any(),
+                    onAuthFlowSuccess = any(),
+                    buildAccountName = any(),
+                    nativeLogin = any(),
+                    tokenMigration = any(),
+                    credentialsIdentifier = any(),
+                    context = any(),
+                    userAccountManager = any(),
+                    blockIntegrationUser = any(),
+                    runtimeConfig = any(),
+                    updateLoggingPrefs = any(),
+                    fetchUserIdentity = any(),
+                    fetchUserIdentityResult = any(),
+                    startMainActivity = any(),
+                    setAdministratorPreferences = any(),
+                    addAccount = any(),
+                    persistScreenLockFeature = any(),
+                    handleScreenLockPolicy = any(),
+                    handleBiometricAuthPolicy = any(),
+                    handleDuplicateUserAccount = any(),
+                    onAuthFlowFinished = any(),
+                )
+            } just Runs
+
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                loginServer = originalServer,
+                codeVerifierOverride = originalVerifier,
+                oAuthConfigOverride = snappedConfig,
+                pendingCredentialsIdOverride = null,
+                pendingCredentialsIdOverrideSet = true,
+                consumerKeyOverride = originalConsumerKey,
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+            unmockkStatic("com.salesforce.androidsdk.auth.AuthenticationUtilitiesKt")
+        }
+
+        // --- token exchange ---
+        assertTrue("exchange server captured", capturedExchangeServer.isCaptured)
+        assertEquals(originalServer, capturedExchangeServer.captured.toString())
+        assertTrue("exchange consumerKey captured", capturedExchangeConsumerKey.isCaptured)
+        assertEquals(originalConsumerKey, capturedExchangeConsumerKey.captured)
+        assertEquals("snap://cb", capturedExchangeRedirectUri.captured)
+
+        // --- account creation (onAuthFlowComplete) ---
+        assertTrue("onAuthFlowComplete loginServer captured", capturedAFCLoginServer.isCaptured)
+        assertEquals("snapshot loginServer must reach account creation", originalServer, capturedAFCLoginServer.captured)
+        assertTrue("onAuthFlowComplete consumerKey captured", capturedAFCConsumerKey.isCaptured)
+        assertEquals("snapshot consumerKey must reach account creation", originalConsumerKey, capturedAFCConsumerKey.captured)
     }
 
     // endregion

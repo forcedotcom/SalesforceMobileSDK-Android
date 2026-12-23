@@ -81,6 +81,7 @@ import io.mockk.verify
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -154,22 +155,17 @@ class LoginActivityTest {
     }
 
     @Test
-    fun loginActivityCustomTabLauncher_withSingleServerCustomTabActivity_setsAboutBlank() {
-        val loginUrl = mockk<MediatorLiveData<String>>()
-        every { loginUrl.value = any() } just Runs
-        val viewModel = mockk<LoginViewModel>(relaxed = true)
-        every { viewModel.loginUrl } returns loginUrl
-        every { viewModel.singleServerCustomTabActivity } returns true
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every { activity.viewModel } returns viewModel
-        every { activity.resolvePendingCustomTabCancellation() } answers { callOriginal() }
-
-        val customTabActivityResult = activity.CustomTabActivityResult(activity)
-
-        customTabActivityResult.onActivityResult(ActivityResult(RESULT_CANCELED, Intent()))
-        activity.resolvePendingCustomTabCancellation()
-
-        verify(exactly = 1) { loginUrl.value = ABOUT_BLANK }
+    fun loginActivityCustomTabLauncher_withSingleServerCustomTabActivity_delegatesToManager() {
+        // Verifies delegation wiring: RESULT_CANCELED calls manager.handleActivityResult.
+        val manager = mockk<com.salesforce.androidsdk.auth.BrowserAuthenticationManager>(relaxed = true)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val activity = object : LoginActivity() {}
+            LoginActivity::class.java.getDeclaredField("browserAuthManager")
+                .apply { isAccessible = true }.set(activity, manager)
+            activity.CustomTabActivityResult(activity)
+                .onActivityResult(ActivityResult(RESULT_CANCELED, Intent()))
+        }
+        verify(exactly = 1) { manager.handleActivityResult(RESULT_CANCELED) }
     }
 
     private fun invokeDoTokenRefresh(activity: LoginActivity) =
@@ -194,70 +190,33 @@ class LoginActivityTest {
             .set(activity, value)
 
     @Test
-    fun loginActivityCustomTabLauncher_withoutSingleServerCustomTabActivity_clearsWebView() {
-        val viewModel = mockk<LoginViewModel>(relaxed = true)
-        every { viewModel.singleServerCustomTabActivity } returns false
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every { activity.viewModel } returns viewModel
-        every { activity.resolvePendingCustomTabCancellation() } answers { callOriginal() }
-
-        val customTabActivityResult = activity.CustomTabActivityResult(activity)
-
-        customTabActivityResult.onActivityResult(ActivityResult(RESULT_CANCELED, Intent()))
-        activity.resolvePendingCustomTabCancellation()
-
-        verify(exactly = 1) { activity.clearWebView(any()) }
-    }
-
-    @Test
-    fun loginActivityCustomTabLauncher_withoutSingleServerCustomTabActivity_clearsWebViewWithoutShowingServerPicker() {
-        val viewModel = mockk<LoginViewModel>(relaxed = true)
-        every { viewModel.singleServerCustomTabActivity } returns false
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every { activity.viewModel } returns viewModel
-        every { activity.sharedBrowserSession } returns true
-        every { activity.resolvePendingCustomTabCancellation() } answers { callOriginal() }
-
-        val customTabActivityResult = activity.CustomTabActivityResult(activity)
-
-        customTabActivityResult.onActivityResult(ActivityResult(RESULT_CANCELED, Intent()))
-        activity.resolvePendingCustomTabCancellation()
-
-        verify(exactly = 1) { activity.clearWebView(any()) }
-    }
-
-    @Test
-    fun loginActivityCustomTabLauncher_unexpectedResult_justRuns() {
-        val viewModel = mockk<LoginViewModel>(relaxed = true)
-        every { viewModel.singleServerCustomTabActivity } returns false
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every { activity.viewModel } returns viewModel
-
-        val customTabActivityResult = activity.CustomTabActivityResult(activity)
-
-        customTabActivityResult.onActivityResult(ActivityResult(RESULT_OK, Intent()))
-
-        verify(exactly = 0) { activity.clearWebView(any()) }
+    fun loginActivityCustomTabLauncher_unexpectedResult_doesNotDelegateToManager() {
+        // RESULT_OK (and other non-CANCELED codes) must NOT be forwarded to the manager.
+        val manager = mockk<com.salesforce.androidsdk.auth.BrowserAuthenticationManager>(relaxed = true)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val activity = object : LoginActivity() {}
+            LoginActivity::class.java.getDeclaredField("browserAuthManager")
+                .apply { isAccessible = true }.set(activity, manager)
+            activity.CustomTabActivityResult(activity)
+                .onActivityResult(ActivityResult(RESULT_OK, Intent()))
+        }
+        verify(exactly = 0) { manager.handleActivityResult(any()) }
     }
 
     // region Login for Admin
 
     @Test
-    fun adminLoginCustomTabLauncher_onCancel_doesNothing() {
-        val loginUrl = mockk<MediatorLiveData<String>>(relaxed = true)
-        val viewModel = mockk<LoginViewModel>(relaxed = true)
-        every { viewModel.loginUrl } returns loginUrl
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every { activity.viewModel } returns viewModel
-
-        val adminResult = LoginActivity.AdminCustomTabActivityResult()
-        adminResult.onActivityResult(ActivityResult(RESULT_CANCELED, Intent()))
-
-        // Contrast with CustomTabActivityResult which calls these on cancel; the admin
-        // launcher must preserve the existing WebView login page.
-        verify(exactly = 0) { activity.clearWebView(any()) }
-        verify(exactly = 0) { loginUrl.value = any() }
-        verify(exactly = 0) { activity.finish() }
+    fun adminLoginCustomTabLauncher_onCancel_delegatesToManagerAsNoOp() {
+        // Admin cancel delegates to manager.handleActivityResult(isAdmin=true), which is a no-op.
+        val manager = mockk<com.salesforce.androidsdk.auth.BrowserAuthenticationManager>(relaxed = true)
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val activity = object : LoginActivity() {}
+            LoginActivity::class.java.getDeclaredField("browserAuthManager")
+                .apply { isAccessible = true }.set(activity, manager)
+            activity.AdminCustomTabActivityResult(activity)
+                .onActivityResult(ActivityResult(RESULT_CANCELED, Intent()))
+        }
+        verify(exactly = 1) { manager.handleActivityResult(RESULT_CANCELED, isAdmin = true) }
     }
 
     @Test
@@ -276,7 +235,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 0) { activity.loadLoginPageInCustomTab(any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     @Test
@@ -296,12 +255,8 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        // `loadLoginPageInCustomTab` is invoked with the URL from `browserCustomTabUrl.value`.
-        // Note: we can't verify the launcher argument via mockk here because Kotlin emits
-        // direct field access (GETFIELD) for same-class property reads, bypassing the mocked
-        // getter for `adminLoginCustomTabLauncher`. The admin-vs-regular launcher routing is
-        // enforced structurally by the 2-line body of `onLoginForAdminsClick`.
-        verify(exactly = 1) { activity.loadLoginPageInCustomTab(eq(testUrl), any()) }
+        // launchBrowserCustomTab is invoked as admin (isAdminLogin = true).
+        verify(exactly = 1) { activity.launchBrowserCustomTab(eq(testUrl), any(), eq(true), any()) }
     }
 
     /**
@@ -328,7 +283,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 1) { activity.loadLoginPageInCustomTab(eq(testUrl), any()) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(eq(testUrl), any(), eq(true), any()) }
     }
 
     /**
@@ -351,7 +306,7 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 0) { activity.loadLoginPageInCustomTab(any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     /**
@@ -376,133 +331,21 @@ class LoginActivityTest {
 
         activity.launchLoginForAdminsAction()
 
-        verify(exactly = 1) { activity.loadLoginPageInCustomTab(testUrl, any()) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(true), any()) }
         verify(exactly = 0) { activity.onBioAuthClick() }
-    }
-
-    // endregion
-
-    // region Ephemeral Custom Tabs
-
-    @Test
-    fun configureEphemeralBrowsing_whenEnabledAndSupported_setsIntentExtra() {
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every {
-            with(activity) {
-                any<CustomTabsIntent.Builder>().configureEphemeralBrowsing(any(), any(), any())
-            }
-        } answers { callOriginal() }
-        val builder = CustomTabsIntent.Builder()
-
-        with(activity) {
-            builder.configureEphemeralBrowsing(
-                enabled = true,
-                requestedBrowser = "com.example.browser",
-                isSupported = { _, _ -> true },
-            )
-        }
-
-        assertTrue(builder.build().isEphemeralBrowsingEnabled)
-    }
-
-    @Test
-    fun configureEphemeralBrowsing_whenDisabled_doesNotSetIntentExtra() {
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every {
-            with(activity) {
-                any<CustomTabsIntent.Builder>().configureEphemeralBrowsing(any(), any(), any())
-            }
-        } answers { callOriginal() }
-        val builder = CustomTabsIntent.Builder()
-
-        with(activity) {
-            builder.configureEphemeralBrowsing(
-                enabled = false,
-                requestedBrowser = "com.example.browser",
-                isSupported = { _, _ -> error("Capability must not be checked when disabled") },
-            )
-        }
-
-        assertFalse(builder.build().isEphemeralBrowsingEnabled)
-    }
-
-    @Test
-    fun configureEphemeralBrowsing_whenSupportIsNotAdvertised_warnsAndStillSetsIntentExtra() {
-        mockkStatic(SalesforceSDKLogger::class)
-        every { SalesforceSDKLogger.w(any(), any()) } just Runs
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every {
-            with(activity) {
-                any<CustomTabsIntent.Builder>().configureEphemeralBrowsing(any(), any(), any())
-            }
-        } answers { callOriginal() }
-        val builder = CustomTabsIntent.Builder()
-        val provider = "com.example.browser"
-
-        with(activity) {
-            builder.configureEphemeralBrowsing(
-                enabled = true,
-                requestedBrowser = provider,
-                isSupported = { _, _ -> false },
-            )
-        }
-
-        assertTrue(builder.build().isEphemeralBrowsingEnabled)
-        verify(exactly = 1) {
-            SalesforceSDKLogger.w(
-                any(),
-                match { it.contains(provider) && it.contains("does not advertise support") },
-            )
-        }
-    }
-
-    @Test
-    fun configureEphemeralBrowsing_withoutRequestedBrowser_checksDefaultProvider() {
-        mockkStatic(CustomTabsClient::class)
-        mockkStatic(SalesforceSDKLogger::class)
-        every { SalesforceSDKLogger.w(any(), any()) } just Runs
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every {
-            with(activity) {
-                any<CustomTabsIntent.Builder>().configureEphemeralBrowsing(any(), any(), any())
-            }
-        } answers { callOriginal() }
-        val builder = CustomTabsIntent.Builder()
-        val provider = "com.example.defaultbrowser"
-        every { CustomTabsClient.getPackageName(activity, null) } returns provider
-        var checkedProvider: String? = null
-
-        with(activity) {
-            builder.configureEphemeralBrowsing(
-                enabled = true,
-                requestedBrowser = null,
-                isSupported = { _, packageName ->
-                    checkedProvider = packageName
-                    false
-                },
-            )
-        }
-
-        assertEquals(provider, checkedProvider)
-        assertTrue(builder.build().isEphemeralBrowsingEnabled)
-        verify(exactly = 1) { CustomTabsClient.getPackageName(activity, null) }
-        verify(exactly = 1) {
-            SalesforceSDKLogger.w(
-                any(),
-                match { it.contains(provider) && it.contains("does not advertise support") },
-            )
-        }
     }
 
     // endregion
 
     // region Custom Tab toolbar color
 
+    // Ephemeral browsing, buildCustomTabAuthorizeUrl, and isCallbackSchemeRegistered tests
+    // are in BrowserAuthenticationManagerTest (methods moved to BrowserAuthenticationManager).
+
+    // region Custom Tab toolbar color
+
     @Test
     fun customTabToolbarColor_withoutTopBarColor_usesLoginBackgroundColor() {
-        // The toolbar color is the fixed login.salesforce.com background, NOT the WebView-sampled
-        // dynamicBackgroundColor (which is stale at Custom Tab launch time and caused the
-        // black/white inconsistency).
         assertEquals(
             LoginActivity.LOGIN_BACKGROUND_COLOR,
             LoginActivity.customTabToolbarColor(topBarColor = null),
@@ -515,106 +358,8 @@ class LoginActivityTest {
         assertEquals(appColor, LoginActivity.customTabToolbarColor(topBarColor = appColor))
     }
 
-    // endregion
 
-    // region buildCustomTabAuthorizeUrl
-
-    @Test
-    @Suppress("DEPRECATION")
-    fun buildCustomTabAuthorizeUrl_forRegularLogin_appendsSdkInfoAndOrgConfigTrigger() {
-        val loginUrl = "https://example.com/services/oauth2/authorize?client_id=abc"
-        val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
-        every { sdkManager.forceAdvancedAuthentication } returns false
-        every { sdkManager.getUserAgent("") } returns "SalesforceMobileSDK/test"
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every { activity.sharedBrowserSession } returns false
-        every {
-            activity.buildCustomTabAuthorizeUrl(any(), any(), any())
-        } answers { callOriginal() }
-
-        val result = activity.buildCustomTabAuthorizeUrl(loginUrl, false, sdkManager)
-
-        assertTrue("Should append sdkInfo",
-            result.contains("&sdkInfo=${Uri.encode("SalesforceMobileSDK/test")}"))
-        assertTrue("Should append org_config trigger (no admin/force flag)",
-            result.contains("&auth_trigger=$AUTH_TRIGGER_ORG_CONFIG"))
-        assertTrue("Should append prompt=login when not sharing browser session",
-            result.endsWith("&prompt=login"))
-    }
-
-    @Test
-    @Suppress("DEPRECATION")
-    fun buildCustomTabAuthorizeUrl_withForceAdvancedAuth_appendsForceAdvancedAuthTrigger() {
-        val loginUrl = "https://example.com/services/oauth2/authorize?client_id=abc"
-        val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
-        every { sdkManager.forceAdvancedAuthentication } returns true
-        every { sdkManager.getUserAgent("") } returns "SalesforceMobileSDK/test"
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every { activity.sharedBrowserSession } returns false
-        every {
-            activity.buildCustomTabAuthorizeUrl(any(), any(), any())
-        } answers { callOriginal() }
-
-        val result = activity.buildCustomTabAuthorizeUrl(loginUrl, false, sdkManager)
-
-        assertTrue("Should append force_advanced_auth trigger",
-            result.contains("&auth_trigger=$AUTH_TRIGGER_FORCE_ADVANCED_AUTH"))
-    }
-
-    @Test
-    @Suppress("DEPRECATION")
-    fun buildCustomTabAuthorizeUrl_forAdminLogin_appendsLoginForAdminTriggerEvenWithForceFlag() {
-        val loginUrl = "https://example.com/services/oauth2/authorize?client_id=abc"
-        val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
-        // Force flag is also set, but admin login should still take priority.
-        every { sdkManager.forceAdvancedAuthentication } returns true
-        every { sdkManager.getUserAgent("") } returns "SalesforceMobileSDK/test"
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every { activity.sharedBrowserSession } returns false
-        every {
-            activity.buildCustomTabAuthorizeUrl(any(), any(), any())
-        } answers { callOriginal() }
-
-        val result = activity.buildCustomTabAuthorizeUrl(loginUrl, true, sdkManager)
-
-        assertTrue("Admin login should take priority and append login_for_admin trigger",
-            result.contains("&auth_trigger=$AUTH_TRIGGER_LOGIN_FOR_ADMIN"))
-    }
-
-    @Test
-    @Suppress("DEPRECATION")
-    fun buildCustomTabAuthorizeUrl_promptLoginDependsOnlyOnSharedBrowserSession() {
-        val loginUrl = "https://example.com/services/oauth2/authorize?client_id=abc"
-        val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
-        every { sdkManager.forceAdvancedAuthentication } returns false
-        every { sdkManager.getUserAgent("") } returns "SalesforceMobileSDK/test"
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every {
-            activity.buildCustomTabAuthorizeUrl(any(), any(), any())
-        } answers { callOriginal() }
-
-        listOf(false, true).forEach { useEphemeralSession ->
-            every {
-                sdkManager.useEphemeralSessionForAdvancedAuth
-            } returns useEphemeralSession
-
-            every { activity.sharedBrowserSession } returns false
-            val isolatedResult = activity.buildCustomTabAuthorizeUrl(loginUrl, false, sdkManager)
-            assertTrue(
-                "prompt=login should be appended regardless of the ephemeral setting",
-                isolatedResult.contains("prompt=login"),
-            )
-
-            every { activity.sharedBrowserSession } returns true
-            val sharedResult = activity.buildCustomTabAuthorizeUrl(loginUrl, false, sdkManager)
-            assertFalse(
-                "prompt=login should be omitted regardless of the ephemeral setting",
-                sharedResult.contains("prompt=login"),
-            )
-        }
-    }
-
-    // endregion
+    // endregion (Custom Tab toolbar color)
 
     @Test
     fun testIsWelcomeDiscoveryUri() {
@@ -1239,6 +984,14 @@ class LoginActivityTest {
 
     // endregion
 
+    private fun emptyAttemptSnapshot() = LoginViewModel.LaunchAttemptSnapshot(
+        loginServerUrl = "",
+        oAuthConfig = com.salesforce.androidsdk.config.OAuthConfig("", ""),
+        codeVerifier = "",
+        pendingCredentialsId = null,
+        resolvedConsumerKey = "",
+    )
+
     // region handleBrowserCustomTabReady / onBiometricPromptDismissedWithoutSuccess
     // (one-shot suppression of the lock-time Custom Tab launch race)
     //
@@ -1258,11 +1011,11 @@ class LoginActivityTest {
         val testUrl = "https://example.com/services/oauth2/authorize"
         val activity = mockk<LoginActivity>(relaxed = true)
         setSuppressInitialCustomTabLaunch(activity, true)
-        every { activity.handleBrowserCustomTabReady(any()) } answers { callOriginal() }
+        every { activity.handleBrowserCustomTabReady(any(), any()) } answers { callOriginal() }
 
-        activity.handleBrowserCustomTabReady(testUrl)
+        activity.handleBrowserCustomTabReady(testUrl, emptyAttemptSnapshot())
 
-        verify(exactly = 0) { activity.loadLoginPageInCustomTab(any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     /**
@@ -1274,11 +1027,11 @@ class LoginActivityTest {
         val testUrl = "https://example.com/services/oauth2/authorize"
         val activity = mockk<LoginActivity>(relaxed = true)
         setSuppressInitialCustomTabLaunch(activity, false)
-        every { activity.handleBrowserCustomTabReady(any()) } answers { callOriginal() }
+        every { activity.handleBrowserCustomTabReady(any(), any()) } answers { callOriginal() }
 
-        activity.handleBrowserCustomTabReady(testUrl)
+        activity.handleBrowserCustomTabReady(testUrl, emptyAttemptSnapshot())
 
-        verify(exactly = 1) { activity.loadLoginPageInCustomTab(testUrl, any()) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any()) }
     }
 
     /**
@@ -1294,7 +1047,7 @@ class LoginActivityTest {
 
         activity.onBiometricPromptDismissedWithoutSuccess()
 
-        verify(exactly = 0) { activity.loadLoginPageInCustomTab(any(), any()) }
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     /**
@@ -1312,7 +1065,7 @@ class LoginActivityTest {
 
         activity.onBiometricPromptDismissedWithoutSuccess()
 
-        verify(exactly = 1) { activity.loadLoginPageInCustomTab(testUrl, any()) }
+        verify(exactly = 1) { activity.launchBrowserCustomTab(testUrl, any(), eq(false), any()) }
     }
 
     // endregion
@@ -1384,47 +1137,173 @@ class LoginActivityTest {
 
     // endregion
 
-    // region isCallbackSchemeRegistered
+    // region Biometric deferral — attempt context captured at URL-generation time (finding 3)
 
+    /**
+     * Regression guard: the biometric deferral path stores [suppressedCustomTabUrl] but
+     * previously read the attempt context (oAuthConfig, codeVerifier, server, DPoP ID) from
+     * the ViewModel at launch time, which may be AFTER a concurrent server selection change.
+     * [handleBrowserCustomTabReady] must snapshot the ViewModel NOW and pass those values
+     * to [launchBrowserCustomTab] when the prompt is eventually dismissed.
+     */
     @Test
-    fun test_givenRegisteredScheme_whenIsCallbackSchemeRegistered_thenReturnsTrue() {
-        val pm = mockk<PackageManager>()
-        @Suppress("DEPRECATION")
-        every { pm.queryIntentActivities(any(), any<Int>()) } returns listOf(mockk())
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every { activity.packageManager } returns pm
-        every { activity.isCallbackSchemeRegistered(any()) } answers { callOriginal() }
+    fun handleBrowserCustomTabReady_suppressed_capturesAttemptContextAtDeferralTime() {
+        val configA = com.salesforce.androidsdk.config.OAuthConfig("keyA", "testsfdc://callback")
+        val verifierA = "verifierA"
+        val serverA = "https://serverA.salesforce.com"
+        val credIdA = "credA"
 
-        assertTrue(activity.isCallbackSchemeRegistered("testsfdc://success/done"))
+        val snapshot = LoginViewModel.LaunchAttemptSnapshot(
+            loginServerUrl = serverA,
+            oAuthConfig = configA,
+            codeVerifier = verifierA,
+            pendingCredentialsId = credIdA,
+            resolvedConsumerKey = "keyA",
+        )
+
+        // handleBrowserCustomTabReady now takes a snapshot directly — no ViewModel reads needed.
+        val activity = mockk<LoginActivity>(relaxed = true)
+        setSuppressInitialCustomTabLaunch(activity, true)
+        every { activity.handleBrowserCustomTabReady(any(), any()) } answers { callOriginal() }
+
+        activity.handleBrowserCustomTabReady("https://serverA.salesforce.com/authorize", snapshot)
+
+        // Verify the snapshot was stored verbatim — no ViewModel re-read, no field-by-field copy.
+        val stored = LoginActivity::class.java
+            .getDeclaredField("suppressedAttemptContext")
+            .apply { isAccessible = true }
+            .get(activity) as? LoginViewModel.LaunchAttemptSnapshot
+        assertEquals("suppressedAttemptContext should equal the passed snapshot", snapshot, stored)
+        // launchBrowserCustomTab must NOT have been called yet.
+        verify(exactly = 0) { activity.launchBrowserCustomTab(any(), any(), any(), any()) }
     }
 
     @Test
-    fun test_givenUnregisteredScheme_whenIsCallbackSchemeRegistered_thenReturnsFalse() {
-        val pm = mockk<PackageManager>()
-        @Suppress("DEPRECATION")
-        every { pm.queryIntentActivities(any(), any<Int>()) } returns emptyList()
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every { activity.packageManager } returns pm
-        every { activity.isCallbackSchemeRegistered(any()) } answers { callOriginal() }
+    fun onBiometricPromptDismissedWithoutSuccess_launchesWithDeferredContext() {
+        val configA = com.salesforce.androidsdk.config.OAuthConfig("keyA", "testsfdc://callback")
+        val verifierA = "verifierA"
+        val serverA = "https://serverA.salesforce.com"
+        val credIdA = "credA"
+        val testUrl = "https://serverA.salesforce.com/authorize"
 
-        assertFalse(activity.isCallbackSchemeRegistered("unregistered://callback/path"))
+        val activity = mockk<LoginActivity>(relaxed = true)
+        // Pre-arm the deferred state as if handleBrowserCustomTabReady captured server A context.
+        setSuppressedCustomTabUrl(activity, testUrl)
+        val deferredCtx = LoginViewModel.LaunchAttemptSnapshot(
+            loginServerUrl = serverA,
+            oAuthConfig = configA,
+            codeVerifier = verifierA,
+            pendingCredentialsId = credIdA,
+            resolvedConsumerKey = "cb-key",
+        )
+        LoginActivity::class.java.getDeclaredField("suppressedAttemptContext")
+            .apply { isAccessible = true }
+            .set(activity, deferredCtx)
+        every { activity.onBiometricPromptDismissedWithoutSuccess() } answers { callOriginal() }
+
+        activity.onBiometricPromptDismissedWithoutSuccess()
+
+        // launchBrowserCustomTab must be called with the deferred snapshot, not a live ViewModel read.
+        // resolvedConsumerKey "cb-key" must be in the deferredContext, not read fresh from the ViewModel.
+        verify(exactly = 1) {
+            activity.launchBrowserCustomTab(
+                url = testUrl,
+                launcher = any(),
+                isAdminLogin = eq(false),
+                deferredContext = eq(deferredCtx),
+            )
+        }
     }
 
-    @Test
-    fun test_givenMixedCaseScheme_whenIsCallbackSchemeRegistered_thenProbesWithLowercaseScheme() {
-        val pm = mockk<PackageManager>()
-        val probeIntent = slot<Intent>()
-        @Suppress("DEPRECATION")
-        every { pm.queryIntentActivities(capture(probeIntent), any<Int>()) } returns listOf(mockk())
-        val activity = mockk<LoginActivity>(relaxed = true)
-        every { activity.packageManager } returns pm
-        every { activity.isCallbackSchemeRegistered(any()) } answers { callOriginal() }
+    // endregion
 
-        assertTrue(activity.isCallbackSchemeRegistered("MixedCaseScheme://Success/Done"))
-        assertEquals("mixedcasescheme", probeIntent.captured.data?.scheme)
-        // Only the scheme is normalized.
-        assertEquals("Success", probeIntent.captured.data?.host)
-        assertEquals("/Done", probeIntent.captured.data?.path)
+    // isCallbackSchemeRegistered tests moved to BrowserAuthenticationManagerTest
+
+    // region onCompleted — consumerKeyOverride delegation
+
+    /**
+     * Verifies that [LoginActivity.buildBrowserOnCompleted] forwards
+     * [com.salesforce.androidsdk.auth.BrowserAttemptContext.resolvedConsumerKey] as
+     * `consumerKeyOverride` when it calls [LoginViewModel.onWebServerFlowComplete], ensuring the
+     * launch-time consumer key (which may differ from the live `clientId` override) reaches both
+     * token exchange and account creation.
+     */
+    @Test
+    fun loginActivity_onCompleted_passesAttemptContextDirectlyToExchange() {
+        val snappedConfig = com.salesforce.androidsdk.config.OAuthConfig(
+            "snap-config-key",  // intentionally different from consumerKeyOverride so the test
+                               // proves the override wins, not the config fallback
+            "snap://cb",
+        )
+        val mockVm = mockk<LoginViewModel>(relaxed = true)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val activity = object : LoginActivity() {
+                override val viewModel = mockVm
+            }
+            val attempt = com.salesforce.androidsdk.auth.BrowserAttemptContext(
+                oAuthConfig = snappedConfig,
+                codeVerifier = "snap",
+                isAdminLogin = false,
+                loginServerUrl = "https://acme.my.salesforce.com",
+                pendingCredentialsId = "cred-id-123",
+                resolvedConsumerKey = "snap-key",
+            )
+            // Fire the production buildBrowserOnCompleted callback (success path)
+            activity.browserAuthManager.onCompleted?.invoke("AUTH_CODE", null, null, attempt)
+        }
+
+        // Assert the callback forwards all override params including consumerKeyOverride.
+        verify {
+            mockVm.onWebServerFlowComplete(
+                any(),
+                any(), any(),
+                loginServer = eq("https://acme.my.salesforce.com"),
+                codeVerifierOverride = eq("snap"),
+                oAuthConfigOverride = eq(snappedConfig),
+                pendingCredentialsIdOverride = eq("cred-id-123"),
+                pendingCredentialsIdOverrideSet = eq(true),
+                consumerKeyOverride = eq("snap-key"),
+                onAuthFlowFinished = any(),
+            )
+        }
+    }
+
+    /**
+     * Regression guard: [handleBrowserCustomTabReady] must forward the [LoginViewModel.LaunchAttemptSnapshot]
+     * it receives verbatim to [launchBrowserCustomTab] as [deferredContext]. The snapshot carries
+     * every input that was used to build the authorization URL — including the consumer key captured
+     * at URL-build time — so no live ViewModel field is re-read between URL generation and launch.
+     */
+    @Test
+    fun handleBrowserCustomTabReady_passesSnapshotFromGenerationNotFromViewModel() {
+        val testUrl = "https://example.com/services/oauth2/authorize"
+        val config = com.salesforce.androidsdk.config.OAuthConfig("consumer-key-at-url-build-time", "testsfdc://cb")
+
+        val snapshot = LoginViewModel.LaunchAttemptSnapshot(
+            loginServerUrl = "https://example.com",
+            oAuthConfig = config,
+            codeVerifier = "verifier-at-url-build-time",
+            pendingCredentialsId = null,
+            resolvedConsumerKey = "consumer-key-at-url-build-time",
+        )
+
+        val activity = mockk<LoginActivity>(relaxed = true)
+        setSuppressInitialCustomTabLaunch(activity, false)
+        every { activity.handleBrowserCustomTabReady(any(), any()) } answers { callOriginal() }
+
+        activity.handleBrowserCustomTabReady(testUrl, snapshot)
+
+        // launchBrowserCustomTab must receive the snapshot verbatim as deferredContext —
+        // the Activity must not re-read any ViewModel field or drop the snapshot.
+        verify(exactly = 1) {
+            activity.launchBrowserCustomTab(
+                url = testUrl,
+                launcher = any(),
+                isAdminLogin = eq(false),
+                deferredContext = eq(snapshot),
+            )
+        }
     }
 
     // endregion

@@ -76,7 +76,9 @@ internal class RestExplorerApp : Application() {
          * Replace 'com.salesforce.samples.salesforceandroididptemplateapp' with the package name of
          * the IDP app meant to be used.
          */
-        getInstance().setIDPAppPackageName("com.salesforce.samples.salesforceandroididptemplateapp")
+//        getInstance().setIDPAppPackageName("com.salesforce.samples.salesforceandroididptemplateapp")
+        getInstance().useDPoP = false
+        getInstance().forceAdvancedAuthentication = false
 
         setLogReceiverFactory(object : SalesforceLogReceiverFactory {
             override fun create(componentName: String): SalesforceLogReceiver = logReceiversByComponentName[componentName] ?: object : SalesforceLogReceiver {
