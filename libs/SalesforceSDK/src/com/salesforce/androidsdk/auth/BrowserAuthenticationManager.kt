@@ -163,14 +163,17 @@ internal class BrowserAuthenticationManager(private val context: Context) {
 
     // region Attempt context (snapshot at launch; persisted across Activity recreation)
 
-    // Attempt context — accessed from production code (LoginActivity.onNewIntent) so
-    // @VisibleForTesting is intentionally omitted; `internal` provides test accessibility.
-    internal var attemptOAuthConfig: OAuthConfig? = null
-    @VisibleForTesting internal var attemptCodeVerifier: String? = null
-    @VisibleForTesting internal var attemptIsAdminLogin: Boolean = false
-    @VisibleForTesting internal var attemptLoginServerUrl: String = ""
-    @VisibleForTesting internal var attemptPendingCredentialsId: String? = null
-    @VisibleForTesting internal var attemptResolvedConsumerKey: String = ""
+    /**
+     * Single immutable snapshot of the attempt that is in progress. Written atomically
+     * at the end of a successful [launch] call so that a concurrent [launch] (e.g. the user
+     * picks a different server while a tab is open) cannot partially overwrite the previous
+     * attempt's context. [handleRedirectIntent] reads this reference once; it always sees
+     * either the complete old context or the complete new one, never a mix.
+     *
+     * Accessed from production code ([LoginActivity.onNewIntent]) so @VisibleForTesting is
+     * intentionally omitted; `internal` provides test accessibility.
+     */
+    internal var pendingAttemptContext: BrowserAttemptContext? = null
 
     // endregion
 
@@ -266,14 +269,18 @@ internal class BrowserAuthenticationManager(private val context: Context) {
             return
         }
 
-        // Scheme check passed — now commit to this attempt. All state mutations happen here
-        // so a validation failure above leaves a live in-flight attempt's context intact.
-        attemptOAuthConfig = oAuthConfig
-        attemptCodeVerifier = codeVerifier
-        attemptIsAdminLogin = isAdminLogin
-        attemptLoginServerUrl = loginServerUrl
-        attemptPendingCredentialsId = pendingCredentialsId
-        attemptResolvedConsumerKey = resolvedConsumerKey
+        // Scheme check passed — now commit to this attempt. The entire context is written as
+        // a single reference so a concurrent launch() cannot partially overwrite it: a racing
+        // handleRedirectIntent always sees either the complete old context or the complete new
+        // one, never an interleaved mix of fields from both attempts.
+        pendingAttemptContext = BrowserAttemptContext(
+            oAuthConfig = oAuthConfig,
+            codeVerifier = codeVerifier,
+            isAdminLogin = isAdminLogin,
+            loginServerUrl = loginServerUrl,
+            pendingCredentialsId = pendingCredentialsId,
+            resolvedConsumerKey = resolvedConsumerKey,
+        )
         // Mark browser-based; clear admin flag for non-admin so a previous admin completion
         // does not bleed into this one.
         isCompletedViaBrowserTab = true
@@ -345,10 +352,12 @@ internal class BrowserAuthenticationManager(private val context: Context) {
      */
     fun handleRedirectIntent(intent: Intent): Boolean {
         val data = intent.data ?: return false
-        val config = attemptOAuthConfig ?: return false
+        // Snap the reference once so both the URI check and the callback use the same
+        // attempt context even if a concurrent launch() fires between the two reads.
+        val attempt = pendingAttemptContext ?: return false
 
         val formattedUrl = data.toString().replace("///", "/").lowercase()
-        val callbackUrl = config.redirectUri.replace("///", "/").lowercase()
+        val callbackUrl = attempt.oAuthConfig.redirectUri.replace("///", "/").lowercase()
         if (!formattedUrl.startsWith(callbackUrl)) return false
 
         resultHandled = true
@@ -356,7 +365,6 @@ internal class BrowserAuthenticationManager(private val context: Context) {
 
         val params = UriFragmentParser.parse(data)
         val error = params["error"]
-        val attempt = BrowserAttemptContext(config, attemptCodeVerifier ?: "", attemptIsAdminLogin, attemptLoginServerUrl, attemptPendingCredentialsId, attemptResolvedConsumerKey)
         onCompleted?.invoke(params["code"], error, params["error_description"], attempt)
         return true
     }
@@ -383,14 +391,17 @@ internal class BrowserAuthenticationManager(private val context: Context) {
     fun saveState(outState: Bundle) {
         outState.putBoolean(KEY_RESULT_HANDLED, resultHandled)
         outState.putBoolean(KEY_PENDING_CANCELLATION, pendingCancellation)
-        outState.putBoolean(KEY_IS_ADMIN_LOGIN, attemptIsAdminLogin)
         outState.putBoolean(KEY_COMPLETED_VIA_BROWSER_TAB, isCompletedViaBrowserTab)
         outState.putBoolean(KEY_COMPLETED_VIA_ADMIN_TAB, isCompletedViaAdminTab)
-        outState.putString(KEY_CODE_VERIFIER, attemptCodeVerifier)
-        outState.putParcelable(KEY_OAUTH_CONFIG, attemptOAuthConfig)
-        outState.putString(KEY_LOGIN_SERVER_URL, attemptLoginServerUrl)
-        outState.putString(KEY_PENDING_CREDENTIALS_ID, attemptPendingCredentialsId)
-        outState.putString(KEY_RESOLVED_CONSUMER_KEY, attemptResolvedConsumerKey)
+        // Persist the full attempt context so Activity recreation can complete an in-flight attempt.
+        pendingAttemptContext?.let { ctx ->
+            outState.putBoolean(KEY_IS_ADMIN_LOGIN, ctx.isAdminLogin)
+            outState.putString(KEY_CODE_VERIFIER, ctx.codeVerifier)
+            outState.putParcelable(KEY_OAUTH_CONFIG, ctx.oAuthConfig)
+            outState.putString(KEY_LOGIN_SERVER_URL, ctx.loginServerUrl)
+            outState.putString(KEY_PENDING_CREDENTIALS_ID, ctx.pendingCredentialsId)
+            outState.putString(KEY_RESOLVED_CONSUMER_KEY, ctx.resolvedConsumerKey)
+        }
     }
 
     /**
@@ -402,18 +413,23 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         if (savedState == null) return
         resultHandled = savedState.getBoolean(KEY_RESULT_HANDLED, false)
         pendingCancellation = savedState.getBoolean(KEY_PENDING_CANCELLATION, false)
-        attemptIsAdminLogin = savedState.getBoolean(KEY_IS_ADMIN_LOGIN, false)
         isCompletedViaBrowserTab = savedState.getBoolean(KEY_COMPLETED_VIA_BROWSER_TAB, false)
         isCompletedViaAdminTab = savedState.getBoolean(KEY_COMPLETED_VIA_ADMIN_TAB, false)
-        attemptCodeVerifier = savedState.getString(KEY_CODE_VERIFIER)
+        // Restore the full attempt context as a single immutable object (same as launch() sets it).
         @Suppress("DEPRECATION") // getParcelable(key, Class) requires API 33; min is 31.
-        attemptOAuthConfig = savedState.getParcelable(KEY_OAUTH_CONFIG)
-        attemptLoginServerUrl = savedState.getString(KEY_LOGIN_SERVER_URL, "")
-        attemptPendingCredentialsId = savedState.getString(KEY_PENDING_CREDENTIALS_ID)
-        // Fall back to the config's own consumerKey when the bundle lacks the resolved key
-        // (older save format or first restore after key was added).
-        attemptResolvedConsumerKey = savedState.getString(KEY_RESOLVED_CONSUMER_KEY, "")
-            .ifEmpty { attemptOAuthConfig?.consumerKey ?: "" }
+        val restoredConfig: OAuthConfig? = savedState.getParcelable(KEY_OAUTH_CONFIG)
+        if (restoredConfig != null) {
+            val restoredConsumerKey = savedState.getString(KEY_RESOLVED_CONSUMER_KEY, "")
+                .ifEmpty { restoredConfig.consumerKey }  // back-compat: older bundles lacked this key
+            pendingAttemptContext = BrowserAttemptContext(
+                oAuthConfig = restoredConfig,
+                codeVerifier = savedState.getString(KEY_CODE_VERIFIER) ?: "",
+                isAdminLogin = savedState.getBoolean(KEY_IS_ADMIN_LOGIN, false),
+                loginServerUrl = savedState.getString(KEY_LOGIN_SERVER_URL, ""),
+                pendingCredentialsId = savedState.getString(KEY_PENDING_CREDENTIALS_ID),
+                resolvedConsumerKey = restoredConsumerKey,
+            )
+        }
     }
 
     // endregion

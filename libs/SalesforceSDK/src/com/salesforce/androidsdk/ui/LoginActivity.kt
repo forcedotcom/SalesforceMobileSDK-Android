@@ -459,11 +459,11 @@ open class LoginActivity : FragmentActivity() {
         if (isCustomTabAuthFinishedCallback(intent) && intent.data?.let { (isQrCodeLoginUrlIntent(intent) || isSalesforceWelcomeDiscoveryMobileUrl(it)) } != true) {
             // Prefer the manager's redirect handler (uses snapshotted attempt context including
             // codeVerifier). Fall back to completeAdvAuthFlow ONLY when there is no active attempt
-            // context (attemptOAuthConfig == null), e.g. Activity recreated without a new browser
+            // context (pendingAttemptContext == null), e.g. Activity recreated without a new browser
             // launch, or test-driven delivery. When the manager rejects due to URI mismatch
             // (attempt is active but URI doesn't match), do NOT fall back — the redirect is not
             // for this attempt and must be ignored.
-            if (!browserAuthManager.handleRedirectIntent(intent) && browserAuthManager.attemptOAuthConfig == null) {
+            if (!browserAuthManager.handleRedirectIntent(intent) && browserAuthManager.pendingAttemptContext == null) {
                 completeAdvAuthFlow(intent)
             }
             return

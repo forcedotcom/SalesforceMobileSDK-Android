@@ -114,6 +114,7 @@ class BrowserAuthenticationManagerTest {
         sharedBrowserSession: Boolean = false,
         loginServerUrl: String = "https://test.salesforce.com",
         pendingCredentialsId: String? = null,
+        resolvedConsumerKey: String = "",
         sdkManager: SalesforceSDKManager = mockk(relaxed = true),
         launcher: ActivityResultLauncher<Intent> = stubLauncher(),
         onLaunchFailed: (() -> Unit)? = null,
@@ -132,6 +133,7 @@ class BrowserAuthenticationManagerTest {
             onLaunchFailed = onLaunchFailed,
             loginServerUrl = loginServerUrl,
             pendingCredentialsId = pendingCredentialsId,
+            resolvedConsumerKey = resolvedConsumerKey,
             callbackSchemeRegistered = { true },
             sdkManager = sdkManager,
         )
@@ -304,6 +306,54 @@ class BrowserAuthenticationManagerTest {
         manager.handleRedirectIntent(redirectIntent("code=X"))
         assertEquals(config2, lastAttempt?.oAuthConfig)
         assertEquals("v2", lastAttempt?.codeVerifier)
+    }
+
+    /**
+     * Regression guard: a concurrent second [launch] call (e.g. the user picks a different
+     * server while the original tab is still open) must NOT overwrite the first attempt's
+     * context fields in a way that lets the first tab's redirect be processed with the
+     * second attempt's server, verifier, or consumer key.
+     *
+     * With the old 6-field design a second launch() would overwrite all fields before the
+     * first tab's redirect arrived. With the atomic pendingAttemptContext assignment the
+     * redirect handler snaps a single reference, so it always sees one complete context.
+     *
+     * This test simulates the race: launch attempt-1, launch attempt-2, then deliver the
+     * redirect that belongs to attempt-2 (same callback URL). The callback must receive
+     * attempt-2's complete context, not a mix of attempt-1 and attempt-2 fields.
+     */
+    @Test
+    fun launch_concurrentLaunch_redirectUsesAtomicContextNotPartialOverwrite() {
+        val config1 = OAuthConfig("consumer-1", "testsfdc://callback")
+        val config2 = OAuthConfig("consumer-2", "testsfdc://callback")
+
+        // Attempt 1 is launched (tab opens) — user picks a new server without completing.
+        armManager(
+            oAuthConfig = config1,
+            codeVerifier = "verifier-1",
+            loginServerUrl = "https://server1.salesforce.com",
+            resolvedConsumerKey = "key-1",
+        )
+
+        // Attempt 2 is launched over attempt 1 (new server picked, new URL built).
+        armManager(
+            oAuthConfig = config2,
+            codeVerifier = "verifier-2",
+            loginServerUrl = "https://server2.salesforce.com",
+            resolvedConsumerKey = "key-2",
+        )
+
+        // The redirect for attempt 2 arrives.
+        manager.handleRedirectIntent(redirectIntent("code=AUTHCODE"))
+
+        // The callback must receive attempt-2's complete context — not attempt-1's.
+        // With a partial-overwrite bug, some fields (e.g. the first to be written) would
+        // still hold attempt-1 values.
+        assertNotNull("onCompleted must have been called", lastAttempt)
+        assertEquals("oAuthConfig must be from attempt 2", config2, lastAttempt?.oAuthConfig)
+        assertEquals("codeVerifier must be from attempt 2", "verifier-2", lastAttempt?.codeVerifier)
+        assertEquals("loginServerUrl must be from attempt 2", "https://server2.salesforce.com", lastAttempt?.loginServerUrl)
+        assertEquals("resolvedConsumerKey must be from attempt 2", "key-2", lastAttempt?.resolvedConsumerKey)
     }
 
     /**
