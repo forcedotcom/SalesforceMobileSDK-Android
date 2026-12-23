@@ -421,14 +421,20 @@ object SyncQueue {
         synchronized(store.database) {
             val entry = readEntry(store, entryId)
             if (entry == null || entry.optString(STATUS) != Status.PENDING.name) return false
-            inFlightCreates.getOrPut(store.database.path) { java.util.concurrent.ConcurrentHashMap.newKeySet() }
-                .add(inFlightKey(soupName, recordId))
+            val key = inFlightKey(soupName, recordId)
+            inFlightCreates.compute(store.database.path!!) { _, set ->
+                (set ?: java.util.concurrent.ConcurrentHashMap.newKeySet<String>()).also { it.add(key) }
+            }
             true
         }
 
-    /** Clears the mark of [markInFlight], whatever the outcome of the request */
+    /** Clears the mark of [markInFlight], whatever the outcome of the request (idempotent; drops the empty bucket of the store) */
     internal fun clearInFlight(store: SmartStore, soupName: String, recordId: String) {
-        inFlightCreates[store.database.path]?.remove(inFlightKey(soupName, recordId))
+        val key = inFlightKey(soupName, recordId)
+        inFlightCreates.computeIfPresent(store.database.path!!) { _, set ->
+            set.remove(key)
+            if (set.isEmpty()) null else set
+        }
     }
 
     // endregion

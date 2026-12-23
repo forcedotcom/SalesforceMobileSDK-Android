@@ -396,16 +396,20 @@ class QueueParentLinksTest {
         manager.createLocal(ACCOUNTS, account("local_1"))
         client.nextIds.add("001SERVER")
         var deletedEntries = -1
+        var flagged = false
         client.onRequest = {
             if (client.requests.size == 1) {
                 manager.deleteLocal(ACCOUNTS, "local_1")
+                // Before the answer: the row is flagged and the DELETE is queued
                 deletedEntries = entryList().count { it.getString(SyncQueue.KIND) == "DELETE" }
+                flagged = findRecord(ACCOUNTS, "local_1")?.optBoolean(SyncTarget.LOCALLY_DELETED) == true
             }
         }
 
         val sync = runQueueSync()
 
         assertEquals(1, deletedEntries)
+        assertTrue(flagged)
         assertEquals(SyncState.Status.DONE, sync.status)
         // The DELETE was queued after the run read the queue: it waits for the next run, remapped to the server id
         assertEquals(listOf("POST Account"), client.requestLines())
@@ -476,6 +480,46 @@ class QueueParentLinksTest {
         manager.createLocal(ACCOUNTS, account("local_1"))
         manager.deleteLocal(ACCOUNTS, "local_1")
         assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenCreateRemovedAfterReplayLoadedItBeforeMark_whenSyncUp_thenNothingSent() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        QueueSyncUpTask.beforeInFlightMark = { manager.deleteLocal(ACCOUNTS, "local_1") }
+        try {
+            val sync = runQueueSync()
+
+            assertEquals(SyncState.Status.DONE, sync.status)
+            assertEquals(0, client.requests.size)
+            assertEquals(0, queueEntries().length())
+            assertNull(findRecord(ACCOUNTS, "local_1"))
+        } finally {
+            QueueSyncUpTask.beforeInFlightMark = null
+        }
+    }
+
+    @Test
+    fun test_givenUpsertRejected_whenDeleteLocalDuringDestinationLookup_thenCascade() {
+        manager.createLocal(ACCOUNTS, account("local_p").put("ExtId__c", "ext-1"))
+        manager.createLocal(CONTACTS, contact("local_c"), LocalParent(ACCOUNTS, "local_p", "AccountId"))
+        manager.createLocal(ACCOUNTS, account("local_2"))
+        client.responder = { if (it.method == RestMethod.PATCH) Reply(400, REJECTED) else null }
+        var lookups = 0
+        var kinds: List<String> = emptyList()
+        client.onRequest = {
+            if (it.method == RestMethod.GET) {
+                if (lookups++ == 0) {
+                    manager.deleteLocal(ACCOUNTS, "local_p")
+                    kinds = entryList().map { e -> e.getString(SyncQueue.RECORD_ID) + ":" + e.getString(SyncQueue.KIND) }
+                }
+            }
+        }
+
+        runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertTrue("a destination lookup was expected", lookups > 0)
+        assertTrue(kinds.toString(), kinds.none { it.startsWith("local_p") || it.startsWith("local_c") })
+        assertNull(findRecord(CONTACTS, "local_c"))
     }
 
     @Test

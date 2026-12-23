@@ -570,7 +570,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         // create the record. False: the entry was discarded since it was read, nothing to send
         val rawRecordId = entry.optString(SyncQueue.RECORD_ID)
         val inFlight = kind == SyncQueue.Kind.CREATE && decision == CheckDecision.SEND
+        if (inFlight) beforeInFlightMark?.invoke()
         if (inFlight && !SyncQueue.markInFlight(store, entryId, soupName, rawRecordId)) return
+        // Cleared as soon as the outcome is persisted (before any follow-up lookup); the finally is the safety net
+        val release = { if (inFlight) SyncQueue.clearInFlight(store, soupName, rawRecordId) }
         try {
             // A record that was never sent cannot exist on the server: nothing to delete there
             val result = if (kind == SyncQueue.Kind.DELETE && SyncTarget.isLocalId(recordId)) {
@@ -595,7 +598,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                     if (kind == SyncQueue.Kind.UPDATE && result.isRecordGone) {
                         recordGone(target, entryId, entry, soupName, recordId, sobjectType, recordEntryId, result.error ?: "Unknown error")
                     } else {
-                        permanentError(target, entryId, entry, soupName, recordId, recordEntryId, result.error ?: "Unknown error")
+                        permanentError(target, entryId, entry, soupName, recordId, recordEntryId, result.error ?: "Unknown error", afterPersist = release)
                     }
                 Outcome.TRANSPORT_ERROR -> {
                     if (result.accepted) entry.put(SyncQueue.ACCEPTED_UNRESOLVED, true) // persisted by recordFailure
@@ -604,7 +607,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 }
             }
         } finally {
-            if (inFlight) SyncQueue.clearInFlight(store, soupName, rawRecordId)
+            release()
         }
     }
 
@@ -1074,7 +1077,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         recordEntryId: Long,
         error: String,
         sent: Boolean = true,
-        forcePark: Boolean = false
+        forcePark: Boolean = false,
+        afterPersist: () -> Unit = {}
     ) {
         MobileSyncLogger.w(TAG, "Queue entry $entryId failed: $error")
         if (isGone(entryId)) return
@@ -1087,6 +1091,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         // The run goes on: the dependants that need no request are parked in the same transaction; the upsert
         // CREATEs whose destination must be looked up are decided when the replay reaches them
         parkEntry(target, entryId, entry, soupName, recordId, recordEntryId, error)
+        afterPersist()
         // An upsert parked before its request (its local row is gone, for instance) may still land on the record that owns its
         // key once repaired: its destination is looked up too, so that later edits of that record wait behind it
         val lookupPossible = entry.optString(SyncQueue.KIND) == SyncQueue.Kind.CREATE.name &&
@@ -1341,6 +1346,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         internal var afterQueueRead: (() -> Unit)? = null
 
         /** Test seam: called with (soup, record id) before a lookup field of another record's row is rewritten after a CREATE */
+        /** Test hook: called before a CREATE is marked in flight (after the entry was read) */
+        @Volatile
+        internal var beforeInFlightMark: (() -> Unit)? = null
+
         internal var beforeRowRemapWrite: ((String, String) -> Unit)? = null
 
         private val locks = ConcurrentHashMap<String, ReentrantLock>()
