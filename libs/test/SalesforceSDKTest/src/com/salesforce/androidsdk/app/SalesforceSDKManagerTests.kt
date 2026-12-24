@@ -1051,7 +1051,7 @@ class SalesforceSDKManagerTests {
     }
 
     /**
-     * Verifies that assigning true without a Google Cloud Project ID leaves
+     * Verifies that assigning true without a Google Cloud project number leaves
      * appAttestationEnabled false without throwing or starting Google Play
      * Integrity Token Provider preparation.
      *
@@ -1081,8 +1081,8 @@ class SalesforceSDKManagerTests {
     }
 
     /**
-     * Verifies that a later SDK initializer supplying a Google Cloud Project ID
-     * retains the SDK singleton's original unconfigured project binding.
+     * Verifies that supplying a Google Cloud project number to a later SDK
+     * initializer retains the singleton's original unconfigured binding.
      *
      * This is for test purposes only and not intended for production use.
      */

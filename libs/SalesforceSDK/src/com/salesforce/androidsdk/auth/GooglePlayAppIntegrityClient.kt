@@ -45,8 +45,8 @@ import java.security.MessageDigest
  * Prepares and reuses a Google Play App Integrity Token Provider and requests
  * Integrity Tokens. Construction starts asynchronous provider preparation.
  *
- * @param googleCloudProjectId The Google Cloud Project ID for provider
- * preparation.
+ * @param googleCloudProjectId The numeric Google Cloud project number for
+ * provider preparation; not the string Google Cloud project ID.
  * @param integrityManager The Google Play App Integrity API manager.
  */
 internal class GooglePlayAppIntegrityClient(

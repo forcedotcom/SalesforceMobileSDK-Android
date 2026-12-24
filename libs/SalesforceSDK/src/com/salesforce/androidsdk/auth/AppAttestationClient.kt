@@ -68,8 +68,8 @@ fun interface RemoteAccessConsumerKeyProvider {
  * TODO: Make this class internal once Java support is removed. ECJ20260421
  *
  * @param deviceId The device id, usually provided by the Salesforce SDK Manager
- * @param googleCloudProjectId The Google Cloud Project ID used with Google Play
- * Integrity API
+ * @param googleCloudProjectId The numeric Google Cloud project number used with
+ * Google Play Integrity API; not the string Google Cloud project ID
  * @param integrityManager The Google Play App Integrity API Integrity Manager.
  * This parameter is intended for testing purposes only. Defaults to a new
  * instance

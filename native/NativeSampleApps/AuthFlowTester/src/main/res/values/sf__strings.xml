@@ -2,7 +2,7 @@
 <resources>
     <string name="sf__aa_title">App Attestation controls</string>
     <string name="sf__aa_variant">Internal AuthFlowTester App Attestation controls. Injected OAuth errors and App Attestation failures are simulations.</string>
-    <string name="sf__aa_enabled">Enable SDK App Attestation (requires Google Cloud Project ID)</string>
+    <string name="sf__aa_enabled">Enable SDK App Attestation (requires Google Cloud project number)</string>
     <string name="sf__aa_code">OAuth authorization code exchange</string>
     <string name="sf__aa_refresh">OAuth token refresh for the selected account</string>
     <string name="sf__aa_phase_code">Code exchange</string>

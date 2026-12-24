@@ -285,8 +285,8 @@ internal object AppAttestationControls {
     }
 
     /**
-     * Whether a Google Cloud Project ID has been loaded successfully for App
-     * Attestation.
+     * Whether a Google Cloud project number has been loaded successfully for
+     * App Attestation.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -309,7 +309,7 @@ internal object AppAttestationControls {
     private val bridge by lazy { forName(SDK_BRIDGE) }
 
     /**
-     * Reads a positive integral Google Cloud Project ID from the optional
+     * Reads a positive integral Google Cloud project number from the optional
      * app_attestation_config.json asset. Returns null if the asset is absent
      * and records successful reads in [projectConfigured].
      *
@@ -323,19 +323,19 @@ internal object AppAttestationControls {
     }
 
     /**
-     * Parses a positive integral Google Cloud Project ID without rounding the
-     * numeric JSON value. Rejects strings, fractions and values outside the
-     * positive Long range.
+     * Parses a positive integral Google Cloud project number without rounding
+     * the numeric JSON value. Rejects strings, fractions and values outside
+     * the positive Long range.
      *
      * This is for test purposes only and not intended for production use.
      */
     fun parseProject(config: String): Long {
         val number = Json.parseToJsonElement(config).jsonObject["googleCloudProjectNumber"]
         require(number is JsonPrimitive && !number.isString) {
-            "App Attestation requires a numeric Google Cloud Project ID"
+            "App Attestation requires a numeric Google Cloud project number"
         }
         val project = number.content.toBigDecimal().longValueExact()
-        require(project > 0) { "App Attestation requires a positive Google Cloud Project ID" }
+        require(project > 0) { "App Attestation requires a positive Google Cloud project number" }
         return project
     }
 
@@ -483,8 +483,8 @@ internal object AppAttestationControls {
     }
 
     /**
-     * Combines redacted App Attestation/OAuth operation reports with current
-     * appAttestationEnabled, Google Cloud Project ID configuration presence and
+     * Combines redacted App Attestation/OAuth operation reports with the current
+     * appAttestationEnabled value, Google Cloud project number presence and
      * selected-account state.
      *
      * This is for test purposes only and not intended for production use.
