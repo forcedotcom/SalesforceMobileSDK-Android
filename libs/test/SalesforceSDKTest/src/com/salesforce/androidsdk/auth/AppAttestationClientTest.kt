@@ -143,7 +143,7 @@ class AppAttestationClientTest {
 
         verify(exactly = 1) {
             integrityManager.prepareIntegrityToken(match {
-                it.toString().contains("cloudProjectNumber=$TEST_GOOGLE_CLOUD_PROJECT_ID")
+                it.toString().contains("cloudProjectNumber=$TEST_GOOGLE_CLOUD_PROJECT_NUMBER")
             })
         }
         verify(exactly = 1) { integrityTokenProviderTask.addOnSuccessListener(any()) }
@@ -479,7 +479,7 @@ class AppAttestationClientTest {
     ): AppAttestationClient = AppAttestationClient(
         context = mockk<Context>(relaxed = true),
         deviceId = TEST_DEVICE_ID,
-        googleCloudProjectId = TEST_GOOGLE_CLOUD_PROJECT_ID,
+        googleCloudProjectNumber = TEST_GOOGLE_CLOUD_PROJECT_NUMBER,
         integrityManager = integrityManager,
         remoteAccessConsumerKeyProvider = remoteAccessConsumerKeyProvider,
         restClient = restClient,
@@ -584,7 +584,7 @@ class AppAttestationClientTest {
     private companion object {
         const val TEST_API_HOST_NAME = "login.example.com"
         const val TEST_DEVICE_ID = "123456"
-        const val TEST_GOOGLE_CLOUD_PROJECT_ID = 654321L
+        const val TEST_GOOGLE_CLOUD_PROJECT_NUMBER = 654321L
         const val TEST_REMOTE_ACCESS_CONSUMER_KEY = "13579"
         const val TEST_CHALLENGE_VALUE = "__TEST_CHALLENGE_VALUE__"
         const val TEST_INTEGRITY_TOKEN = "__TEST_INTEGRITY_TOKEN__"

@@ -208,7 +208,7 @@ import com.salesforce.androidsdk.security.interfaces.ScreenLockManager as Screen
  * @param context The Android context
  * @param mainActivity Activity that should be launched after the login flow
  * @param loginActivity Login activity
- * @param googleCloudProjectId The numeric Google Cloud project number for
+ * @param googleCloudProjectNumber The numeric Google Cloud project number for
  * Google Play Integrity API and Salesforce App Attestation, or null to leave
  * App Attestation unconfigured. This is not the string Google Cloud project ID
  */
@@ -218,7 +218,7 @@ open class SalesforceSDKManager protected constructor(
     mainActivity: Class<out Activity>,
     private val loginActivity: Class<out Activity>? = null,
     internal val nativeLoginActivity: Class<out Activity>? = null,
-    googleCloudProjectId: Long? = null,
+    googleCloudProjectNumber: Long? = null,
 ) : DefaultLifecycleObserver {
 
     @JvmOverloads
@@ -226,13 +226,13 @@ open class SalesforceSDKManager protected constructor(
         context: Context,
         mainActivity: Class<out Activity>,
         loginActivity: Class<out Activity>? = null,
-        googleCloudProjectId: Long? = null,
+        googleCloudProjectNumber: Long? = null,
     ) : this(
         context = context,
         mainActivity = mainActivity,
         loginActivity = loginActivity,
         nativeLoginActivity = null,
-        googleCloudProjectId = googleCloudProjectId
+        googleCloudProjectNumber = googleCloudProjectNumber
     )
 
     /** The Android context */
@@ -303,7 +303,7 @@ open class SalesforceSDKManager protected constructor(
      * Google Play Integrity Token Provider preparation to complete.
      */
     internal val appAttestationClient by lazy {
-        googleCloudProjectId?.let { createAppAttestationClient(it) }
+        googleCloudProjectNumber?.let { createAppAttestationClient(it) }
     }
 
     /**
@@ -321,7 +321,7 @@ open class SalesforceSDKManager protected constructor(
     /**
      * Whether a Google Cloud project number is configured for App Attestation.
      */
-    private val appAttestationConfigured = googleCloudProjectId != null
+    private val appAttestationConfigured = googleCloudProjectNumber != null
 
     /**
      * Enables App Attestation for subsequent OAuth token operations and OAuth
@@ -350,7 +350,7 @@ open class SalesforceSDKManager protected constructor(
     var appAttestationEnabled = appAttestationConfigured
         set(value) {
             if (value && !appAttestationConfigured) {
-                w(TAG, "App Attestation remains disabled: no numeric Google Cloud project number was supplied as googleCloudProjectId during SDK initialization")
+                w(TAG, "App Attestation remains disabled: no numeric Google Cloud project number was supplied as googleCloudProjectNumber during SDK initialization")
                 return
             }
             field = value
@@ -385,16 +385,16 @@ open class SalesforceSDKManager protected constructor(
      * Google Play Console and supplied to the Salesforce App Attestation ECA
      * Plugin.
      *
-     * @param googleCloudProjectId The numeric Google Cloud project number, or
-     * null to leave App Attestation unconfigured; not the string project ID
+     * @param googleCloudProjectNumber The numeric Google Cloud project number,
+     * or null to leave App Attestation unconfigured; not the string project ID
      */
     fun createAppAttestationClient(
-        googleCloudProjectId: Long? = null
-    ) = googleCloudProjectId?.let { appAttestationGoogleCloudProjectId ->
+        googleCloudProjectNumber: Long? = null
+    ) = googleCloudProjectNumber?.let { appAttestationGoogleCloudProjectNumber ->
         AppAttestationClient(
             context = appContext,
             deviceId = deviceId,
-            googleCloudProjectId = appAttestationGoogleCloudProjectId,
+            googleCloudProjectNumber = appAttestationGoogleCloudProjectNumber,
             remoteAccessConsumerKeyProvider = RemoteAccessConsumerKeyProvider { loginServer ->
                 resolveOAuthConfigForLoginServer(loginServer).consumerKey
             },
@@ -2435,16 +2435,17 @@ open class SalesforceSDKManager protected constructor(
          * @param context The Android context
          * @param mainActivity The app's main activity class
          * @param loginActivity The app login activity class
-         * @param googleCloudProjectId The numeric Google Cloud project number
-         * for Google Play Integrity API and Salesforce App Attestation, or null
-         * to leave App Attestation unconfigured; not the string project ID
+         * @param googleCloudProjectNumber The numeric Google Cloud project
+         * number for Google Play Integrity API and Salesforce App Attestation,
+         * or null to leave App Attestation unconfigured; not the string
+         * project ID
          */
         private fun init(
             context: Context,
             mainActivity: Class<out Activity>,
             loginActivity: Class<out Activity>? = null,
             nativeLoginActivity: Class<out Activity>? = null,
-            googleCloudProjectId: Long? = null,
+            googleCloudProjectNumber: Long? = null,
         ) {
             if (INSTANCE == null) {
                 INSTANCE = SalesforceSDKManager(
@@ -2452,7 +2453,7 @@ open class SalesforceSDKManager protected constructor(
                     mainActivity,
                     loginActivity,
                     nativeLoginActivity,
-                    googleCloudProjectId,
+                    googleCloudProjectNumber,
                 )
                 // Hydrate after INSTANCE is set — UserAccountManager.getInstance() checks
                 // SalesforceSDKManager.getInstance() internally, which requires INSTANCE != null.
@@ -2565,20 +2566,20 @@ open class SalesforceSDKManager protected constructor(
          *
          * @param context The Android context
          * @param mainActivity The app's main activity class
-         * @param googleCloudProjectId The numeric Google Cloud project number
-         * for Google Play Integrity API and Salesforce App Attestation; not the
-         * string Google Cloud project ID
+         * @param googleCloudProjectNumber The numeric Google Cloud project
+         * number for Google Play Integrity API and Salesforce App Attestation;
+         * not the string Google Cloud project ID
          */
         @JvmStatic
         fun initNative(
             context: Context,
             mainActivity: Class<out Activity>,
-            googleCloudProjectId: Long,
+            googleCloudProjectNumber: Long,
         ) = init(
             context,
             mainActivity,
             LoginActivity::class.java,
-            googleCloudProjectId = googleCloudProjectId,
+            googleCloudProjectNumber = googleCloudProjectNumber,
         )
 
         /**

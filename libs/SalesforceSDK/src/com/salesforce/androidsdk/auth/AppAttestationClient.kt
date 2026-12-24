@@ -68,8 +68,8 @@ fun interface RemoteAccessConsumerKeyProvider {
  * TODO: Make this class internal once Java support is removed. ECJ20260421
  *
  * @param deviceId The device id, usually provided by the Salesforce SDK Manager
- * @param googleCloudProjectId The numeric Google Cloud project number used with
- * Google Play Integrity API; not the string Google Cloud project ID
+ * @param googleCloudProjectNumber The numeric Google Cloud project number used
+ * with Google Play Integrity API; not the string Google Cloud project ID
  * @param integrityManager The Google Play App Integrity API Integrity Manager.
  * This parameter is intended for testing purposes only. Defaults to a new
  * instance
@@ -83,7 +83,7 @@ class AppAttestationClient(
     @property:VisibleForTesting
     internal val deviceId: String,
     @property:VisibleForTesting
-    internal val googleCloudProjectId: Long,
+    internal val googleCloudProjectNumber: Long,
     @property:VisibleForTesting
     internal val integrityManager: StandardIntegrityManager = createIntegrityManager(context),
     @property:VisibleForTesting
@@ -104,7 +104,7 @@ class AppAttestationClient(
      * asynchronous Google Play App Integrity Token Provider preparation.
      */
     internal val googlePlayAppIntegrityClient = GooglePlayAppIntegrityClient(
-        googleCloudProjectId,
+        googleCloudProjectNumber,
         integrityManager,
     )
 

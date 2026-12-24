@@ -45,12 +45,12 @@ import java.security.MessageDigest
  * Prepares and reuses a Google Play App Integrity Token Provider and requests
  * Integrity Tokens. Construction starts asynchronous provider preparation.
  *
- * @param googleCloudProjectId The numeric Google Cloud project number for
+ * @param googleCloudProjectNumber The numeric Google Cloud project number for
  * provider preparation; not the string Google Cloud project ID.
  * @param integrityManager The Google Play App Integrity API manager.
  */
 internal class GooglePlayAppIntegrityClient(
-    private val googleCloudProjectId: Long,
+    private val googleCloudProjectNumber: Long,
     private val integrityManager: StandardIntegrityManager,
 ) {
 
@@ -67,7 +67,7 @@ internal class GooglePlayAppIntegrityClient(
 
     /**
      * Starts asynchronous Google Play App Integrity Token Provider preparation
-     * for [googleCloudProjectId]. Caches the preparation task, stores the
+     * for [googleCloudProjectNumber]. Caches the preparation task, stores the
      * provider on success and logs preparation failures.
      */
     @Synchronized
@@ -76,7 +76,7 @@ internal class GooglePlayAppIntegrityClient(
         GooglePlayAppIntegrityRequests.prepareProvider(
             integrityManager,
             PrepareIntegrityTokenRequest.builder()
-                .setCloudProjectNumber(googleCloudProjectId)
+                .setCloudProjectNumber(googleCloudProjectNumber)
                 .build()
         ).addOnSuccessListener(
             ::onPrepareIntegrityTokenProviderSuccess

@@ -624,7 +624,7 @@ class SalesforceSDKManagerTests {
             context = getInstrumentation().targetContext,
             mainActivity = LoginActivity::class.java,
             loginActivity = LoginActivity::class.java,
-            googleCloudProjectId = 123456L,
+            googleCloudProjectNumber = 123456L,
             testLoginServer = LoginServer(
                 "Production",
                 PRODUCTION_LOGIN_URL,
@@ -666,7 +666,7 @@ class SalesforceSDKManagerTests {
             context = getInstrumentation().targetContext,
             mainActivity = LoginActivity::class.java,
             loginActivity = LoginActivity::class.java,
-            googleCloudProjectId = 123456L,
+            googleCloudProjectNumber = 123456L,
             testLoginServer = testLoginServer
         )
 
@@ -759,27 +759,27 @@ class SalesforceSDKManagerTests {
     }
 
     @Test
-    fun salesforceSdkManager_appAttestationClient_isNullWhenNoGoogleCloudProjectIdProvided() {
+    fun salesforceSdkManager_appAttestationClient_isNullWhenNoGoogleCloudProjectNumberProvided() {
 
         val salesforceSdkManager = createTestSalesforceSDKManager()
 
         assertNull(
-            "appAttestationClient should be null when no googleCloudProjectId is provided.",
+            "appAttestationClient should be null when no googleCloudProjectNumber is provided.",
             salesforceSdkManager.appAttestationClient,
         )
     }
 
     @Test
-    fun salesforceSdkManager_appAttestationClient_isCreatedWhenGoogleCloudProjectIdProvided() = runBlocking {
+    fun salesforceSdkManager_appAttestationClient_isCreatedWhenGoogleCloudProjectNumberProvided() = runBlocking {
 
-        val salesforceSdkManager = createTestSalesforceSDKManager(googleCloudProjectId = 123456L)
+        val salesforceSdkManager = createTestSalesforceSDKManager(googleCloudProjectNumber = 123456L)
 
         val appAttestationClient = salesforceSdkManager.appAttestationClient
         assertNotNull(
-            "appAttestationClient should be non-null when googleCloudProjectId is provided.",
+            "appAttestationClient should be non-null when googleCloudProjectNumber is provided.",
             appAttestationClient,
         )
-        assertEquals(123456L, appAttestationClient?.googleCloudProjectId)
+        assertEquals(123456L, appAttestationClient?.googleCloudProjectNumber)
         assertNotNull(appAttestationClient?.deviceId)
         assertEquals("__CONSUMER_KEY__", appAttestationClient?.remoteAccessConsumerKeyProvider?.getRemoteConsumerKey("https://login.salesforce.com"))
         assertNotNull(appAttestationClient?.restClient)
@@ -828,7 +828,7 @@ class SalesforceSDKManagerTests {
             manager.appAttestationEnabled = true
             assertTrue(original === manager.appAttestationClientIfEnabled)
             assertTrue(original === manager.appAttestationClient)
-            assertEquals(123456L, manager.appAttestationClient?.googleCloudProjectId)
+            assertEquals(123456L, manager.appAttestationClient?.googleCloudProjectNumber)
             verify(exactly = 1) { createStandard(any()) }
             verify(exactly = 1) { provider.prepareIntegrityToken(any()) }
             assertFalse(pending.task.isComplete)
@@ -845,7 +845,7 @@ class SalesforceSDKManagerTests {
     fun test_givenConfiguredManagerOffBeforeCommonInitialization_whenInitialized_thenWarmupStarts() {
         val pending = TaskCompletionSource<StandardIntegrityTokenProvider>()
         val provider = stubAttestationProvider(pending.task)
-        val manager = createTestSalesforceSDKManager(googleCloudProjectId = 123456L)
+        val manager = createTestSalesforceSDKManager(googleCloudProjectNumber = 123456L)
         manager.appAttestationEnabled = false
         assertFalse(manager.isAppAttestationWarmupRequested)
         verify(exactly = 0) { provider.prepareIntegrityToken(any()) }
@@ -1062,7 +1062,7 @@ class SalesforceSDKManagerTests {
         mockkStatic(SalesforceSDKLogger::class)
         every { SalesforceSDKLogger.w(any(), any()) } just runs
         val provider = stubAttestationProvider()
-        withInitializedAppAttestationManager(googleCloudProjectId = null) { manager ->
+        withInitializedAppAttestationManager(googleCloudProjectNumber = null) { manager ->
             assertFalse(manager.appAttestationEnabled)
             assertFalse(manager.isAppAttestationWarmupRequested)
             for (requested in listOf(true, false, true)) {
@@ -1089,7 +1089,7 @@ class SalesforceSDKManagerTests {
     @Test
     fun test_givenLegacyFirstInitialization_whenLaterProjectIsSupplied_thenBindingStaysUnconfigured() {
         val provider = stubAttestationProvider()
-        withInitializedAppAttestationManager(googleCloudProjectId = null) { manager ->
+        withInitializedAppAttestationManager(googleCloudProjectNumber = null) { manager ->
             SalesforceSDKManager.initNative(getInstrumentation().targetContext, LoginActivity::class.java, 123456L)
             assertTrue(manager === SalesforceSDKManager.getInstance())
             assertFalse(manager.appAttestationEnabled)
@@ -1099,11 +1099,11 @@ class SalesforceSDKManagerTests {
     }
 
     @Test
-    fun salesforceSdkManager_createAppAttestationClient_returnsNullForNullGoogleCloudProjectId() {
+    fun salesforceSdkManager_createAppAttestationClient_returnsNullForNullGoogleCloudProjectNumber() {
 
         val salesforceSdkManager = createTestSalesforceSDKManager()
 
-        assertNull(salesforceSdkManager.createAppAttestationClient(googleCloudProjectId = null))
+        assertNull(salesforceSdkManager.createAppAttestationClient(googleCloudProjectNumber = null))
     }
 
     @Test
@@ -1115,13 +1115,13 @@ class SalesforceSDKManagerTests {
     }
 
     @Test
-    fun salesforceSdkManager_createAppAttestationClient_returnsClientForNonNullGoogleCloudProjectId() {
+    fun salesforceSdkManager_createAppAttestationClient_returnsClientForNonNullGoogleCloudProjectNumber() {
 
         val salesforceSdkManager = createTestSalesforceSDKManager()
 
-        val client = salesforceSdkManager.createAppAttestationClient(googleCloudProjectId = 654321L)
+        val client = salesforceSdkManager.createAppAttestationClient(googleCloudProjectNumber = 654321L)
         assertNotNull(client)
-        assertEquals(654321L, client?.googleCloudProjectId)
+        assertEquals(654321L, client?.googleCloudProjectNumber)
     }
 
     @Test
@@ -1455,7 +1455,7 @@ class SalesforceSDKManagerTests {
 
 
     @Test
-    fun initNative_WithGoogleCloudProjectId_CreatesInstanceWithAppAttestationClient() {
+    fun initNative_WithGoogleCloudProjectNumber_CreatesInstanceWithAppAttestationClient() {
         stubAttestationProvider()
         val instanceField = SalesforceSDKManager::class.java.getDeclaredField("INSTANCE")
         instanceField.isAccessible = true
@@ -1478,7 +1478,7 @@ class SalesforceSDKManagerTests {
 
     /**
      * Verifies that repeated SDK initializer calls retain the original Google
-     * Cloud Project ID and appAttestationEnabled value.
+     * Cloud project number and appAttestationEnabled value.
      *
      * This is for test purposes only and not intended for production use.
      */
@@ -1499,19 +1499,19 @@ class SalesforceSDKManagerTests {
             assertTrue(first === SalesforceSDKManager.getInstance())
             assertFalse(first.appAttestationEnabled)
             first.appAttestationEnabled = true
-            assertEquals(123456L, first.appAttestationClient?.googleCloudProjectId)
+            assertEquals(123456L, first.appAttestationClient?.googleCloudProjectNumber)
         } finally {
             field.set(null, original)
         }
     }
 
     @Test
-    fun initNative_WithoutGoogleCloudProjectId_CreatesInstanceWithoutAppAttestationClient() {
+    fun initNative_WithoutGoogleCloudProjectNumber_CreatesInstanceWithoutAppAttestationClient() {
         val sdkManager = TestSalesforceSDKManagerWithAttestation(
             context = getInstrumentation().targetContext,
             mainActivity = LoginActivity::class.java,
             loginActivity = LoginActivity::class.java,
-            googleCloudProjectId = null,
+            googleCloudProjectNumber = null,
         )
 
         assertNull(sdkManager.appAttestationClient)
@@ -2231,17 +2231,17 @@ class SalesforceSDKManagerTests {
      * This is for test purposes only and not intended for production use.
      */
     private fun withInitializedAppAttestationManager(
-        googleCloudProjectId: Long? = 123456L,
+        googleCloudProjectNumber: Long? = 123456L,
         block: (SalesforceSDKManager) -> Unit,
     ) {
         val field = SalesforceSDKManager::class.java.getDeclaredField("INSTANCE").apply { isAccessible = true }
         val original = field.get(null)
         try {
             field.set(null, null)
-            if (googleCloudProjectId == null) {
+            if (googleCloudProjectNumber == null) {
                 SalesforceSDKManager.initNative(getInstrumentation().targetContext, LoginActivity::class.java)
             } else {
-                SalesforceSDKManager.initNative(getInstrumentation().targetContext, LoginActivity::class.java, googleCloudProjectId)
+                SalesforceSDKManager.initNative(getInstrumentation().targetContext, LoginActivity::class.java, googleCloudProjectNumber)
             }
             block(SalesforceSDKManager.getInstance())
         } finally {
@@ -2268,20 +2268,20 @@ class SalesforceSDKManagerTests {
     }
 
     /**
-     * Creates a [SalesforceSDKManager] with an optional [googleCloudProjectId]
-     * and the supplied Android [context].
+     * Creates a [SalesforceSDKManager] with an optional
+     * [googleCloudProjectNumber] and the supplied Android [context].
      *
      * This is for test purposes only and not intended for production use.
      */
     private fun createTestSalesforceSDKManager(
-        googleCloudProjectId: Long? = null,
+        googleCloudProjectNumber: Long? = null,
         context: Context = getInstrumentation().targetContext,
-    ): SalesforceSDKManager = if (googleCloudProjectId != null) {
+    ): SalesforceSDKManager = if (googleCloudProjectNumber != null) {
         TestSalesforceSDKManagerWithAttestation(
             context = context,
             mainActivity = LoginActivity::class.java,
             loginActivity = LoginActivity::class.java,
-            googleCloudProjectId = googleCloudProjectId,
+            googleCloudProjectNumber = googleCloudProjectNumber,
         )
     } else {
         SalesforceSDKManager(
@@ -2525,7 +2525,8 @@ class SalesforceSDKManagerTests {
 
     /**
      * A minimal subclass of [SalesforceSDKManager] that exposes the protected
-     * primary constructor so that tests can supply a [googleCloudProjectId].
+     * primary constructor so that tests can supply a
+     * [googleCloudProjectNumber].
      *
      * This subclass also overrides [loginServerManager] to provide an
      * isolated test instance that doesn't share state via SharedPreferences.
@@ -2534,10 +2535,10 @@ class SalesforceSDKManagerTests {
         context: android.content.Context,
         mainActivity: Class<out Activity>,
         loginActivity: Class<out Activity>? = null,
-        googleCloudProjectId: Long? = null,
+        googleCloudProjectNumber: Long? = null,
         private val testLoginServer: LoginServer? = null,
         private val testUserAccountManager: UserAccountManager? = null,
-    ) : SalesforceSDKManager(context, mainActivity, loginActivity, null, googleCloudProjectId) {
+    ) : SalesforceSDKManager(context, mainActivity, loginActivity, null, googleCloudProjectNumber) {
 
         /**
          * Override to provide a test-specific LoginServerManager that uses

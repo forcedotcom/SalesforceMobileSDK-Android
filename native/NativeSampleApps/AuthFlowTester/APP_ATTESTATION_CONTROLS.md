@@ -4,13 +4,15 @@ This internal AuthFlowTester variant exercises the SDK's shared App Attestation 
 
 ## Google Cloud project number and appAttestationEnabled
 
-Supply `app_attestation_config.json` in the existing `shared/test` asset input before building AuthFlowTester. Supply the numeric Google Cloud project number as a positive JSON integer in the existing `googleCloudProjectNumber` field. The SDK parameter retains its name `googleCloudProjectId`, but accepts this number, not the string Google Cloud project ID. For example:
+Supply `app_attestation_config.json` in the existing `shared/test` asset input before building AuthFlowTester. Supply the numeric Google Cloud project number as a positive JSON integer in the existing `googleCloudProjectNumber` field. The SDK parameter `googleCloudProjectNumber` accepts this number, not the string Google Cloud project ID. For example:
 
 ```json
 {"googleCloudProjectNumber": 123456789}
 ```
 
 The example is synthetic. Use the fixture owner's Google Cloud project number for an actual run. The loader preserves numeric JSON precision and rejects strings, fractional numbers, nonpositive numbers and values outside the positive Long range. Without the asset file, AuthFlowTester uses the SDK initializer without a Google Cloud project number and App Attestation is disabled. AuthFlowTester retains the SDK manager singleton and its shared App Attestation client. Changing the Google Cloud project number requires a newly initialized app process; repeated SDK initializer calls and changes to `appAttestationEnabled` retain the original Google Cloud project number.
+
+Numeric App Attestation SDK arguments now use `googleCloudProjectNumber`. Kotlin callers using the former `googleCloudProjectId` named argument must use the new name. Java positional calls retain their parameter types and order. Native Login's reCAPTCHA `googleCloudProjectId` remains a separate string project ID and is unchanged.
 
 The consumer API is `SalesforceSDKManager.appAttestationEnabled` in Kotlin (`getAppAttestationEnabled()` / `setAppAttestationEnabled(boolean)` in Java). The default is true when a Google Cloud project number is configured for App Attestation, otherwise false. Assigning true without a Google Cloud project number leaves `appAttestationEnabled` false and logs a configuration warning.
 
