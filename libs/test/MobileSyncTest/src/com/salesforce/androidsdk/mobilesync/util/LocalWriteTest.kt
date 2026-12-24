@@ -41,6 +41,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -64,6 +65,7 @@ class LocalWriteTest {
         store = MobileSyncSDKManager.getInstance().getGlobalSmartStore(DB_NAME)
         manager = SyncManager.getInstance(null, null, store)
         registerRecordSoup(SOUP)
+        registerRecordSoup(CONTACTS)
     }
 
     @After
@@ -458,14 +460,14 @@ class LocalWriteTest {
     }
 
     @Test
-    fun test_givenLocallyCreatedAndUpdatedRecord_whenDeleteLocal_thenCreatedAndUpdatedFlagsUnchanged() {
+    fun test_givenLocallyCreatedAndUpdatedRecord_whenDeleteLocal_thenRowAndAllEntriesAreRemoved() {
         manager.createLocal(SOUP, account("local_1"))
         manager.updateLocal(SOUP, "local_1", JSONObject().put("Name", "renamed"))
 
-        manager.deleteLocal(SOUP, "local_1")
+        val returned = manager.deleteLocal(SOUP, "local_1")
 
-        checkFlags(record("local_1"), local = true, created = true, updated = true, deleted = true)
-        assertEquals(3, count(SyncQueue.QUEUE_SOUP))
+        assertEquals("renamed", returned.getString("Name"))
+        assertNothingWritten()
     }
 
     @Test
@@ -484,6 +486,356 @@ class LocalWriteTest {
     fun test_givenMissingRecord_whenDeleteLocal_thenFailsWithNothingWritten() {
         assertWriteFails { manager.deleteLocal(SOUP, "001Z") }
         assertNothingWritten()
+    }
+
+    // endregion
+
+    // region createLocal with a parent
+
+    private fun parentOf(id: String, field: String = "AccountId", soup: String = SOUP) = LocalParent(soup, id, field)
+
+    private fun entryOf(recordId: String): JSONObject =
+        (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }.first { it.getString(SyncQueue.RECORD_ID) == recordId && it.getString(SyncQueue.KIND) == "CREATE" }
+
+    @Test
+    fun test_givenLocalParent_whenCreateLocalWithParent_thenRowAndEntryHoldReferenceAndParentRef() {
+        manager.createLocal(SOUP, account("local_p"))
+
+        val saved = manager.createLocal(CONTACTS, contact("local_c"), parentOf("local_p"))
+
+        assertEquals("local_p", saved.getString("AccountId"))
+        val row = record("local_c", CONTACTS)
+        assertEquals("local_p", row.getString("AccountId"))
+        checkFlags(row, local = true, created = true, updated = false, deleted = false)
+        val entry = entryOf("local_c")
+        assertEquals("local_p", entry.getString(SyncQueue.PARENT_REF))
+        assertEquals("local_p", entry.getJSONObject(SyncQueue.CHANGES).getString("AccountId"))
+        assertEquals("CREATE", entry.getString(SyncQueue.KIND))
+        assertEquals("PENDING", entry.getString(SyncQueue.STATUS))
+        assertEquals("Contact", entry.getString(SyncQueue.SOBJECT_TYPE))
+        assertEquals(CONTACTS, entry.getString(SyncQueue.SOUP_NAME))
+        assertTrue(entry.getLong(SyncQueue.SEQUENCE) > entryOf("local_p").getLong(SyncQueue.SEQUENCE))
+        assertFalse(entryOf("local_p").has(SyncQueue.PARENT_REF))
+    }
+
+    @Test
+    fun test_givenServerParent_whenCreateLocalWithParent_thenParentRefIsTheIdAsStoredAndChildReplaysAfterParentEdits() {
+        insertCleanRecord("001ABCDEFGHIJKLMNO", name = "srv", phone = "1") // 18 characters, kept as stored
+        manager.updateLocal(SOUP, "001ABCDEFGHIJKLMNO", JSONObject().put("Phone", "2"))
+
+        manager.createLocal(CONTACTS, contact("local_c"), parentOf("001ABCDEFGHIJKLMNO"))
+        manager.updateLocal(SOUP, "001ABCDEFGHIJKLMNO", JSONObject().put("Phone", "3"))
+
+        val entries = (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }
+        assertEquals(listOf("UPDATE", "CREATE", "UPDATE"), entries.map { it.getString(SyncQueue.KIND) })
+        assertEquals("001ABCDEFGHIJKLMNO", entries[1].getString(SyncQueue.PARENT_REF))
+        assertEquals("001ABCDEFGHIJKLMNO", entries[1].getJSONObject(SyncQueue.CHANGES).getString("AccountId"))
+        assertTrue(entries[0].getLong(SyncQueue.SEQUENCE) < entries[1].getLong(SyncQueue.SEQUENCE))
+        assertTrue(entries[1].getLong(SyncQueue.SEQUENCE) < entries[2].getLong(SyncQueue.SEQUENCE))
+        assertFalse(entries[0].has(SyncQueue.PARENT_REF))
+        assertFalse(entries[2].has(SyncQueue.PARENT_REF))
+    }
+
+    @Test
+    fun test_givenParentInSameSoup_whenCreateLocalWithParent_thenWorksLikeAnotherSoup() {
+        manager.createLocal(SOUP, account("local_p"))
+
+        manager.createLocal(SOUP, account("local_q"), parentOf("local_p", "ParentId"))
+
+        assertEquals("local_p", record("local_q").getString("ParentId"))
+        assertEquals("local_p", entryOf("local_q").getString(SyncQueue.PARENT_REF))
+    }
+
+    @Test
+    fun test_givenThreeLevels_whenCreatedInSeparateCalls_thenParentRefChainIsCorrect() {
+        manager.createLocal(SOUP, account("local_p"))
+        manager.createLocal(CONTACTS, contact("local_c"), parentOf("local_p"))
+        manager.createLocal(SOUP, account("local_g"), LocalParent(CONTACTS, "local_c", "ContactId"))
+
+        assertEquals("local_p", entryOf("local_c").getString(SyncQueue.PARENT_REF))
+        assertEquals("local_c", entryOf("local_g").getString(SyncQueue.PARENT_REF))
+        assertEquals("local_c", entryOf("local_g").getJSONObject(SyncQueue.CHANGES).getString("ContactId"))
+    }
+
+    @Test
+    fun test_givenNoParent_whenCreateLocal_thenNoParentRefAndTwoArgumentOverloadExists() {
+        manager.createLocal(SOUP, account("local_1"))
+        manager.createLocal(SOUP, account("local_2"), null)
+
+        assertFalse(entryOf("local_1").has(SyncQueue.PARENT_REF))
+        assertFalse(entryOf("local_2").has(SyncQueue.PARENT_REF))
+    }
+
+    @Test
+    fun test_givenGeneratedTwoArgumentJvmOverload_whenInvoked_thenRowAndEntryAreWritten() {
+        // The overload Java callers see (@JvmOverloads), invoked by reflection
+        val method = SyncManager::class.java.getMethod("createLocal", String::class.java, JSONObject::class.java)
+
+        val saved = method.invoke(manager, SOUP, account("local_java")) as JSONObject
+
+        assertEquals("local_java", saved.getString("Id"))
+        checkFlags(record("local_java"), local = true, created = true, updated = false, deleted = false)
+        val entry = singleEntry()
+        assertEquals("CREATE", entry.getString(SyncQueue.KIND))
+        assertEquals("local_java", entry.getString(SyncQueue.RECORD_ID))
+        assertFalse(entry.has(SyncQueue.PARENT_REF))
+    }
+
+    @Test
+    fun test_givenReferenceFieldAbsentNullOrEqual_whenCreateLocalWithParent_thenSetOrKept() {
+        manager.createLocal(SOUP, account("local_p"))
+
+        manager.createLocal(CONTACTS, contact("local_1").put("AccountId", JSONObject.NULL), parentOf("local_p"))
+        manager.createLocal(CONTACTS, contact("local_2").put("AccountId", "local_p"), parentOf("local_p"))
+
+        for (id in listOf("local_1", "local_2")) {
+            assertEquals("local_p", record(id, CONTACTS).getString("AccountId"))
+            assertEquals("local_p", entryOf(id).getJSONObject(SyncQueue.CHANGES).getString("AccountId"))
+        }
+    }
+
+    private fun assertParentWriteFails(parent: LocalParent?, child: JSONObject = contact("local_c")): MobileSyncException {
+        val queueBefore = queueEntries().toString()
+        val contactsBefore = count(CONTACTS)
+        val e = assertWriteFails { manager.createLocal(CONTACTS, child, parent) }
+        assertEquals(contactsBefore, count(CONTACTS))
+        assertEquals(queueBefore, queueEntries().toString())
+        return e
+    }
+
+    @Test
+    fun test_givenInvalidParent_whenCreateLocalWithParent_thenFailsWithNothingWritten() {
+        manager.createLocal(SOUP, account("local_p"))
+        store.registerSoup(SOUP_NO_ID_INDEX, arrayOf(IndexSpec("Name", SmartStore.Type.string)))
+        insertCleanRecord("001D", name = "srv", phone = "1")
+        manager.deleteLocal(SOUP, "001D")
+        insertCleanRecord("local_nocreate", name = "x", phone = "1") // a row, but no queued CREATE
+
+        val lastSequence = (0 until queueEntries().length()).maxOf { queueEntries().getJSONObject(it).getLong(SyncQueue.SEQUENCE) }
+        assertParentWriteFails(parentOf("local_p", soup = "missingSoup"))
+        assertParentWriteFails(parentOf("local_p", soup = SOUP_NO_ID_INDEX))
+        assertParentWriteFails(parentOf("local_missing"))
+        assertParentWriteFails(parentOf("001D")) // locally deleted
+        assertParentWriteFails(parentOf("local_nocreate")) // local id without a queued CREATE
+        assertParentWriteFails(parentOf("local_p", "LastModifiedDate"))
+        assertParentWriteFails(parentOf("local_p", ""))
+        assertParentWriteFails(parentOf("local_p", "Id"))
+        assertParentWriteFails(parentOf("local_p", "attributes"))
+        assertParentWriteFails(parentOf("local_p", SyncTarget.LOCAL))
+        assertParentWriteFails(parentOf("local_p", "_soupX"))
+        assertParentWriteFails(parentOf("local_p", "Account.Id"))
+        assertParentWriteFails(parentOf("local_p"), contact("local_c").put("AccountId", "other")) // would lose a value
+        // The next write is not affected by the failures
+        manager.createLocal(CONTACTS, contact("local_ok"), parentOf("local_p"))
+        assertEquals(1, count(CONTACTS))
+        assertEquals(lastSequence + 1, entryOf("local_ok").getLong(SyncQueue.SEQUENCE))
+    }
+
+    @Test
+    fun test_givenSameLocalIdTwiceInAnotherSoup_whenDeleteLocal_thenFallsBackToQueuedDeleteWithoutThrowing() {
+        manager.createLocal(SOUP, account("local_p"))
+        store.create(CONTACTS, contact("local_p").put(SyncTarget.LOCAL, false))
+        store.create(CONTACTS, contact("local_p").put(SyncTarget.LOCAL, false))
+
+        manager.deleteLocal(SOUP, "local_p")
+
+        checkFlags(record("local_p"), local = true, created = true, updated = false, deleted = true)
+        assertEquals("DELETE", queueEntries().getJSONObject(queueEntries().length() - 1).getString(SyncQueue.KIND))
+    }
+
+    @Test
+    fun test_givenRecordIdEqualToParentId_whenCreateLocalWithParent_thenFails() {
+        manager.createLocal(SOUP, account("local_p"))
+        assertWriteFails { manager.createLocal(SOUP, account("local_p"), parentOf("local_p", "ParentId")) }
+        assertEquals(1, count(SOUP))
+        assertEquals(1, count(SyncQueue.QUEUE_SOUP))
+    }
+
+    @Test
+    fun test_givenQueueInsertFailing_whenCreateLocalWithParent_thenNeitherRowNorEntryIsWritten() {
+        manager.createLocal(SOUP, account("local_p"))
+        val queueBefore = queueEntries().toString()
+
+        withFailingQueueInserts {
+            assertWriteFails { manager.createLocal(CONTACTS, contact("local_c"), parentOf("local_p")) }
+        }
+
+        assertEquals(0, count(CONTACTS))
+        assertEquals(queueBefore, queueEntries().toString())
+    }
+
+    // endregion
+
+    // region deleteLocal cascade
+
+    private fun tree() {
+        manager.createLocal(SOUP, account("local_p"))
+        manager.createLocal(CONTACTS, contact("local_c"), parentOf("local_p"))
+        manager.updateLocal(CONTACTS, "local_c", JSONObject().put("LastName", "c2"))
+        manager.createLocal(SOUP, account("local_g"), LocalParent(CONTACTS, "local_c", "ContactId"))
+        manager.updateLocal(SOUP, "local_g", JSONObject().put("Phone", "9"))
+    }
+
+    @Test
+    fun test_givenUnsentParentWithDescendants_whenDeleteLocal_thenWholeTreeAndEntriesRemoved() {
+        tree()
+        manager.createLocal(SOUP, account("local_other"))
+
+        val returned = manager.deleteLocal(SOUP, "local_p")
+
+        assertEquals("local_p", returned.getString("Id"))
+        assertFalse(returned.getBoolean(SyncTarget.LOCALLY_DELETED)) // the record as stored before the removal
+        assertEquals(1, count(SOUP)) // only local_other
+        assertEquals(0, count(CONTACTS))
+        assertEquals(listOf("local_other"), (0 until queueEntries().length()).map { queueEntries().getJSONObject(it).getString(SyncQueue.RECORD_ID) })
+    }
+
+    @Test
+    fun test_givenUnsentRecordWithoutDescendants_whenDeleteLocal_thenRemovedWithoutDeleteEntryAndSecondCallFails() {
+        manager.createLocal(SOUP, account("local_1"))
+
+        manager.deleteLocal(SOUP, "local_1")
+
+        assertNothingWritten()
+        val e = assertWriteFails { manager.deleteLocal(SOUP, "local_1") }
+        assertTrue(e.message!!, e.message!!.contains("does not exist"))
+    }
+
+    @Test
+    fun test_givenUnsentMiddleNode_whenDeleteLocal_thenOnlyItsSubtreeGoes() {
+        manager.createLocal(SOUP, account("local_p"))
+        manager.createLocal(CONTACTS, contact("local_c1"), parentOf("local_p"))
+        manager.createLocal(CONTACTS, contact("local_c2"), parentOf("local_p"))
+        manager.createLocal(SOUP, account("local_g"), LocalParent(CONTACTS, "local_c1", "ContactId"))
+        manager.updateLocal(CONTACTS, "local_c2", JSONObject().put("LastName", "x"))
+
+        manager.deleteLocal(CONTACTS, "local_c1")
+
+        assertEquals(1, count(SOUP)) // local_p; local_g went with local_c1
+        assertEquals(1, count(CONTACTS)) // local_c2
+        assertEquals(listOf("local_p", "local_c2", "local_c2"), (0 until queueEntries().length()).map { queueEntries().getJSONObject(it).getString(SyncQueue.RECORD_ID) })
+    }
+
+    @Test
+    fun test_givenSentParent_whenDeleteLocal_thenNormalDeleteAndChildrenUntouched() {
+        insertCleanRecord("001A", name = "srv", phone = "1")
+        manager.createLocal(CONTACTS, contact("local_c"), parentOf("001A"))
+
+        manager.deleteLocal(SOUP, "001A")
+
+        checkFlags(record("001A"), local = true, created = false, updated = false, deleted = true)
+        assertEquals(listOf("CREATE", "DELETE"), (0 until queueEntries().length()).map { queueEntries().getJSONObject(it).getString(SyncQueue.KIND) })
+        assertEquals(1, count(CONTACTS))
+    }
+
+    @Test
+    fun test_givenAcceptedUnresolvedDescendant_whenDeleteLocal_thenOldBehavior() {
+        tree()
+        val entry = entryOf("local_g")
+        entry.put(SyncQueue.ACCEPTED_UNRESOLVED, true)
+        store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+
+        manager.deleteLocal(SOUP, "local_p")
+
+        checkFlags(record("local_p"), local = true, created = true, updated = false, deleted = true)
+        assertEquals("DELETE", queueEntries().getJSONObject(queueEntries().length() - 1).getString(SyncQueue.KIND))
+        assertEquals(1, count(CONTACTS))
+        assertEquals(2, count(SOUP))
+    }
+
+    @Test
+    fun test_givenAcceptedUnresolvedParent_whenDeleteLocal_thenOldBehavior() {
+        tree()
+        val entry = entryOf("local_p")
+        entry.put(SyncQueue.ACCEPTED_UNRESOLVED, true)
+        store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+
+        manager.deleteLocal(SOUP, "local_p")
+
+        checkFlags(record("local_p"), local = true, created = true, updated = false, deleted = true)
+        assertEquals(1, count(CONTACTS))
+    }
+
+    @Test
+    fun test_givenLocalIdInTwoSoups_whenDeleteLocal_thenCascadeDoesNotRun() {
+        tree()
+        store.create(CONTACTS, contact("local_p").put(SyncTarget.LOCAL, false)) // legacy: the same local id in another soup
+
+        manager.deleteLocal(SOUP, "local_p")
+
+        checkFlags(record("local_p"), local = true, created = true, updated = false, deleted = true)
+        assertEquals(2, count(CONTACTS)) // local_c and the legacy local_p row stay
+    }
+
+    @Test
+    fun test_givenCascadedIds_whenCreateLocalAgain_thenIdsAreReusable() {
+        tree()
+        manager.deleteLocal(SOUP, "local_p")
+
+        manager.createLocal(SOUP, account("local_p"))
+        manager.createLocal(CONTACTS, contact("local_c"), parentOf("local_p"))
+
+        assertEquals(1, count(SOUP))
+        assertEquals(1, count(CONTACTS))
+    }
+
+    @Test
+    fun test_givenLookupFieldsSetByHand_whenDeleteLocalOfParent_thenTheyAreNotDescendants() {
+        manager.createLocal(SOUP, account("local_p"))
+        manager.createLocal(CONTACTS, contact("local_c"), parentOf("local_p"))
+        manager.createLocal(CONTACTS, contact("local_hand").put("AccountId", "local_p")) // no parentRef
+        insertCleanRecord("001S", name = "srv", phone = "1")
+        manager.updateLocal(SOUP, "001S", JSONObject().put("ParentId", "local_p"))
+
+        manager.deleteLocal(SOUP, "local_p")
+
+        assertNull(rowOrNull("local_c", CONTACTS))
+        assertNotNull(rowOrNull("local_hand", CONTACTS))
+        val remaining = (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }
+        assertEquals(listOf("local_hand", "001S"), remaining.map { it.getString(SyncQueue.RECORD_ID) })
+        assertEquals("local_p", remaining[0].getJSONObject(SyncQueue.CHANGES).getString("AccountId"))
+        assertEquals("local_p", remaining[1].getJSONObject(SyncQueue.CHANGES).getString("ParentId"))
+    }
+
+    @Test
+    fun test_givenFailureDeletingADescendantRow_whenDeleteLocal_thenNothingChanged() {
+        tree()
+        val rowsBefore = listOf(record("local_p").toString(), record("local_c", CONTACTS).toString(), record("local_g").toString())
+        val queueBefore = queueEntries().toString()
+        val db = store.database
+        val table = DBHelper.getInstance(db).getSoupTableName(db, CONTACTS)
+        db.execSQL("CREATE TRIGGER fail_row_delete BEFORE DELETE ON $table BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+        try {
+            assertWriteFails { manager.deleteLocal(SOUP, "local_p") }
+        } finally {
+            db.execSQL("DROP TRIGGER IF EXISTS fail_row_delete")
+        }
+
+        assertEquals(rowsBefore, listOf(record("local_p").toString(), record("local_c", CONTACTS).toString(), record("local_g").toString()))
+        assertEquals(queueBefore, queueEntries().toString())
+    }
+
+    @Test
+    fun test_givenDescendantSoupDroppedOrWithoutIdIndex_whenDeleteLocal_thenSkippedWithoutFailing() {
+        tree()
+        store.dropSoup(CONTACTS)
+
+        manager.deleteLocal(SOUP, "local_p")
+
+        assertEquals(0, count(SOUP))
+        assertEquals(0, count(SyncQueue.QUEUE_SOUP))
+    }
+
+    @Test
+    fun test_givenDescendantSoupWithoutIdIndex_whenDeleteLocal_thenSkippedWithoutFailing() {
+        tree()
+        store.alterSoup(CONTACTS, arrayOf(IndexSpec("Name", SmartStore.Type.string)), true)
+
+        manager.deleteLocal(SOUP, "local_p")
+
+        assertEquals(0, count(SOUP))
+        assertEquals(0, count(SyncQueue.QUEUE_SOUP))
+        assertEquals(1, count(CONTACTS)) // the row of the soup that cannot be searched by Id is left
     }
 
     // endregion
@@ -607,11 +959,14 @@ class LocalWriteTest {
         assertEquals(deleted, record.getBoolean(SyncTarget.LOCALLY_DELETED))
     }
 
-    private fun record(id: String): JSONObject {
-        val rows = store.query(QuerySpec.buildExactQuerySpec(SOUP, "Id", id, null, null, 10), 0)
+    private fun record(id: String, soup: String = SOUP): JSONObject {
+        val rows = store.query(QuerySpec.buildExactQuerySpec(soup, "Id", id, null, null, 10), 0)
         assertEquals(1, rows.length())
         return rows.getJSONObject(0)
     }
+
+    private fun rowOrNull(id: String, soup: String = SOUP): JSONObject? =
+        store.query(QuerySpec.buildExactQuerySpec(soup, "Id", id, null, null, 10), 0).optJSONObject(0)
 
     private fun count(soupName: String) =
         store.countQuery(QuerySpec.buildAllQuerySpec(soupName, null, null, 100))
@@ -652,6 +1007,11 @@ class LocalWriteTest {
         )
     }
 
+    private fun contact(id: String?) = JSONObject()
+        .put("LastName", "last-$id")
+        .put("attributes", JSONObject().put("type", "Contact"))
+        .also { if (id != null) it.put("Id", id) }
+
     private fun account(id: String?) = JSONObject()
         .put("Name", "name-$id")
         .put("attributes", JSONObject().put("type", "Account"))
@@ -661,6 +1021,8 @@ class LocalWriteTest {
         private const val DB_NAME = "localWriteTestDb"
         private const val MODIFICATION_DATE_MESSAGE = "changes must not contain LastModifiedDate: the modification date is set by sync down"
         private const val SOUP = "accounts"
+        private const val CONTACTS = "contacts"
+        private const val SOUP_NO_ID_INDEX = "noIdIndexSoup"
         private const val SOUP_ID_ONLY = "idOnlyAccounts"
     }
 }

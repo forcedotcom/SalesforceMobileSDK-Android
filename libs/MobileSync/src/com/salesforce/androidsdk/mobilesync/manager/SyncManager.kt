@@ -35,6 +35,7 @@ import com.salesforce.androidsdk.mobilesync.target.AdvancedSyncUpTarget
 import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget
 import com.salesforce.androidsdk.mobilesync.target.SyncUpTarget
+import com.salesforce.androidsdk.mobilesync.util.LocalParent
 import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
 import com.salesforce.androidsdk.mobilesync.util.SyncOptions
 import com.salesforce.androidsdk.mobilesync.util.SyncQueue
@@ -747,16 +748,26 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      * dirty flags that flag-based sync up reads, and a queue sync (`QueueSyncUpTarget`) replays the queue,
      * so mixing both on the same soup is unsupported.
      *
+     * With a [parent], the record is linked to a record that is created or already synced: the lookup field
+     * [LocalParent.referenceField] is set to the parent id (kept if it already holds it), and the CREATE entry
+     * records the parent, so that the replay sends the parent first and the record is held back (parked) whenever
+     * its parent is. The parent can itself have a parent, to any depth.
+     *
      * @param soupName Name of the record soup
      * @param record The record to create. It is not modified.
+     * @param parent The parent of the record, if any: its soup must exist and index `Id`, its row must exist and
+     * not be deleted, and a local id must have a queued CREATE. The reference field must be a plain field name (not
+     * empty, internal, `LastModifiedDate`, starting with `_soup` or containing a dot) that is absent or null in the
+     * record, or already holds the parent id.
      * @return The saved record
      * @throws MobileSyncException if the soup is missing or has no `Id` index, the record is
-     * invalid (missing type, non-local or existing `Id`, `_soup*` field, not serializable), or
-     * a write fails. Nothing is written in that case.
+     * invalid (missing type, non-local or existing `Id`, `_soup*` field, not serializable), the parent is invalid
+     * (see above), or a write fails. Nothing is written in that case.
      */
+    @JvmOverloads
     @Throws(MobileSyncException::class)
-    fun createLocal(soupName: String, record: JSONObject): JSONObject {
-        return SyncQueue.createLocal(smartStore, soupName, record, ::registerSyncQueueFeature)
+    fun createLocal(soupName: String, record: JSONObject, parent: LocalParent? = null): JSONObject {
+        return SyncQueue.createLocal(smartStore, soupName, record, parent, ::registerSyncQueueFeature)
     }
 
     /**
@@ -795,13 +806,24 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      *
      * `__local__` and `__locally_deleted__` are set to true; the other flags are unchanged.
      *
+     * Exception: a record that was never sent (local id, queued CREATE) is removed instead, with its descendants
+     * created with [createLocal] and a [LocalParent] (if any), in the same transaction and
+     * without a request: their rows (in any soup that exists and indexes `Id`) and all their queue entries are
+     * deleted, no DELETE entry is queued, and the record is returned as it was stored. This does not apply when the
+     * CREATE of the record or of a descendant was accepted by the server without being confirmed, when one of them
+     * is in flight (its request was sent and the answer is not processed yet: the DELETE queued is remapped to the
+     * server id and sent by the next sync, the descendants are untouched), or when one of
+     * these local ids is used in several soups: the record is then flagged as above. In flight is tracked in memory:
+     * after a process death between the send and the answer nothing is left, and the server may keep the record. A record that only holds the
+     * id in a lookup field set by hand (or in an update) is not removed.
+     *
      * A record soup must use either queue-based or flag-based sync up, never both: this API sets the
      * dirty flags that flag-based sync up reads, and a queue sync (`QueueSyncUpTarget`) replays the queue,
      * so mixing both on the same soup is unsupported.
      *
      * @param soupName Name of the record soup
      * @param id Id of the record (local or server id)
-     * @return The saved (flagged) record
+     * @return The saved (flagged) record, or the removed record for an unsent record
      * @throws MobileSyncException if the soup is missing or has no `Id` index, the record is
      * missing or already flagged deleted, or a write fails. Nothing is written in that case.
      */

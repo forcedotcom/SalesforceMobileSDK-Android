@@ -84,7 +84,10 @@ object SyncQueue {
     const val LAST_ERROR = "lastError"
     const val ATTEMPTS = "attempts"
 
-    /** Reserved, never written by the write API yet */
+    /**
+     * Local id of the parent of a queued CREATE, written by createLocal with a LocalParent (and read by replay,
+     * which remaps it and parks the entry while the parent is blocked). Never written for UPDATE or DELETE entries.
+     */
     const val PARENT_REF = "parentRef"
 
     /** Index specs of the queue soup: the single source of truth for registration and validation */
@@ -165,6 +168,7 @@ object SyncQueue {
         store: SmartStore,
         soupName: String,
         record: JSONObject,
+        parent: LocalParent? = null,
         onSoupChecked: () -> Unit = {},
     ): JSONObject {
         checkRecordSoup(store, soupName)
@@ -212,12 +216,13 @@ object SyncQueue {
                 }
                 candidate
             }
+            val parentRef = if (parent != null) linkToParent(store, soupName, id, parent, copy, changes) else null
             copy.put(ID_FIELD, id)
             setFlags(copy, created = true, updated = false, deleted = false)
             copy.remove(SyncTarget.LAST_ERROR)
             val saved = store.create(soupName, copy, false)
                 ?: throw MobileSyncException("Failed to create record in $soupName")
-            appendEntry(store, soupName, id, sobjectType, Kind.CREATE, changes, imprecise)
+            appendEntry(store, soupName, id, sobjectType, Kind.CREATE, changes, imprecise, parentRef)
             saved
         }
     }
@@ -235,7 +240,8 @@ object SyncQueue {
         if (store.hasSoup(QUEUE_SOUP)) result.addAll(queryAll(store, sql) { row -> row.getString(0) })
         for (other in store.allSoupNames) {
             if (other != soupName && other != QUEUE_SOUP && store.hasIndexForPath(other, ID_FIELD) &&
-                store.lookupSoupEntryId(other, ID_FIELD, id) != -1L
+                // A query, not lookupSoupEntryId: that one throws when several rows have the id
+                store.query(QuerySpec.buildExactQuerySpec(other, ID_FIELD, id, null, null, 1), 0).length() > 0
             ) {
                 result.add(other)
             }
@@ -283,17 +289,151 @@ object SyncQueue {
         }
     }
 
+    /**
+     * Validates [parent] for the new record [id] and writes the link into [copy] and [changes]; returns the
+     * `parentRef` of the CREATE entry (the id of the parent row as stored). Runs inside the transaction.
+     */
+    private fun linkToParent(store: SmartStore, soupName: String, id: String, parent: LocalParent, copy: JSONObject, changes: JSONObject): String {
+        if (!store.hasSoup(parent.soupName)) {
+            throw MobileSyncException("Parent soup ${parent.soupName} does not exist")
+        }
+        if (!store.hasIndexForPath(parent.soupName, ID_FIELD)) {
+            throw MobileSyncException("Parent soup ${parent.soupName} must have an index on $ID_FIELD")
+        }
+        val field = parent.referenceField
+        if (field.isEmpty() || field in INTERNAL_FIELDS || field.startsWith("_soup") || field.contains('.') ||
+            field == MODIFICATION_DATE_FIELD
+        ) {
+            throw MobileSyncException("Invalid reference field: '$field'")
+        }
+        val parentEntryId = store.lookupSoupEntryId(parent.soupName, ID_FIELD, parent.id)
+        if (parentEntryId == -1L) {
+            throw MobileSyncException("Parent ${parent.id} does not exist in ${parent.soupName}")
+        }
+        val parentRow = store.retrieve(parent.soupName, parentEntryId).optJSONObject(0)
+            ?: throw MobileSyncException("Parent ${parent.id} could not be read from ${parent.soupName}")
+        if (parentRow.optBoolean(SyncTarget.LOCALLY_DELETED, false)) {
+            throw MobileSyncException("Parent ${parent.id} in ${parent.soupName} is deleted")
+        }
+        if (SyncTarget.isLocalId(parent.id) &&
+            entriesAfter(store, parent.soupName, parent.id, -1).none { it.optString(KIND) == Kind.CREATE.name }
+        ) {
+            throw MobileSyncException("Parent ${parent.id} in ${parent.soupName} has no queued create")
+        }
+        if (id == parent.id) {
+            throw MobileSyncException("A record cannot be its own parent: $id")
+        }
+        val current = if (copy.isNull(field)) null else copy.get(field)
+        if (current != null && current != parent.id) {
+            throw MobileSyncException("Record has $field = $current, which differs from the parent id ${parent.id}")
+        }
+        copy.put(field, parent.id)
+        changes.put(field, parent.id)
+        return parentRow.optString(ID_FIELD, parent.id)
+    }
+
+    /**
+     * Deletes a record. An unsent record (local id, queued CREATE) is removed with its `parentRef` descendants, if any,
+     * and all their queue entries, without a request, unless the CREATE of one of them is in flight (its request was
+     * sent and the answer is not processed yet: the record may exist on the server); any other record is flagged as
+     * deleted and a DELETE entry is queued.
+     */
     internal fun deleteLocal(store: SmartStore, soupName: String, id: String, onSoupChecked: () -> Unit = {}): JSONObject {
         checkRecordSoup(store, soupName)
         onSoupChecked()
         return inTransaction(store, soupName) {
             val (entryId, record) = findRecord(store, soupName, id)
-            record.put(SyncTarget.LOCAL, true)
-            record.put(SyncTarget.LOCALLY_DELETED, true)
-            val saved = store.update(soupName, record, entryId, false)
-                ?: throw MobileSyncException("Failed to delete record $id in $soupName")
-            appendEntry(store, soupName, id, objectType(record), Kind.DELETE, null)
-            saved
+            val tree = unsentTree(store, soupName, id)
+            if (tree != null) {
+                for ((treeSoup, treeId) in tree) {
+                    deleteEntriesForRecord(store, treeSoup, treeId)
+                }
+                for ((treeSoup, treeId) in tree) {
+                    if (store.hasSoup(treeSoup) && store.hasIndexForPath(treeSoup, ID_FIELD)) {
+                        val rowId = store.lookupSoupEntryId(treeSoup, ID_FIELD, treeId)
+                        if (rowId != -1L) store.delete(treeSoup, rowId)
+                    }
+                }
+                record
+            } else {
+                record.put(SyncTarget.LOCAL, true)
+                record.put(SyncTarget.LOCALLY_DELETED, true)
+                val saved = store.update(soupName, record, entryId, false)
+                    ?: throw MobileSyncException("Failed to delete record $id in $soupName")
+                appendEntry(store, soupName, id, objectType(record), Kind.DELETE, null)
+                saved
+            }
+        }
+    }
+
+    /**
+     * Returns the (soup, id) of the record and its `parentRef` descendants when the record is unsent (local id,
+     * queued CREATE, not acceptedUnresolved) and the whole tree can safely be removed, else null.
+     */
+    private fun unsentTree(store: SmartStore, soupName: String, id: String): List<Pair<String, String>>? {
+        if (!SyncTarget.isLocalId(id)) return null
+        val own = entriesAfter(store, soupName, id, -1)
+        val create = own.firstOrNull { it.optString(KIND) == Kind.CREATE.name } ?: return null
+        if (create.optBoolean(ACCEPTED_UNRESOLVED, false)) return null
+        if (isInFlight(store, soupName, id)) return null
+        val result = ArrayList<Pair<String, String>>()
+        result.add(soupName to id)
+        var next = 0
+        while (next < result.size) {
+            val parentId = result[next++].second
+            val where = "{$QUEUE_SOUP:$PARENT_REF} = '${sqlEscape(parentId)}' AND {$QUEUE_SOUP:$KIND} = '${Kind.CREATE.name}'"
+            for (child in queryBySequence(store, SOUP_COLUMN, where, ::soupRow)) {
+                if (child.optBoolean(ACCEPTED_UNRESOLVED, false)) return null
+                val node = child.getString(SOUP_NAME) to child.getString(RECORD_ID)
+                if (isInFlight(store, node.first, node.second)) return null
+                if (node !in result) result.add(node)
+            }
+        }
+        for ((treeSoup, treeId) in result) {
+            // A local id used in several soups is ambiguous: keep today's behavior
+            if (soupsUsingId(store, treeSoup, treeId).any { it != treeSoup }) return null
+        }
+        return result
+    }
+
+    // endregion
+
+    // region In-flight CREATEs
+
+    /**
+     * CREATEs whose request was sent and whose answer is not processed yet, per store (by database path), as
+     * "soup NUL record id". In memory only: after a process death between the send and the answer nothing is
+     * left, which is the same window as an accepted CREATE whose answer was lost.
+     */
+    private val inFlightCreates = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+
+    private fun inFlightKey(soupName: String, recordId: String) = "$soupName\u0000$recordId"
+
+    internal fun isInFlight(store: SmartStore, soupName: String, recordId: String): Boolean =
+        inFlightCreates[store.database.path]?.contains(inFlightKey(soupName, recordId)) == true
+
+    /**
+     * Marks the CREATE of a record as in flight, right before its request is sent. Done under the monitor of
+     * the database, like [inTransaction], with the entry read again: a [deleteLocal] that ran before removed the
+     * entry (false is returned: nothing must be sent), one that runs after sees the mark.
+     */
+    internal fun markInFlight(store: SmartStore, entryId: Long, soupName: String, recordId: String): Boolean =
+        synchronized(store.database) {
+            val entry = readEntry(store, entryId)
+            if (entry == null || entry.optString(STATUS) != Status.PENDING.name) return false
+            val key = inFlightKey(soupName, recordId)
+            inFlightCreates.compute(store.database.path!!) { _, set ->
+                (set ?: java.util.concurrent.ConcurrentHashMap.newKeySet<String>()).also { it.add(key) }
+            }
+            true
+        }
+
+    /** Clears the mark of [markInFlight], whatever the outcome of the request (idempotent; drops the empty bucket of the store) */
+    internal fun clearInFlight(store: SmartStore, soupName: String, recordId: String) {
+        val key = inFlightKey(soupName, recordId)
+        inFlightCreates.computeIfPresent(store.database.path!!) { _, set ->
+            set.remove(key)
+            if (set.isEmpty()) null else set
         }
     }
 
@@ -817,7 +957,8 @@ object SyncQueue {
         sobjectType: String?,
         kind: Kind,
         changes: JSONObject?,
-        imprecise: org.json.JSONArray? = null
+        imprecise: org.json.JSONArray? = null,
+        parentRef: String? = null,
     ) {
         val entry = JSONObject().apply {
             put(SEQUENCE, 0L) // replaced by the soup entry id below
@@ -825,6 +966,7 @@ object SyncQueue {
             put(RECORD_ID, recordId)
             sobjectType?.let { put(SOBJECT_TYPE, it) }
             put(KIND, kind.name)
+            parentRef?.let { put(PARENT_REF, it) }
             changes?.let { put(CHANGES, it) }
             imprecise?.takeIf { it.length() > 0 }?.let { put(IMPRECISE_FIELDS, it) }
             put(STATUS, Status.PENDING.name)

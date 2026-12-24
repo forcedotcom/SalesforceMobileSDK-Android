@@ -253,7 +253,7 @@ class QueueSyncUpTaskTest {
     @Test
     fun test_givenAcceptedUnresolvedUpsertThenRejectedOnNextRun_whenSyncUp_thenDeleteIntentStillSurvives() {
         manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
-        manager.deleteLocal(ACCOUNTS, "local_1")
+        seedDelete(ACCOUNTS, "local_1")
         client.responder = {
             if (it.method == RestRequest.RestMethod.PATCH) Reply(204, "") else Reply(404, "not found")
         }
@@ -317,7 +317,7 @@ class QueueSyncUpTaskTest {
     @Test
     fun test_givenUpsertAnswering204AndUnresolvedIdWithQueuedDelete_whenSyncUp_thenDeleteIntentSurvives() {
         manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
-        manager.deleteLocal(ACCOUNTS, "local_1")
+        seedDelete(ACCOUNTS, "local_1")
         client.responder = {
             if (it.method == RestRequest.RestMethod.PATCH) Reply(204, "") else Reply(404, "not found")
         }
@@ -417,7 +417,7 @@ class QueueSyncUpTaskTest {
     @Test
     fun test_givenDeleteOfUnsentRecord_whenSyncUp_thenNoServerCallForTheDelete() {
         manager.createLocal(ACCOUNTS, account("local_1"))
-        manager.deleteLocal(ACCOUNTS, "local_1")
+        seedDelete(ACCOUNTS, "local_1")
 
         val sync = runQueueSync()
 
@@ -431,7 +431,7 @@ class QueueSyncUpTaskTest {
     @Test
     fun test_givenRejectedCreateThenDelete_whenSyncUp_thenLocalOnlyDeleteIsNotDeferredAndCleansEverything() {
         manager.createLocal(ACCOUNTS, account("local_1"))
-        manager.deleteLocal(ACCOUNTS, "local_1")
+        seedDelete(ACCOUNTS, "local_1")
         client.responder = { Reply(400, "bad") }
 
         val sync = runQueueSync()
@@ -459,7 +459,7 @@ class QueueSyncUpTaskTest {
     @Test
     fun test_givenDeleteOfLocalIdWithParkedEntry_whenSyncUp_thenNoServerCallAndAllEntriesGone() {
         manager.createLocal(ACCOUNTS, account("local_1"))
-        manager.deleteLocal(ACCOUNTS, "local_1")
+        seedDelete(ACCOUNTS, "local_1")
         park(0)
 
         val sync = runQueueSync()
@@ -779,7 +779,7 @@ class QueueSyncUpTaskTest {
     @Test
     fun test_givenCreateThenDelete_whenSyncUp_thenStaysDeletedFlaggedUntilDeleteReplays() {
         manager.createLocal(ACCOUNTS, account("local_1"))
-        manager.deleteLocal(ACCOUNTS, "local_1")
+        seedDelete(ACCOUNTS, "local_1")
         client.nextIds.add("001S")
         var duringDelete: JSONObject? = null
         client.onRequest = { if (client.requests.size == 2) duringDelete = findRecord(ACCOUNTS, "001S") }
@@ -812,7 +812,7 @@ class QueueSyncUpTaskTest {
         manager.createLocal(ACCOUNTS, account("local_a"))
         manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_a").put("Other", "local_zzz"))
         manager.updateLocal(ACCOUNTS, "local_a", JSONObject().put("Phone", "555"))
-        manager.deleteLocal(ACCOUNTS, "local_a")
+        seedDelete(ACCOUNTS, "local_a")
         var seen: List<JSONObject>? = null
         client.nextIds.add("001SA")
         // Stop the sync at its second request: the CREATE of the account was replayed and rewrote the queue
@@ -2009,7 +2009,7 @@ class QueueSyncUpTaskTest {
     fun test_givenLocalIdDeleteBetweenDeferredUpserts_whenSyncUp_thenLookedUpOnce() {
         val lookups = countLookupsAroundEntry(null) {
             manager.createLocal(ACCOUNTS, account("local_x"))
-            manager.deleteLocal(ACCOUNTS, "local_x")
+            seedDelete(ACCOUNTS, "local_x")
         }
         assertEquals(1, lookups)
     }
@@ -2746,7 +2746,7 @@ class QueueSyncUpTaskTest {
     @Test
     fun test_givenUpsertAnswering201WithUnusableBody_whenRejectedNextRun_thenDeleteIntentSurvives() {
         manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
-        manager.deleteLocal(ACCOUNTS, "local_1")
+        seedDelete(ACCOUNTS, "local_1")
         client.responder = { if (it.method == RestRequest.RestMethod.PATCH) Reply(201, "not json") else Reply(404, "not found") }
         assertEquals(SyncState.Status.FAILED, runQueueSync(QueueSyncUpTarget("ExtId__c")).status)
         assertTrue(queueEntries().getJSONObject(0).optBoolean(SyncQueue.ACCEPTED_UNRESOLVED))
@@ -2780,7 +2780,7 @@ class QueueSyncUpTaskTest {
 
     private fun assertAcceptedSurvivesNextRejection(lookupReply: Reply) {
         manager.createLocal(ACCOUNTS, account("local_1").put("ExtId__c", "ext-1"))
-        manager.deleteLocal(ACCOUNTS, "local_1")
+        seedDelete(ACCOUNTS, "local_1")
         client.responder = {
             if (it.method == RestRequest.RestMethod.PATCH) Reply(204, "") else lookupReply
         }
@@ -2910,6 +2910,28 @@ class QueueSyncUpTaskTest {
     // region Helpers
 
     /** Marks the queue entry at [index] (in sequence order) as parked */
+    /**
+     * Queues a DELETE of an unsent record the way a write made before deleteLocal removed unsent records would have:
+     * the row is flagged deleted and a DELETE entry follows its CREATE (deleteLocal itself now removes such a record).
+     */
+    private fun seedDelete(soupName: String, id: String) {
+        val row = findRecord(soupName, id)!!
+        row.put(SyncTarget.LOCAL, true)
+        row.put(SyncTarget.LOCALLY_DELETED, true)
+        store.update(soupName, row, row.getLong(SmartStore.SOUP_ENTRY_ID))
+        val entry = JSONObject()
+            .put(SyncQueue.SEQUENCE, 0L)
+            .put(SyncQueue.SOUP_NAME, soupName)
+            .put(SyncQueue.RECORD_ID, id)
+            .put(SyncQueue.SOBJECT_TYPE, row.getJSONObject("attributes").getString("type"))
+            .put(SyncQueue.KIND, "DELETE")
+            .put(SyncQueue.STATUS, "PENDING")
+            .put(SyncQueue.ATTEMPTS, 0)
+        val created = store.create(SyncQueue.QUEUE_SOUP, entry, false)
+        created.put(SyncQueue.SEQUENCE, created.getLong(SmartStore.SOUP_ENTRY_ID))
+        store.update(SyncQueue.QUEUE_SOUP, created, created.getLong(SmartStore.SOUP_ENTRY_ID), false)
+    }
+
     private fun park(index: Int) {
         val entry = queueEntries().getJSONObject(index)
         SyncQueue.park(store, listOf(entry.getLong(SmartStore.SOUP_ENTRY_ID)))
