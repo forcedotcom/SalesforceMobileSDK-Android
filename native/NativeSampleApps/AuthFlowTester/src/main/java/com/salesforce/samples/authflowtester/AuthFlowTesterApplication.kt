@@ -28,6 +28,8 @@ package com.salesforce.samples.authflowtester
 
 import android.app.Application
 import com.salesforce.androidsdk.app.SalesforceSDKManager
+import com.salesforce.samples.authflowtester.AppAttestationControls.install
+import com.salesforce.samples.authflowtester.AppAttestationControls.loadProject
 
 class AuthFlowTesterApplication : Application() {
 
@@ -37,10 +39,13 @@ class AuthFlowTesterApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        SalesforceSDKManager.initNative(
-            applicationContext,
-            AuthFlowTesterActivity::class.java,
-        )
+        val project = loadProject(this)
+        if (project == null) {
+            SalesforceSDKManager.initNative(applicationContext, AuthFlowTesterActivity::class.java)
+        } else {
+            SalesforceSDKManager.initNative(applicationContext, AuthFlowTesterActivity::class.java, project)
+        }
+        install(this)
 
         with(SalesforceSDKManager.getInstance()) {
             registerUsedAppFeature(FEATURE_APP_USES_KOTLIN)

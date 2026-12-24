@@ -100,6 +100,7 @@ import com.salesforce.androidsdk.app.Features.FEATURE_NATIVE_LOGIN
 import com.salesforce.androidsdk.app.SalesforceSDKManager.Theme.DARK
 import com.salesforce.androidsdk.app.SalesforceSDKManager.Theme.SYSTEM_DEFAULT
 import com.salesforce.androidsdk.auth.AppAttestationClient
+import com.salesforce.androidsdk.auth.AppAttestationInitialization
 import com.salesforce.androidsdk.auth.AuthenticatorService.KEY_BEACON_CHILD_CONSUMER_KEY
 import com.salesforce.androidsdk.auth.AuthenticatorService.KEY_BEACON_CHILD_CONSUMER_SECRET
 import com.salesforce.androidsdk.auth.AuthenticatorService.KEY_CONTENT_SID
@@ -123,6 +124,8 @@ import com.salesforce.androidsdk.auth.OAuth2.revokeRefreshToken
 import com.salesforce.androidsdk.auth.RemoteAccessConsumerKeyProvider
 import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager
 import com.salesforce.androidsdk.auth.dpop.DPoPNonceCache
+import com.salesforce.androidsdk.auth.idp.interfaces.IDPManager
+import com.salesforce.androidsdk.auth.idp.interfaces.SPManager
 import com.salesforce.androidsdk.config.AdminPermsManager
 import com.salesforce.androidsdk.config.AdminSettingsManager
 import com.salesforce.androidsdk.config.BootConfig.getBootConfig
@@ -173,6 +176,7 @@ import com.salesforce.androidsdk.util.SalesforceSDKLogger.w
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers.Default
 import kotlinx.coroutines.Dispatchers.Main
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -188,8 +192,6 @@ import java.util.regex.Pattern
 import kotlin.time.Duration.Companion.milliseconds
 import com.salesforce.androidsdk.auth.idp.IDPManager as DefaultIDPManager
 import com.salesforce.androidsdk.auth.idp.SPManager as DefaultSPManager
-import com.salesforce.androidsdk.auth.idp.interfaces.IDPManager
-import com.salesforce.androidsdk.auth.idp.interfaces.SPManager
 import com.salesforce.androidsdk.auth.interfaces.NativeLoginManager as NativeLoginManagerInterface
 import com.salesforce.androidsdk.security.interfaces.BiometricAuthenticationManager as BiometricAuthenticationManagerInterface
 import com.salesforce.androidsdk.security.interfaces.ScreenLockManager as ScreenLockManagerInterface
@@ -206,9 +208,9 @@ import com.salesforce.androidsdk.security.interfaces.ScreenLockManager as Screen
  * @param context The Android context
  * @param mainActivity Activity that should be launched after the login flow
  * @param loginActivity Login activity
- * @param googleCloudProjectId The Google Cloud Project ID to use with
- * Google Play Integrity API and Salesforce App Attestation or null to
- * disable both features
+ * @param googleCloudProjectNumber The numeric Google Cloud project number for
+ * Google Play Integrity API and Salesforce App Attestation, or null to leave
+ * App Attestation unconfigured. This is not the string Google Cloud project ID
  */
 open class SalesforceSDKManager protected constructor(
     @JvmField
@@ -216,7 +218,7 @@ open class SalesforceSDKManager protected constructor(
     mainActivity: Class<out Activity>,
     private val loginActivity: Class<out Activity>? = null,
     internal val nativeLoginActivity: Class<out Activity>? = null,
-    googleCloudProjectId: Long? = null,
+    googleCloudProjectNumber: Long? = null,
 ) : DefaultLifecycleObserver {
 
     @JvmOverloads
@@ -224,13 +226,13 @@ open class SalesforceSDKManager protected constructor(
         context: Context,
         mainActivity: Class<out Activity>,
         loginActivity: Class<out Activity>? = null,
-        googleCloudProjectId: Long? = null,
+        googleCloudProjectNumber: Long? = null,
     ) : this(
         context = context,
         mainActivity = mainActivity,
         loginActivity = loginActivity,
         nativeLoginActivity = null,
-        googleCloudProjectId = googleCloudProjectId
+        googleCloudProjectNumber = googleCloudProjectNumber
     )
 
     /** The Android context */
@@ -290,36 +292,109 @@ open class SalesforceSDKManager protected constructor(
         get() = debugLoginSettings.mode == AuthenticationMode.NATIVE
 
     /**
-     * The client side implementation of the Salesforce App Attestation External
-     * Client App (ECA) Plugin or null when Salesforce App Attestation is
-     * disabled.
+     * The shared App Attestation client, or null when no Google Cloud project
+     * number is configured.
      *
-     * This property is not intended for public use outside of Salesforce Mobile
-     * SDK
+     * Construction is synchronized and starts asynchronous Google Play
+     * Integrity Token Provider preparation. Successful construction is cached;
+     * synchronous construction failures remain retryable on later access.
      *
-     * TODO: Make this Kotlin-internal once it is no longer referenced by Java. ECJ20260420
+     * Access is independent of [appAttestationEnabled] and does not wait for
+     * Google Play Integrity Token Provider preparation to complete.
      */
-    val appAttestationClient: AppAttestationClient? by lazy {
-        googleCloudProjectId?.let { createAppAttestationClient(it) }
+    internal val appAttestationClient by lazy {
+        googleCloudProjectNumber?.let { createAppAttestationClient(it) }
     }
 
     /**
-     * Creates the Salesforce App Attestation ECA Plugin Client for the selected
-     * Google Cloud Project ID.  When using Salesforce App Attestation, this
-     * value must match the linked Google Cloud Project ID for the app in Google
-     * Play Console's Play Integrity API and provided to the Salesforce App
-     * Attestation External Client App Plugin.
+     * The shared App Attestation client when [appAttestationEnabled] is
+     * currently true, or null when App Attestation is disabled or no Google
+     * Cloud project number is configured.
      *
-     * @param googleCloudProjectId The Google Cloud Project ID or null to
-     * disable Salesforce App Attestation
+     * Reads [appAttestationEnabled] on each access. When true, accesses
+     * [appAttestationClient], constructing the shared App Attestation client if
+     * needed.
+     */
+    internal val appAttestationClientIfEnabled
+        get() = if (appAttestationEnabled) appAttestationClient else null
+
+    /**
+     * Whether a Google Cloud project number is configured for App Attestation.
+     */
+    private val appAttestationConfigured = googleCloudProjectNumber != null
+
+    /**
+     * Enables App Attestation for subsequent OAuth token operations and OAuth
+     * authorization URL generation. Defaults to true when a Google Cloud
+     * project number is configured for App Attestation, otherwise false.
+     * Assigning true without a Google Cloud project number leaves App
+     * Attestation disabled and logs a warning.
+     *
+     * Browser authorization captures this value before constructing its URL
+     * and retains it for code exchange. Refresh and direct token requests
+     * capture it at logical token-operation entry. Changes after capture
+     * affect later operations only.
+     *
+     * Assigning false prevents new Salesforce App Attestation ECA Plug-In
+     * challenge requests, Google Play Integrity Token requests and App
+     * Attestation generation. It removes App Attestation's requirement to
+     * select OAuth web-server flow. Independent browser and OAuth flow settings
+     * stay unchanged. Assigning false does not cancel an in-flight OAuth token
+     * operation or discard an existing Google Play Integrity Token Provider.
+     *
+     * Changing this property does not construct or replace the shared App
+     * Attestation client, change the Google Cloud project number, or start or
+     * wait for Google Play Integrity Token Provider preparation.
+     */
+    @Volatile
+    var appAttestationEnabled = appAttestationConfigured
+        set(value) {
+            if (value && !appAttestationConfigured) {
+                w(TAG, "App Attestation remains disabled: no numeric Google Cloud project number was supplied as googleCloudProjectNumber during SDK initialization")
+                return
+            }
+            field = value
+        }
+
+    /**
+     * Creates the shared App Attestation client if needed. App Attestation
+     * client construction starts asynchronous Google Play Integrity Token
+     * Provider preparation for the configured Google Cloud project number,
+     * independently of [appAttestationEnabled].
+     *
+     * Does nothing when no Google Cloud project number is configured. Reuses an
+     * existing App Attestation client without restarting preparation. Returns
+     * without waiting for Google Play Integrity Token Provider preparation to
+     * complete. Logs synchronous runtime failures and returns, leaving failed
+     * App Attestation client construction retryable on later access. Fatal
+     * errors propagate.
+     */
+    private fun startAppAttestationWarmup() {
+        if (!appAttestationConfigured) return
+        try {
+            AppAttestationInitialization.start(this)
+        } catch (exception: RuntimeException) {
+            w(TAG, "Unable to start Google Play Integrity Token Provider preparation (${exception.javaClass.simpleName}: ${exception.message.orEmpty()}); later App Attestation client access can retry", exception)
+        }
+    }
+
+    /**
+     * Creates the Salesforce App Attestation External Client App (ECA) Plugin
+     * Client for the selected numeric Google Cloud project number. This must
+     * match the project linked to the app's Play Integrity API configuration in
+     * Google Play Console and supplied to the Salesforce App Attestation ECA
+     * Plugin.
+     *
+     * @param googleCloudProjectNumber The numeric Google Cloud project number,
+     * or null to leave App Attestation unconfigured; not the string project ID
      */
     fun createAppAttestationClient(
-        googleCloudProjectId: Long? = null
-    ) = googleCloudProjectId?.let { appAttestationGoogleCloudProjectId ->
+        googleCloudProjectNumber: Long? = null
+    ) = googleCloudProjectNumber?.let { appAttestationGoogleCloudProjectNumber ->
         AppAttestationClient(
             context = appContext,
             deviceId = deviceId,
-            googleCloudProjectId = appAttestationGoogleCloudProjectId,
+            googleCloudProjectNumber = appAttestationGoogleCloudProjectNumber,
             remoteAccessConsumerKeyProvider = RemoteAccessConsumerKeyProvider { loginServer ->
                 resolveOAuthConfigForLoginServer(loginServer).consumerKey
             },
@@ -2092,7 +2167,7 @@ open class SalesforceSDKManager protected constructor(
                 )
                 additionalSections.add(
                     DevSupportInfo.parseAppAttestationSection(
-                        appAttestationClient = appAttestationClient,
+                        appAttestationClient = appAttestationClientIfEnabled,
                         currentUser = currentUser,
                         aaFeatureActive = currentUser != null && isUserFeatureRegistered(Features.FEATURE_APP_ATTESTATION, currentUser),
                     )
@@ -2361,16 +2436,17 @@ open class SalesforceSDKManager protected constructor(
          * @param context The Android context
          * @param mainActivity The app's main activity class
          * @param loginActivity The app login activity class
-         * @param googleCloudProjectId The Google Cloud Project ID to use with
-         * Google Play Integrity API and Salesforce App Attestation or null to
-         * disable both features
+         * @param googleCloudProjectNumber The numeric Google Cloud project
+         * number for Google Play Integrity API and Salesforce App Attestation,
+         * or null to leave App Attestation unconfigured; not the string
+         * project ID
          */
         private fun init(
             context: Context,
             mainActivity: Class<out Activity>,
             loginActivity: Class<out Activity>? = null,
             nativeLoginActivity: Class<out Activity>? = null,
-            googleCloudProjectId: Long? = null,
+            googleCloudProjectNumber: Long? = null,
         ) {
             if (INSTANCE == null) {
                 INSTANCE = SalesforceSDKManager(
@@ -2378,7 +2454,7 @@ open class SalesforceSDKManager protected constructor(
                     mainActivity,
                     loginActivity,
                     nativeLoginActivity,
-                    googleCloudProjectId,
+                    googleCloudProjectNumber,
                 )
                 // Hydrate after INSTANCE is set — UserAccountManager.getInstance() checks
                 // SalesforceSDKManager.getInstance() internally, which requires INSTANCE != null.
@@ -2407,6 +2483,14 @@ open class SalesforceSDKManager protected constructor(
 
             // Initializes the HTTP client
             HttpAccess.init(context)
+
+            /*
+             * The shared App Attestation client starts asynchronous Google Play
+             * Integrity Token Provider preparation independently of
+             * appAttestationEnabled. SDK initialization does not wait for
+             * Google Play Integrity Token Provider preparation to complete.
+             */
+            INSTANCE?.startAppAttestationWarmup()
 
             // Enables IDP login flow if it's set through MDM
             val runtimeConfig = getRuntimeConfig(context)
@@ -2483,19 +2567,20 @@ open class SalesforceSDKManager protected constructor(
          *
          * @param context The Android context
          * @param mainActivity The app's main activity class
-         * @param googleCloudProjectId The Google Cloud Project ID to use with
-         * Google Play Integrity API and Salesforce App Attestation
+         * @param googleCloudProjectNumber The numeric Google Cloud project
+         * number for Google Play Integrity API and Salesforce App Attestation;
+         * not the string Google Cloud project ID
          */
         @JvmStatic
         fun initNative(
             context: Context,
             mainActivity: Class<out Activity>,
-            googleCloudProjectId: Long,
+            googleCloudProjectNumber: Long,
         ) = init(
             context,
             mainActivity,
             LoginActivity::class.java,
-            googleCloudProjectId = googleCloudProjectId,
+            googleCloudProjectNumber = googleCloudProjectNumber,
         )
 
         /**
@@ -2637,7 +2722,7 @@ open class SalesforceSDKManager protected constructor(
             val loginServer = (loginServerUrl ?: loginServerManager.selectedLoginServer.url).trim()
             val isInvalidServer = !isHttpsUrl(loginServer) || loginServer.toHttpUrlOrNull() == null
 
-            when {
+            val apiHostName = when {
                 loginServer == WELCOME_LOGIN_URL || isInvalidServer -> {
                     // The Welcome Discovery host and malformed servers are never forced into advanced authentication
                     setBrowserLoginEnabled(
@@ -2646,7 +2731,7 @@ open class SalesforceSDKManager protected constructor(
                     )
 
                     // Disable Salesforce App Attestation for login servers that are not My Domain servers.
-                    appAttestationClient?.apiHostName = null
+                    null
                 }
                 LoginServerManager.isPoolServer(loginServer) -> {
                     // Standard login servers have no auth-config to source a shared-session value from, so
@@ -2657,7 +2742,7 @@ open class SalesforceSDKManager protected constructor(
                     )
 
                     // Disable Salesforce App Attestation for login servers that are not My Domain servers.
-                    appAttestationClient?.apiHostName = null
+                    null
                 }
                 else -> getMyDomainAuthConfig(httpAccess, loginServer).let { authConfig ->
                     setBrowserLoginEnabled(
@@ -2666,11 +2751,16 @@ open class SalesforceSDKManager protected constructor(
                     )
 
                     // Consider enabling Salesforce App Attestation for login servers that are My Domain servers.
-                    appAttestationClient?.apiHostName = loginServer.toUri().host
+                    loginServer.toUri().host
                 }
             }
+
+            val client = appAttestationClient
+            ensureActive()
+            client?.apiHostName = apiHostName
         }
 
+        ensureActive()
         completion.invoke()
     }
 }

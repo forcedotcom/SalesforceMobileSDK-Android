@@ -1,3 +1,5 @@
+import com.android.build.api.attributes.BuildTypeAttr
+
 plugins {
     android
     `kotlin-android`
@@ -6,7 +8,12 @@ plugins {
 }
 
 dependencies {
-    implementation(project(":libs:SalesforceSDK"))
+    implementation(project(":libs:SalesforceSDK")) {
+        // Test controls require SDK debug in both test-app build types.
+        attributes {
+            attribute(BuildTypeAttr.ATTRIBUTE, objects.named(BuildTypeAttr::class.java, "debug"))
+        }
+    }
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.compose.runtime.android)
     implementation(libs.androidx.core.ktx)

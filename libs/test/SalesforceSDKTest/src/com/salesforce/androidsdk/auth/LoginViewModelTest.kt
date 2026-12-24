@@ -33,6 +33,11 @@ import androidx.lifecycle.Observer
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.salesforce.androidsdk.R.string.oauth_display_type
+import com.salesforce.androidsdk.app.Features.FEATURE_AUTH_TYPE_NATIVE
+import com.salesforce.androidsdk.app.Features.FEATURE_AUTH_TYPE_USER_AGENT_HYBRID
+import com.salesforce.androidsdk.app.Features.FEATURE_AUTH_TYPE_USER_AGENT_NON_HYBRID
+import com.salesforce.androidsdk.app.Features.FEATURE_AUTH_TYPE_WEB_SERVER_HYBRID
+import com.salesforce.androidsdk.app.Features.FEATURE_AUTH_TYPE_WEB_SERVER_NON_HYBRID
 import com.salesforce.androidsdk.app.SalesforceSDKManager
 import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager
 import com.salesforce.androidsdk.config.BootConfig
@@ -50,28 +55,40 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
+import io.mockk.mockkStatic
 import io.mockk.slot
 import io.mockk.spyk
 import io.mockk.unmockkObject
-import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
 import io.mockk.verify
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Dispatchers.Unconfined
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import okhttp3.Call
+import okhttp3.FormBody
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol.HTTP_1_1
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -93,6 +110,13 @@ class LoginViewModelTest {
     private val bootConfig = BootConfig.getBootConfig(context)
     private lateinit var viewModel: LoginViewModel
     private var originalBrowserLoginEnabled = false
+
+    /**
+     * The force-browser preference restored after each URL-selection test.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private var originalForceAdvancedAuthentication = false
     private var originalUseDPoP = false
     private val pendingServerObserver = Observer<String> {
         // This completes the validation of the pending login server usually performed by the
@@ -102,16 +126,19 @@ class LoginViewModelTest {
     private val noOpObserver = Observer<String?> { }
 
     @Before
+    @Suppress("DEPRECATION") // Pins the legacy force-browser preference for URL tests.
     fun setup() {
         Dispatchers.setMain(testDispatcher)
 
-        // These tests assert on loginUrl, the WebView authorization URL.  In SDK 14.0 the shared
-        // singleton defaults forceAdvancedAuthentication (and therefore isBrowserLoginEnabled) to
-        // true, which routes login through a Custom Tab and blanks loginUrl.  Pin browser login off
-        // so the default VM exercises the WebView path these tests expect.  Tests that specifically
-        // exercise the Custom Tab / browser-login path set the flag themselves or use a mock manager.
+        /*
+         * Keep URL tests in the WebView unless a case selects browser login.
+         * Pin the force-browser preference too, so authentication configuration
+         * cannot re-enable browser routing after isBrowserLoginEnabled is set.
+         */
         val sdkManager = SalesforceSDKManager.getInstance()
         originalBrowserLoginEnabled = sdkManager.isBrowserLoginEnabled
+        originalForceAdvancedAuthentication = sdkManager.forceAdvancedAuthentication
+        sdkManager.forceAdvancedAuthentication = false
         sdkManager.isBrowserLoginEnabled = false
 
         // SDK 14.0 also defaults useDPoP to true, which appends a dpop_jkt param to the authorization
@@ -136,6 +163,7 @@ class LoginViewModelTest {
     }
 
     @After
+    @Suppress("DEPRECATION") // Restores the legacy force-browser preference.
     fun teardown() {
         viewModel.pendingServer.removeObserver(pendingServerObserver)
         viewModel.selectedServer.removeObserver(noOpObserver)
@@ -143,6 +171,7 @@ class LoginViewModelTest {
         viewModel.browserCustomTabUrl.removeObserver(noOpObserver)
         SalesforceSDKManager.getInstance().loginServerManager.reset()
         SalesforceSDKManager.getInstance().debugOverrideAppConfig = null
+        SalesforceSDKManager.getInstance().forceAdvancedAuthentication = originalForceAdvancedAuthentication
         SalesforceSDKManager.getInstance().isBrowserLoginEnabled = originalBrowserLoginEnabled
         SalesforceSDKManager.getInstance().useDPoP = originalUseDPoP
         Dispatchers.resetMain()
@@ -922,7 +951,10 @@ class LoginViewModelTest {
 
         // Verify the URL contains the boot config values
         val loginUrl = viewModel.loginUrl.value!!
-        assertTrue("URL should contain boot config consumer key",
+        assertTrue("Expected boot configuration in OAuth URL: " +
+            "blank=${loginUrl == ABOUT_BLANK}, " +
+            "browser=${SalesforceSDKManager.getInstance().isBrowserLoginEnabled}, " +
+            "selectedServer=${viewModel.selectedServer.value != null}",
             loginUrl.contains(bootConfig.remoteAccessConsumerKey))
         assertTrue("URL should contain boot config redirect URI",
             loginUrl.contains("redirect_uri=${bootConfig.oauthRedirectURI}"))
@@ -1032,7 +1064,7 @@ class LoginViewModelTest {
                 scopes = listOf("api"),
             )
         }
-        every { sdkManagerMock.appAttestationClient } returns null
+        every { sdkManagerMock.appAttestationEnabled } returns false
         val debugConsumerKey = "debug_override_key_789"
         val debugRedirectUri = "debug://redirect"
         val debugScopes = listOf("api", "debug_scope")
@@ -1086,7 +1118,7 @@ class LoginViewModelTest {
                 scopes = listOf("api"),
             )
         }
-        every { sdkManagerMock.appAttestationClient } returns null
+        every { sdkManagerMock.appAttestationEnabled } returns false
         every { sdkManagerMock.useDPoP } returns false
         val debugConsumerKey = "debug_override_key_789"
         val debugRedirectUri = "debug://redirect"
@@ -1485,11 +1517,306 @@ class LoginViewModelTest {
 
     // region useWebServerFlow Tests
 
+    /**
+     * Verifies OAuth browser authorization flow selection from the captured
+     * appAttestationEnabled value when the SDK value changes during URL
+     * construction.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    @Suppress("DEPRECATION") // Pins the independent legacy flow preference.
+    fun test_givenGateChangesDuringUrlGeneration_whenSelectingFlow_thenAttemptSnapshotIsUsed() = runBlocking {
+        for (initialGate in listOf(true, false)) {
+            var gate = initialGate
+            val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
+            every { sdkManager.appAttestationEnabled } answers { gate }
+            every { sdkManager.useWebServerAuthentication } returns false
+            every { sdkManager.isBrowserLoginEnabled } returns false
+            every { sdkManager.useDPoP } returns false
+            every { sdkManager.useHybridAuthentication } answers {
+
+                /*
+                 * The first OAuth authorization URL is built after the browser
+                 * attempt captures appAttestationEnabled.
+                 */
+                gate = !initialGate
+                false
+            }
+            coEvery { sdkManager.resolveOAuthConfigForLoginServer(any()) } returns OAuthConfig(
+                consumerKey = "synthetic-client",
+                redirectUri = "synthetic://callback",
+                scopes = listOf("api"),
+            )
+            val freshViewModel = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+            freshViewModel.generateAuthorizationUrl(
+                "https://token.example", sdkManager, Unconfined,
+            )
+            assertEquals(!initialGate, gate)
+            assertEquals(
+                if (initialGate) "code" else "token",
+                freshViewModel.loginUrl.value?.toUri()?.getQueryParameter("response_type"),
+            )
+        }
+    }
+
+    /**
+     * Verifies redirect and telemetry flow selection remains consistent with
+     * the generated authorization URL after App Attestation enablement changes.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    @Suppress("DEPRECATION") // Pins the independent legacy flow preference.
+    fun test_givenGateChangesAfterAuthorization_whenRoutingRedirect_thenCapturedFlowIsUsed() = runBlocking {
+        for (initialGate in listOf(true, false)) {
+            var gate = initialGate
+            val manager = mockk<SalesforceSDKManager>(relaxed = true)
+            every { manager.appAttestationEnabled } answers { gate }
+            every { manager.useWebServerAuthentication } returns false
+            every { manager.isBrowserLoginEnabled } returns false
+            every { manager.useDPoP } returns false
+            coEvery { manager.resolveOAuthConfigForLoginServer(any()) } returns OAuthConfig(
+                consumerKey = "synthetic-client",
+                redirectUri = "synthetic://callback",
+                scopes = listOf("api"),
+            )
+            val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+            model.generateAuthorizationUrl("https://token.example", manager, Unconfined)
+            assertEquals(
+                if (initialGate) "code" else "token",
+                model.loginUrl.value?.toUri()?.getQueryParameter("response_type"),
+            )
+            gate = !initialGate
+            assertEquals(initialGate, model.useWebServerFlow(manager))
+            model.generateAuthorizationUrl("https://token.example", manager, Unconfined)
+            assertEquals(!initialGate, model.useWebServerFlow(manager))
+        }
+    }
+
+    /**
+     * Verifies pending and cancelled OAuth URL replacements retain the flow,
+     * OAuth configuration, PKCE verifier and token server of the published
+     * authorization URL.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    @Suppress("DEPRECATION") // Pins the independent legacy flow preference.
+    fun test_givenPendingUrlReplacement_whenPublishedOrCancelled_thenAuthorizationStateMatchesUrl() = runBlocking {
+        for (initialGate in listOf(true, false)) {
+            for (cancelReplacement in listOf(false, true)) {
+                var gate = initialGate
+                val manager = mockk<SalesforceSDKManager>(relaxed = true)
+                every { manager.appAttestationEnabled } answers { gate }
+                every { manager.useWebServerAuthentication } returns false
+                every { manager.isBrowserLoginEnabled } returns false
+                every { manager.useDPoP } returns false
+                coEvery { manager.resolveOAuthConfigForLoginServer(any()) } answers {
+                    val host = firstArg<String>().toUri().host
+                    OAuthConfig(
+                        consumerKey = "synthetic-$host",
+                        redirectUri = "synthetic://$host",
+                        scopes = listOf("api"),
+                    )
+                }
+                val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+                model.selectedServer.value = "https://original.example"
+                model.generateAuthorizationUrl("https://original.example", manager, Unconfined)
+                val originalUrl = model.loginUrl.value
+                val originalBrowserUrl = model.browserCustomTabUrl.value
+                val originalConfig = model.oAuthConfig
+                val originalVerifier = model.codeVerifier
+                val background = StandardTestDispatcher(TestCoroutineScheduler())
+                gate = !initialGate
+                model.selectedServer.value = "https://replacement.example"
+                val replacement = CoroutineScope(testDispatcher).launch {
+                    model.generateAuthorizationUrl("https://replacement.example", manager, background)
+                }
+                try {
+                    testDispatcher.scheduler.runCurrent()
+                    background.scheduler.runCurrent()
+
+                    // Hold the replacement result before main publication.
+                    assertEquals(originalUrl, model.loginUrl.value)
+                    assertEquals(originalBrowserUrl, model.browserCustomTabUrl.value)
+                    assertEquals(initialGate, model.useWebServerFlow(manager))
+                    assertSame(originalConfig, model.oAuthConfig)
+                    assertEquals(originalVerifier, model.codeVerifier)
+                    assertCodeExchangeDestination(model, "https://original.example")
+                    if (cancelReplacement) replacement.cancel()
+                    testDispatcher.scheduler.runCurrent()
+                    if (cancelReplacement) {
+                        assertEquals(originalUrl, model.loginUrl.value)
+                        assertEquals(originalBrowserUrl, model.browserCustomTabUrl.value)
+                        assertEquals(initialGate, model.useWebServerFlow(manager))
+                        assertSame(originalConfig, model.oAuthConfig)
+                        assertEquals(originalVerifier, model.codeVerifier)
+                    } else {
+                        assertTrue(replacement.isCompleted)
+                        assertFalse(replacement.isCancelled)
+                        assertEquals(!initialGate, model.useWebServerFlow(manager))
+                        assertEquals("replacement.example", model.loginUrl.value?.toUri()?.host)
+                        assertEquals(
+                            if (initialGate) "token" else "code",
+                            model.loginUrl.value?.toUri()?.getQueryParameter("response_type"),
+                        )
+                        assertEquals(model.oAuthConfig.consumerKey,
+                            model.loginUrl.value?.toUri()?.getQueryParameter("client_id"))
+                        assertEquals(getSHA256Hash(model.codeVerifier),
+                            model.browserCustomTabUrl.value?.toUri()?.getQueryParameter("code_challenge"))
+                        assertNotEquals(originalVerifier, model.codeVerifier)
+                    }
+                    assertCodeExchangeDestination(model, if (cancelReplacement) {
+                        "https://original.example"
+                    } else "https://replacement.example")
+                } finally {
+                    replacement.cancel()
+                    testDispatcher.scheduler.runCurrent()
+                }
+            }
+        }
+    }
+
+    /**
+     * Verifies replacement OAuth URL observers see authentication-type
+     * telemetry for the replacement's captured flow, including Login Options
+     * changes between User-Agent Flow and Web Server Flow.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    @Suppress("DEPRECATION") // Exercises the independent Login Options flag.
+    fun test_givenLoginOptionsFlowChange_whenUrlIsPublished_thenAuthTypeTelemetryMatchesUrl() = runBlocking {
+        val manager = SalesforceSDKManager.getInstance()
+        val previousFlow = manager.useWebServerAuthentication
+        val previousHybrid = manager.useHybridAuthentication
+        val previousGate = manager.appAttestationEnabled
+        val markers = listOf(FEATURE_AUTH_TYPE_NATIVE,
+            FEATURE_AUTH_TYPE_USER_AGENT_HYBRID, FEATURE_AUTH_TYPE_USER_AGENT_NON_HYBRID,
+            FEATURE_AUTH_TYPE_WEB_SERVER_HYBRID, FEATURE_AUTH_TYPE_WEB_SERVER_NON_HYBRID)
+        val previousMarkers = markers.associateWith(manager::isGlobalFeatureRegistered)
+        try {
+            manager.appAttestationEnabled = false
+            for (hybrid in listOf(false, true)) {
+                for (initialFlow in listOf(false, true)) {
+                    manager.useHybridAuthentication = hybrid
+                    manager.useWebServerAuthentication = initialFlow
+                    val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+                    lateinit var activity: LoginActivity
+                    InstrumentationRegistry.getInstrumentation().runOnMainSync {
+                        activity = object : LoginActivity() {
+                            /**
+                             * The controlled OAuth URL generation model.
+                             *
+                             * This is for test purposes only and not intended
+                             * for production use.
+                             */
+                            override val viewModel = model
+                        }
+                    }
+                    model.generateAuthorizationUrl("https://telemetry.example", manager, Unconfined)
+                    activity.registerAuthTypeFeatureGlobal()
+                    val oldMarker = if (initialFlow) {
+                        if (hybrid) FEATURE_AUTH_TYPE_WEB_SERVER_HYBRID else FEATURE_AUTH_TYPE_WEB_SERVER_NON_HYBRID
+                    } else if (hybrid) FEATURE_AUTH_TYPE_USER_AGENT_HYBRID else FEATURE_AUTH_TYPE_USER_AGENT_NON_HYBRID
+                    val newMarker = if (initialFlow) {
+                        if (hybrid) FEATURE_AUTH_TYPE_USER_AGENT_HYBRID else FEATURE_AUTH_TYPE_USER_AGENT_NON_HYBRID
+                    } else if (hybrid) FEATURE_AUTH_TYPE_WEB_SERVER_HYBRID else FEATURE_AUTH_TYPE_WEB_SERVER_NON_HYBRID
+                    val originalUrl = model.browserCustomTabUrl.value
+                    model.onWebViewUrlReady = activity::registerAuthTypeFeatureGlobal
+                    manager.useWebServerAuthentication = !initialFlow
+                    activity.registerAuthTypeFeatureGlobal()
+                    assertTrue(manager.isGlobalFeatureRegistered(oldMarker))
+                    var observedReplacement = false
+                    val observer = Observer<String> { url ->
+                        if (url != originalUrl) {
+                            observedReplacement = true
+                            assertTrue("Replacement URL must publish its auth-type marker",
+                                manager.isGlobalFeatureRegistered(newMarker))
+                            assertFalse(manager.isGlobalFeatureRegistered(oldMarker))
+                        }
+                    }
+                    model.browserCustomTabUrl.observeForever(observer)
+                    try {
+                        model.generateAuthorizationUrl("https://telemetry.example", manager, Unconfined)
+                        assertTrue(observedReplacement)
+                    } finally {
+                        model.browserCustomTabUrl.removeObserver(observer)
+                    }
+                }
+            }
+        } finally {
+            manager.useWebServerAuthentication = previousFlow
+            manager.useHybridAuthentication = previousHybrid
+            manager.appAttestationEnabled = previousGate
+            previousMarkers.forEach { (marker, registered) ->
+                if (registered) manager.registerUsedAppFeature(marker)
+                else manager.unregisterUsedAppFeature(marker)
+            }
+        }
+    }
+
+    /**
+     * Verifies a custom tab selected at URL publication retains Web Server Flow
+     * for redirect routing when browser login changes during URL generation.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    @Suppress("DEPRECATION") // Pins the independent legacy flow preference.
+    fun test_givenBrowserEnabledBeforePublication_whenCustomTabLaunches_thenRedirectUsesWebServerFlow() = runBlocking {
+        var browserEnabled = false
+        val manager = mockk<SalesforceSDKManager>(relaxed = true)
+        every { manager.appAttestationEnabled } returns false
+        every { manager.useWebServerAuthentication } returns false
+        every { manager.isBrowserLoginEnabled } answers { browserEnabled }
+        every { manager.useDPoP } returns false
+        coEvery { manager.resolveOAuthConfigForLoginServer(any()) } returns OAuthConfig(
+            consumerKey = "synthetic-client",
+            redirectUri = "synthetic://callback",
+            scopes = listOf("api"),
+        )
+        val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+        model.generateAuthorizationUrl("https://original.example", manager, Unconfined)
+        assertFalse(model.useWebServerFlow(manager))
+        var webViewReady = false
+        model.onWebViewUrlReady = { webViewReady = true }
+        var launchedUrl: String? = null
+        model.onBrowserCustomTabReady = { launchedUrl = it }
+        val background = StandardTestDispatcher(TestCoroutineScheduler())
+        val generation = CoroutineScope(testDispatcher).launch {
+            model.generateAuthorizationUrl("https://replacement.example", manager, background)
+        }
+        try {
+            testDispatcher.scheduler.runCurrent()
+            background.scheduler.runCurrent()
+            browserEnabled = true
+            testDispatcher.scheduler.runCurrent()
+            assertTrue(generation.isCompleted)
+            assertFalse(generation.isCancelled)
+            assertEquals(ABOUT_BLANK, model.loginUrl.value)
+            assertFalse(webViewReady)
+            assertEquals("replacement.example", launchedUrl?.toUri()?.host)
+            assertEquals("code", launchedUrl?.toUri()?.getQueryParameter("response_type"))
+            assertTrue(model.useWebServerFlow(manager))
+        } finally {
+            generation.cancel()
+            testDispatcher.scheduler.runCurrent()
+        }
+    }
+
+    /**
+     * Verifies selection of OAuth Web Server Flow when App Attestation is the
+     * only authentication setting requiring that flow.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
     @Test
     @Suppress("DEPRECATION") // Exercises the deprecated useWebServerAuthentication flag.
-    fun useWebServerFlow_ReturnsTrue_WhenAppAttestationClientIsNotNull() {
+    fun useWebServerFlow_ReturnsTrue_WhenAppAttestationEnabled() {
         val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
-        every { sdkManager.appAttestationClient } returns mockk()
+        every { sdkManager.appAttestationEnabled } returns true
         every { sdkManager.useWebServerAuthentication } returns false
         every { sdkManager.isBrowserLoginEnabled } returns false
 
@@ -1501,7 +1828,7 @@ class LoginViewModelTest {
     @Suppress("DEPRECATION") // Exercises the deprecated useWebServerAuthentication flag.
     fun useWebServerFlow_ReturnsFalse_WhenNoAttestationAndWebServerAuthDisabled() {
         val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
-        every { sdkManager.appAttestationClient } returns null
+        every { sdkManager.appAttestationEnabled } returns false
         every { sdkManager.useWebServerAuthentication } returns false
         every { sdkManager.isBrowserLoginEnabled } returns false
 
@@ -1515,7 +1842,7 @@ class LoginViewModelTest {
         val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
         every { sdkManager.useWebServerAuthentication } returns true
         every { sdkManager.isBrowserLoginEnabled } returns false
-        every { sdkManager.appAttestationClient } returns null
+        every { sdkManager.appAttestationEnabled } returns false
 
         val freshViewModel = LoginViewModel(bootConfig)
         assertTrue(freshViewModel.useWebServerFlow(sdkManager))
@@ -1527,7 +1854,7 @@ class LoginViewModelTest {
         val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
         every { sdkManager.useWebServerAuthentication } returns false
         every { sdkManager.isBrowserLoginEnabled } returns true
-        every { sdkManager.appAttestationClient } returns null
+        every { sdkManager.appAttestationEnabled } returns false
 
         val freshViewModel = LoginViewModel(bootConfig)
         assertTrue(freshViewModel.useWebServerFlow(sdkManager))
@@ -1539,7 +1866,7 @@ class LoginViewModelTest {
         val sdkManager = mockk<SalesforceSDKManager>(relaxed = true)
         every { sdkManager.useWebServerAuthentication } returns false
         every { sdkManager.isBrowserLoginEnabled } returns false
-        every { sdkManager.appAttestationClient } returns null
+        every { sdkManager.appAttestationEnabled } returns false
 
         val freshViewModel = object : LoginViewModel(bootConfig) {
             override val singleServerCustomTabActivity = true
@@ -2093,6 +2420,120 @@ class LoginViewModelTest {
         val result = "https://www.example.com" // IETF-Reserved Test Domain
 
         assertEquals(result, viewModel.getValidServerUrl(value))
+    }
+
+    /**
+     * Verifies explicit token server and front-door bridge routing take
+     * precedence over the published OAuth authorization server.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenPublishedAuthorization_whenExchangeOverridesServer_thenRoutingPrecedenceIsPreserved() = runBlocking {
+        val manager = mockk<SalesforceSDKManager>(relaxed = true)
+        every { manager.useDPoP } returns false
+        coEvery { manager.resolveOAuthConfigForLoginServer(any()) } returns OAuthConfig(bootConfig)
+        val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+        model.selectedServer.value = "https://selection.example"
+        model.generateAuthorizationUrl("https://published.example", manager, Unconfined)
+        assertCodeExchangeDestination(model, "https://override.example",
+            loginServerOverride = "https://override.example")
+        model.loginWithFrontDoorBridgeUrl(
+            "https://bridge.example/secur/frontdoor.jsp?sid=synthetic",
+            "synthetic-bridge-verifier",
+        )
+        assertCodeExchangeDestination(model, "https://bridge.example",
+            expectedVerifier = "synthetic-bridge-verifier")
+        assertCodeExchangeDestination(model, "https://override.example",
+            loginServerOverride = "https://override.example",
+            expectedVerifier = "synthetic-bridge-verifier")
+    }
+
+    /**
+     * Verifies migration code exchange retains the migration OAuth server
+     * when the selected login server differs.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenMigrationAuthorization_whenSelectionDiffers_thenExchangeUsesMigrationServer() = runBlocking {
+        val manager = mockk<SalesforceSDKManager>(relaxed = true)
+        every { manager.useDPoP } returns false
+        val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+        model.selectedServer.value = "https://selection.example"
+        model.generateMigrationAuthorizationPath(
+            "https://migration.example", OAuthConfig(bootConfig), manager,
+        )
+        assertCodeExchangeDestination(model, "https://migration.example")
+    }
+
+    /**
+     * Verifies code exchange without a generated authorization URL retains
+     * the selected login server as its destination.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenNoPublishedAuthorization_whenCodeIsExchanged_thenSelectedServerIsUsed() = runBlocking {
+        val model = LoginViewModel(bootConfig, backgroundContext = testDispatcher)
+        model.selectedServer.value = "https://selection.example"
+        model.codeVerifier = "synthetic-existing-verifier"
+        assertCodeExchangeDestination(model, "https://selection.example")
+    }
+
+    /**
+     * Verifies the HTTP token destination and OAuth form generated by
+     * [model]'s code exchange. Supplies a controlled OAuth failure response.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private suspend fun assertCodeExchangeDestination(
+        model: LoginViewModel,
+        expectedServer: String,
+        loginServerOverride: String? = null,
+        expectedVerifier: String? = model.codeVerifier,
+    ) {
+        val request = slot<Request>()
+        val call = mockk<Call> {
+            every { execute() } answers {
+                Response.Builder()
+                    .request(request.captured)
+                    .protocol(HTTP_1_1)
+                    .code(400)
+                    .message("Synthetic invalid grant")
+                    .body("{\"error\":\"invalid_grant\"}".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+        }
+        val client = mockk<OkHttpClient> {
+            every { newCall(capture(request)) } returns call
+        }
+        mockkObject(HttpAccess.DEFAULT)
+        every { HttpAccess.DEFAULT.okHttpClient } returns client
+        try {
+            var failure: Throwable? = null
+            model.doCodeExchange(
+                code = "synthetic-code",
+                onAuthFlowError = { _, _, error -> failure = error },
+                onAuthFlowSuccess = { error("Expected the synthetic OAuth failure") },
+                loginServer = loginServerOverride,
+            )
+            assertTrue(failure is OAuth2.OAuthFailedException)
+            verify(exactly = 1) { client.newCall(any()) }
+            // Preserve the token endpoint's existing device_id query.
+            assertEquals(SalesforceSDKManager.getInstance().deviceId,
+                request.captured.url.queryParameter("device_id"))
+            assertEquals("$expectedServer/services/oauth2/token",
+                request.captured.url.newBuilder().query(null).build().toString())
+            val form = request.captured.body as FormBody
+            val values = (0 until form.size).associate { form.name(it) to form.value(it) }
+            assertEquals("synthetic-code", values["code"])
+            assertEquals(model.consumerKey, values["client_id"])
+            assertEquals(model.oAuthConfig.redirectUri, values["redirect_uri"])
+            assertEquals(expectedVerifier, values["code_verifier"])
+        } finally {
+            unmockkObject(HttpAccess.DEFAULT)
+        }
     }
 
     private fun generateExpectedAuthorizationUrl(

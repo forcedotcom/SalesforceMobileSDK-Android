@@ -209,7 +209,7 @@ jobs:
       PR_DEVICE_MODEL: "MediumPhone_ps16k.arm"
       FULL_API_RANGE: "31 32 33 34 35 36 37"
       PS16K_MIN_API_VERSION: "36"
-      EXPECTED_LOGICAL_TESTS: "179"
+      EXPECTED_LOGICAL_TESTS: "214"
       NIGHTLY_REGULAR_LOGIN_MULTI_USER_RESULTS: ${{ needs.nightly-regular-login-multi-user.outputs.result_dirs }}
       NIGHTLY_REGULAR_WELCOME_TOKEN_LIFECYCLE_RESULTS: ${{ needs.nightly-regular-welcome-token-lifecycle.outputs.result_dirs }}
       NIGHTLY_COMMUNITY_RESULTS: ${{ needs.nightly-community.outputs.result_dirs }}

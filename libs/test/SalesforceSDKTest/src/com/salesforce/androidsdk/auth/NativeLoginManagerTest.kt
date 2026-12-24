@@ -2,6 +2,7 @@ package com.salesforce.androidsdk.auth
 
 import android.app.Instrumentation
 import android.os.Looper
+import android.util.Base64
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE
 import androidx.biometric.BiometricManager.BIOMETRIC_SUCCESS
@@ -15,22 +16,15 @@ import com.salesforce.androidsdk.accounts.UserAccountManager
 import com.salesforce.androidsdk.accounts.UserAccountTest
 import com.salesforce.androidsdk.app.SalesforceSDKManager
 import com.salesforce.androidsdk.auth.OAuth2.OAUTH_AUTH_PATH
-import com.salesforce.androidsdk.auth.interfaces.OtpVerificationMethod
-import com.salesforce.androidsdk.auth.interfaces.NativeLoginResult
-import com.salesforce.androidsdk.rest.RestRequest
-import android.util.Base64
-import okhttp3.Protocol
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.OkHttpClient
-import okhttp3.ResponseBody.Companion.toResponseBody
-import org.json.JSONObject
 import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager
 import com.salesforce.androidsdk.auth.dpop.DPoPNonceCache
 import com.salesforce.androidsdk.auth.dpop.DPoPProofBuilder
+import com.salesforce.androidsdk.auth.interfaces.NativeLoginResult
+import com.salesforce.androidsdk.auth.interfaces.OtpVerificationMethod
 import com.salesforce.androidsdk.rest.ClientManager
 import com.salesforce.androidsdk.rest.RestClient
 import com.salesforce.androidsdk.rest.RestClient.OAuthRefreshInterceptor
+import com.salesforce.androidsdk.rest.RestRequest
 import com.salesforce.androidsdk.rest.RestResponse
 import com.salesforce.androidsdk.security.BiometricAuthenticationManager
 import com.salesforce.androidsdk.security.BiometricAuthenticationManager.Companion.SHOW_BIOMETRIC
@@ -42,15 +36,21 @@ import io.mockk.mockkStatic
 import io.mockk.spyk
 import io.mockk.unmockkAll
 import io.mockk.verify
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.test.advanceUntilIdle
-import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers.Main
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert
 import org.junit.Assert.assertEquals
@@ -372,7 +372,10 @@ class NativeLoginManagerTest {
     @Test
     fun nativeLoginManager_login_collectsAppAttestation() = runTest {
 
-        installAppAttestationClient(attestation = TEST_APP_ATTESTATION)
+        installAppAttestationClient(
+            attestation = TEST_APP_ATTESTATION,
+            googlePlayAppIntegrityClientMock = mockk(relaxed = true),
+        )
         val restClient = createRestClientStubbingFailedLoginResponse()
         mgr = createNativeLoginManagerForTest(restClient = restClient)
 
@@ -394,7 +397,10 @@ class NativeLoginManagerTest {
     @Test
     fun nativeLoginManager_login_doesNotCollectAppAttestationWhenCreateAppAttestationReturnsNull() = runTest {
 
-        installAppAttestationClient(attestation = null)
+        installAppAttestationClient(
+            attestation = null,
+            googlePlayAppIntegrityClientMock = mockk(relaxed = true),
+        )
         val restClient = createRestClientStubbingFailedLoginResponse()
         mgr = createNativeLoginManagerForTest(restClient = restClient)
 
@@ -439,7 +445,7 @@ class NativeLoginManagerTest {
         }
         val realSdkManager = SalesforceSDKManager.getInstance()
         val spySdkManager = spyk(realSdkManager)
-        every { spySdkManager.appAttestationClient } returns mockAppAttestationClient
+        every { spySdkManager.appAttestationClientIfEnabled } returns mockAppAttestationClient
         mockkObject(SalesforceSDKManager)
         every { SalesforceSDKManager.getInstance() } returns spySdkManager
 
@@ -506,26 +512,40 @@ class NativeLoginManagerTest {
 
     @Test
     fun test_givenEnabledDPoP_whenNamedUserAuthorize_thenBindsCodeToBothProofs() = runTest {
-        verifyNativeCodeBinding(0, true)
+        verifyNativeCodeBinding(0, true, mockk(relaxed = true))
     }
 
     @Test
     fun test_givenEnabledDPoP_whenPasswordlessAuthorize_thenBindsCodeToBothProofs() = runTest {
-        verifyNativeCodeBinding(1, true)
+        verifyNativeCodeBinding(1, true, mockk(relaxed = true))
     }
 
     @Test
     fun test_givenEnabledDPoP_whenRegistrationAuthorize_thenBindsCodeToBothProofs() = runTest {
-        verifyNativeCodeBinding(2, true)
+        verifyNativeCodeBinding(2, true, mockk(relaxed = true))
     }
 
     @Test
     fun test_givenDisabledDPoP_whenAllNativeAuthorizePaths_thenOmitsCodeBinding() = runTest {
-        for (flow in 0..2) verifyNativeCodeBinding(flow, false)
+        for (flow in 0..2) verifyNativeCodeBinding(flow, false, mockk(relaxed = true))
     }
 
-    private suspend fun verifyNativeCodeBinding(flow: Int, enabled: Boolean) {
-        installAppAttestationClient(attestation = null)
+    /**
+     * Verifies native authorization code binding for [flow] and [enabled].
+     * [googlePlayAppIntegrityClientMock] supplies Google Play App Integrity
+     * Token Provider state for App Attestation default arguments.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private suspend fun verifyNativeCodeBinding(
+        flow: Int,
+        enabled: Boolean,
+        googlePlayAppIntegrityClientMock: GooglePlayAppIntegrityClient,
+    ) {
+        installAppAttestationClient(
+            attestation = null,
+            googlePlayAppIntegrityClientMock = googlePlayAppIntegrityClientMock,
+        )
         SalesforceSDKManager.getInstance().useDPoP = enabled
         val requests = mutableListOf<RestRequest>()
         val client = scriptedNativeClient(requests, listOf(
@@ -1663,14 +1683,33 @@ class NativeLoginManagerTest {
     }
 
     /**
-     * Installs a spy over the real [SalesforceSDKManager] singleton so that
-     * only [SalesforceSDKManager.appAttestationClient] is overridden.  All
-     * other real behaviour (e.g. the real [android.content.Context] and
-     * [com.salesforce.androidsdk.analytics.logger.SalesforceLogger]) is
-     * preserved, preventing logger-related crashes during login.
+     * Installs a spy SDK singleton with
+     * [SalesforceSDKManager.appAttestationClientIfEnabled] stubbed to return a
+     * controlled App Attestation client.
+     *
+     * The controlled App Attestation client returns a synthetic Salesforce App
+     * Attestation ECA Plug-In challenge and [attestation]. Preserves the
+     * original SDK singleton's other behavior.
+     * [googlePlayAppIntegrityClientMock] provides Google Play
+     * Integrity Token Provider state.
+     *
+     * This is for test purposes only and not intended for production use.
      */
-    private fun installAppAttestationClient(attestation: String?) {
+    private fun installAppAttestationClient(
+        attestation: String?,
+        googlePlayAppIntegrityClientMock: GooglePlayAppIntegrityClient,
+    ) {
         val mockAppAttestationClient = mockk<AppAttestationClient>(relaxed = true).apply {
+            every { googlePlayAppIntegrityClient } returns googlePlayAppIntegrityClientMock
+
+            /*
+             * Populate the Google Play App Integrity client field read by
+             * createAppAttestation's default argument before interception.
+             */
+            AppAttestationClient::class.java
+                .getDeclaredField("googlePlayAppIntegrityClient")
+                .apply { isAccessible = true }
+                .set(this, googlePlayAppIntegrityClientMock)
             coEvery { fetchMobileAppAttestationChallenge() } returns TEST_CHALLENGE_VALUE
             coEvery {
                 createAppAttestation(appAttestationChallenge = TEST_CHALLENGE_VALUE)
@@ -1678,7 +1717,7 @@ class NativeLoginManagerTest {
         }
         val realSdkManager = SalesforceSDKManager.getInstance()
         val spySdkManager = spyk(realSdkManager)
-        every { spySdkManager.appAttestationClient } returns mockAppAttestationClient
+        every { spySdkManager.appAttestationClientIfEnabled } returns mockAppAttestationClient
         mockkObject(SalesforceSDKManager)
         every { SalesforceSDKManager.getInstance() } returns spySdkManager
     }

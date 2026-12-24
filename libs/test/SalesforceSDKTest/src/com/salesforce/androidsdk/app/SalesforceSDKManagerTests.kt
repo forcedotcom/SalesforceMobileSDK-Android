@@ -11,6 +11,14 @@ import android.webkit.CookieManager
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SmallTest
 import androidx.test.platform.app.InstrumentationRegistry.getInstrumentation
+import com.google.android.gms.tasks.Task
+import com.google.android.gms.tasks.TaskCompletionSource
+import com.google.android.gms.tasks.Tasks.forException
+import com.google.android.gms.tasks.Tasks.forResult
+import com.google.android.play.core.integrity.IntegrityManagerFactory
+import com.google.android.play.core.integrity.IntegrityManagerFactory.createStandard
+import com.google.android.play.core.integrity.StandardIntegrityManager
+import com.google.android.play.core.integrity.StandardIntegrityManager.StandardIntegrityTokenProvider
 import com.salesforce.androidsdk.accounts.UserAccount
 import com.salesforce.androidsdk.accounts.UserAccountBuilder
 import com.salesforce.androidsdk.accounts.UserAccountManager
@@ -41,8 +49,8 @@ import com.salesforce.androidsdk.rest.RestClient
 import com.salesforce.androidsdk.ui.LoginActivity
 import com.salesforce.androidsdk.util.EventsObservable
 import com.salesforce.androidsdk.util.EventsObservable.EventType.LogoutComplete
-import com.salesforce.androidsdk.util.test.EventsObserver
 import com.salesforce.androidsdk.util.SalesforceSDKLogger
+import com.salesforce.androidsdk.util.test.EventsObserver
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
@@ -52,7 +60,7 @@ import io.mockk.runs
 import io.mockk.unmockkAll
 import io.mockk.verify
 import kotlinx.coroutines.runBlocking
-import java.io.IOException
+import kotlinx.coroutines.withTimeout
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -63,15 +71,20 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.IOException
 import java.net.URI
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Tests for `SalesforceSDKManager`.
@@ -611,7 +624,7 @@ class SalesforceSDKManagerTests {
             context = getInstrumentation().targetContext,
             mainActivity = LoginActivity::class.java,
             loginActivity = LoginActivity::class.java,
-            googleCloudProjectId = 123456L,
+            googleCloudProjectNumber = 123456L,
             testLoginServer = LoginServer(
                 "Production",
                 PRODUCTION_LOGIN_URL,
@@ -653,7 +666,7 @@ class SalesforceSDKManagerTests {
             context = getInstrumentation().targetContext,
             mainActivity = LoginActivity::class.java,
             loginActivity = LoginActivity::class.java,
-            googleCloudProjectId = 123456L,
+            googleCloudProjectNumber = 123456L,
             testLoginServer = testLoginServer
         )
 
@@ -746,27 +759,27 @@ class SalesforceSDKManagerTests {
     }
 
     @Test
-    fun salesforceSdkManager_appAttestationClient_isNullWhenNoGoogleCloudProjectIdProvided() {
+    fun salesforceSdkManager_appAttestationClient_isNullWhenNoGoogleCloudProjectNumberProvided() {
 
         val salesforceSdkManager = createTestSalesforceSDKManager()
 
         assertNull(
-            "appAttestationClient should be null when no googleCloudProjectId is provided.",
+            "appAttestationClient should be null when no googleCloudProjectNumber is provided.",
             salesforceSdkManager.appAttestationClient,
         )
     }
 
     @Test
-    fun salesforceSdkManager_appAttestationClient_isCreatedWhenGoogleCloudProjectIdProvided() = runBlocking {
+    fun salesforceSdkManager_appAttestationClient_isCreatedWhenGoogleCloudProjectNumberProvided() = runBlocking {
 
-        val salesforceSdkManager = createTestSalesforceSDKManager(googleCloudProjectId = 123456L)
+        val salesforceSdkManager = createTestSalesforceSDKManager(googleCloudProjectNumber = 123456L)
 
         val appAttestationClient = salesforceSdkManager.appAttestationClient
         assertNotNull(
-            "appAttestationClient should be non-null when googleCloudProjectId is provided.",
+            "appAttestationClient should be non-null when googleCloudProjectNumber is provided.",
             appAttestationClient,
         )
-        assertEquals(123456L, appAttestationClient?.googleCloudProjectId)
+        assertEquals(123456L, appAttestationClient?.googleCloudProjectNumber)
         assertNotNull(appAttestationClient?.deviceId)
         assertEquals("__CONSUMER_KEY__", appAttestationClient?.remoteAccessConsumerKeyProvider?.getRemoteConsumerKey("https://login.salesforce.com"))
         assertNotNull(appAttestationClient?.restClient)
@@ -777,12 +790,320 @@ class SalesforceSDKManagerTests {
         )
     }
 
+    /**
+     * Verifies that appAttestationEnabled changes retain the shared App
+     * Attestation client and Google Play Integrity Token Provider preparation
+     * task.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
     @Test
-    fun salesforceSdkManager_createAppAttestationClient_returnsNullForNullGoogleCloudProjectId() {
+    fun test_givenConfiguredInitialization_whenGateCycles_thenWarmupAndClientAreRetained() {
+        val pending = TaskCompletionSource<StandardIntegrityTokenProvider>()
+        val provider = stubAttestationProvider(pending.task)
+        withInitializedAppAttestationManager { manager ->
+
+            /*
+             * Google Play Integrity Token Provider preparation starts during
+             * SDK initialization, before App Attestation client access, without
+             * waiting for preparation to complete.
+             */
+            verify(exactly = 1) { provider.prepareIntegrityToken(any()) }
+            assertFalse(pending.task.isComplete)
+            assertTrue(manager.isAppAttestationWarmupRequested)
+            assertTrue(manager.appAttestationEnabled)
+            val original = manager.appAttestationClient
+            assertNotNull(original)
+            assertTrue(original === manager.appAttestationClientIfEnabled)
+            manager.appAttestationEnabled = false
+            assertNull(manager.appAttestationClientIfEnabled)
+            assertTrue(original === manager.appAttestationClient)
+            SalesforceSDKManager.initInternal(getInstrumentation().targetContext)
+            verify(exactly = 1) { provider.prepareIntegrityToken(any()) }
+            manager.appAttestationEnabled = true
+            assertTrue(original === manager.appAttestationClientIfEnabled)
+            manager.appAttestationEnabled = false
+            assertNull(manager.appAttestationClientIfEnabled)
+            assertTrue(original === manager.appAttestationClient)
+            manager.appAttestationEnabled = true
+            assertTrue(original === manager.appAttestationClientIfEnabled)
+            assertTrue(original === manager.appAttestationClient)
+            assertEquals(123456L, manager.appAttestationClient?.googleCloudProjectNumber)
+            verify(exactly = 1) { createStandard(any()) }
+            verify(exactly = 1) { provider.prepareIntegrityToken(any()) }
+            assertFalse(pending.task.isComplete)
+        }
+    }
+
+    /**
+     * Verifies that SDK initialization starts Google Play Integrity Token
+     * Provider preparation even when appAttestationEnabled is false.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenConfiguredManagerOffBeforeCommonInitialization_whenInitialized_thenWarmupStarts() {
+        val pending = TaskCompletionSource<StandardIntegrityTokenProvider>()
+        val provider = stubAttestationProvider(pending.task)
+        val manager = createTestSalesforceSDKManager(googleCloudProjectNumber = 123456L)
+        manager.appAttestationEnabled = false
+        assertFalse(manager.isAppAttestationWarmupRequested)
+        verify(exactly = 0) { provider.prepareIntegrityToken(any()) }
+        val field = SalesforceSDKManager::class.java.getDeclaredField("INSTANCE").apply { isAccessible = true }
+        val original = field.get(null)
+        try {
+            field.set(null, manager)
+            SalesforceSDKManager.initInternal(getInstrumentation().targetContext)
+            assertTrue(manager.isAppAttestationWarmupRequested)
+            assertFalse(manager.appAttestationEnabled)
+            assertNull(manager.appAttestationClientIfEnabled)
+            assertFalse(pending.task.isComplete)
+            verify(exactly = 1) { provider.prepareIntegrityToken(any()) }
+        } finally {
+            field.set(null, original)
+        }
+    }
+
+    /**
+     * Verifies a synchronous Google Play App Integrity manager failure leaves
+     * SDK initialization complete and App Attestation construction retryable.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenSynchronousIntegrityManagerFailure_whenInitialized_thenClientConstructionCanRetry() {
+        val integrity = stubAttestationProvider()
+        val failure = IllegalStateException("Synthetic Integrity manager failure")
+        every { createStandard(any()) } throws failure andThen integrity
+        mockkStatic(SalesforceSDKLogger::class)
+        withInitializedAppAttestationManager { manager ->
+            assertTrue(manager.appAttestationEnabled)
+            verify(exactly = 0) { integrity.prepareIntegrityToken(any()) }
+            val client = requireNotNull(manager.appAttestationClient)
+            assertTrue(client === manager.appAttestationClient)
+            verify(exactly = 2) { createStandard(any()) }
+            verify(exactly = 1) { integrity.prepareIntegrityToken(any()) }
+            verify(exactly = 1) {
+                SalesforceSDKLogger.w(any(), match {
+                    it.contains("IllegalStateException") &&
+                            it.contains(requireNotNull(failure.message))
+                }, failure)
+            }
+        }
+    }
+
+    /**
+     * Verifies Google Play Integrity preparation throwing before returning a
+     * Task leaves SDK initialization complete and client creation retryable.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenSynchronousPreparationFailure_whenInitialized_thenClientConstructionCanRetry() {
+        val pending = TaskCompletionSource<StandardIntegrityTokenProvider>()
+        val integrity = stubAttestationProvider(pending.task)
+        val failure = SecurityException("Synthetic Integrity preparation failure")
+        every { integrity.prepareIntegrityToken(any()) } throws failure andThen pending.task
+        mockkStatic(SalesforceSDKLogger::class)
+        withInitializedAppAttestationManager { manager ->
+            assertTrue(manager.appAttestationEnabled)
+            verify(exactly = 1) { integrity.prepareIntegrityToken(any()) }
+            val client = requireNotNull(manager.appAttestationClient)
+            assertTrue(client === manager.appAttestationClient)
+            assertFalse(pending.task.isComplete)
+            verify(exactly = 2) { integrity.prepareIntegrityToken(any()) }
+            verify(exactly = 1) {
+                SalesforceSDKLogger.w(any(), match {
+                    it.contains("SecurityException") &&
+                            it.contains(requireNotNull(failure.message))
+                }, failure)
+            }
+        }
+    }
+
+    /**
+     * Verifies fatal Google Play App Integrity manager errors propagate from
+     * SDK initialization rather than being treated as warm-up failures.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenFatalIntegrityManagerError_whenInitialized_thenErrorPropagates() {
+        stubAttestationProvider()
+        val failure = AssertionError("Synthetic fatal Integrity manager error")
+        every { createStandard(any()) } throws failure
+        val actual = assertThrows(AssertionError::class.java) {
+            withInitializedAppAttestationManager {
+                error("SDK initialization should have propagated the fatal error")
+            }
+        }
+        assertSame(failure, actual)
+    }
+
+    /**
+     * Verifies that asynchronous Google Play Integrity Token Provider
+     * preparation failure and Salesforce App Attestation API hostname changes
+     * retain the cached App Attestation client.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenAsynchronousPreparationFailure_whenHostnameChanges_thenClientRemainsCached() {
+        val integrity = stubAttestationProvider(
+            forException(IllegalStateException("synthetic-asynchronous-preparation-failure")),
+        )
+        withInitializedAppAttestationManager { manager ->
+            val client = requireNotNull(manager.appAttestationClient)
+            manager.appAttestationEnabled = false
+            runBlocking {
+                withTimeout(10.seconds) {
+                    manager.fetchAuthenticationConfiguration(httpAccess, "https://async.example.com") {
+                        /* Completion Does Not Require Verification */
+                    }.join()
+                }
+            }
+            assertTrue(client === manager.appAttestationClient)
+            assertEquals("async.example.com", client.apiHostName)
+            assertNull(manager.appAttestationClientIfEnabled)
+            verify(exactly = 1) { integrity.prepareIntegrityToken(any()) }
+        }
+    }
+
+    /**
+     * Verifies that cancelling authentication configuration during a blocked
+     * HTTP request preserves the cached App Attestation client's hostname and
+     * suppresses the completion callback.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenCancelledConfiguration_whenHttpReturns_thenHostnameAndCompletionAreNotPublished() {
+        val pending = TaskCompletionSource<StandardIntegrityTokenProvider>()
+        val integrity = stubAttestationProvider(pending.task)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        every { call.execute() } answers {
+            entered.countDown()
+            check(release.await(5, SECONDS))
+            response
+        }
+        withInitializedAppAttestationManager { manager ->
+            val client = requireNotNull(manager.appAttestationClient)
+            client.apiHostName = "previous.example.com"
+            val completed = AtomicBoolean()
+            val job = manager.fetchAuthenticationConfiguration(httpAccess, "https://cancelled.example.com") {
+                completed.set(true)
+            }
+            try {
+                assertTrue(entered.await(5, SECONDS))
+                job.cancel()
+            } finally {
+                release.countDown()
+                runBlocking { withTimeout(10.seconds) { job.join() } }
+            }
+            assertTrue(job.isCancelled)
+            assertFalse(completed.get())
+            assertTrue(client === manager.appAttestationClient)
+            assertEquals("previous.example.com", client.apiHostName)
+            verify(exactly = 1) { integrity.prepareIntegrityToken(any()) }
+        }
+    }
+
+    /**
+     * Verifies that login-server changes update or clear the Salesforce App
+     * Attestation API hostname while appAttestationEnabled is false.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenDisabledAppAttestation_whenLoginServerChanges_thenHostnameTracksConfiguration() {
+        val pending = TaskCompletionSource<StandardIntegrityTokenProvider>()
+        val integrity = stubAttestationProvider(pending.task)
+        withInitializedAppAttestationManager { manager ->
+            val client = requireNotNull(manager.appAttestationClient)
+            manager.appAttestationEnabled = false
+            val servers = listOf(
+                "https://first.example.com" to "first.example.com",
+                PRODUCTION_LOGIN_URL to null,
+                "https://second.example.com" to "second.example.com",
+                WELCOME_LOGIN_URL to null,
+                "https://third.example.com" to "third.example.com",
+                "http://invalid.example.com" to null,
+            )
+            val completions = AtomicInteger()
+            for ((loginServer, expectedHostName) in servers) {
+                runBlocking {
+                    withTimeout(10.seconds) {
+                        manager.fetchAuthenticationConfiguration(httpAccess, loginServer) {
+                            completions.incrementAndGet()
+                        }.join()
+                    }
+                }
+                assertEquals(expectedHostName, client.apiHostName)
+                assertTrue(client === manager.appAttestationClient)
+                assertNull(manager.appAttestationClientIfEnabled)
+            }
+            assertEquals(servers.size, completions.get())
+            assertFalse(pending.task.isComplete)
+            verify(exactly = 1) { createStandard(any()) }
+            verify(exactly = 1) { integrity.prepareIntegrityToken(any()) }
+        }
+    }
+
+    /**
+     * Verifies that assigning true without a Google Cloud project number leaves
+     * appAttestationEnabled false without throwing or starting Google Play
+     * Integrity Token Provider preparation.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenLegacyInitialization_whenEnabling_thenRemainsDisabledWithoutProviderWork() {
+        mockkStatic(SalesforceSDKLogger::class)
+        every { SalesforceSDKLogger.w(any(), any()) } just runs
+        val provider = stubAttestationProvider()
+        withInitializedAppAttestationManager(googleCloudProjectNumber = null) { manager ->
+            assertFalse(manager.appAttestationEnabled)
+            assertFalse(manager.isAppAttestationWarmupRequested)
+            for (requested in listOf(true, false, true)) {
+                manager.appAttestationEnabled = requested
+                assertFalse(manager.appAttestationEnabled)
+                assertNull(manager.appAttestationClientIfEnabled)
+                assertNull(manager.appAttestationClient)
+            }
+            assertFalse(manager.isAppAttestationWarmupRequested)
+            verify(exactly = 0) { provider.prepareIntegrityToken(any()) }
+            verify(exactly = 0) { createStandard(any()) }
+            verify(exactly = 2) {
+                SalesforceSDKLogger.w(any(), match { it.contains("App Attestation remains disabled") })
+            }
+        }
+    }
+
+    /**
+     * Verifies that supplying a Google Cloud project number to a later SDK
+     * initializer retains the singleton's original unconfigured binding.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    @Test
+    fun test_givenLegacyFirstInitialization_whenLaterProjectIsSupplied_thenBindingStaysUnconfigured() {
+        val provider = stubAttestationProvider()
+        withInitializedAppAttestationManager(googleCloudProjectNumber = null) { manager ->
+            SalesforceSDKManager.initNative(getInstrumentation().targetContext, LoginActivity::class.java, 123456L)
+            assertTrue(manager === SalesforceSDKManager.getInstance())
+            assertFalse(manager.appAttestationEnabled)
+            assertNull(manager.appAttestationClientIfEnabled)
+            verify(exactly = 0) { provider.prepareIntegrityToken(any()) }
+        }
+    }
+
+    @Test
+    fun salesforceSdkManager_createAppAttestationClient_returnsNullForNullGoogleCloudProjectNumber() {
 
         val salesforceSdkManager = createTestSalesforceSDKManager()
 
-        assertNull(salesforceSdkManager.createAppAttestationClient(googleCloudProjectId = null))
+        assertNull(salesforceSdkManager.createAppAttestationClient(googleCloudProjectNumber = null))
     }
 
     @Test
@@ -794,13 +1115,13 @@ class SalesforceSDKManagerTests {
     }
 
     @Test
-    fun salesforceSdkManager_createAppAttestationClient_returnsClientForNonNullGoogleCloudProjectId() {
+    fun salesforceSdkManager_createAppAttestationClient_returnsClientForNonNullGoogleCloudProjectNumber() {
 
         val salesforceSdkManager = createTestSalesforceSDKManager()
 
-        val client = salesforceSdkManager.createAppAttestationClient(googleCloudProjectId = 654321L)
+        val client = salesforceSdkManager.createAppAttestationClient(googleCloudProjectNumber = 654321L)
         assertNotNull(client)
-        assertEquals(654321L, client?.googleCloudProjectId)
+        assertEquals(654321L, client?.googleCloudProjectNumber)
     }
 
     @Test
@@ -1134,7 +1455,8 @@ class SalesforceSDKManagerTests {
 
 
     @Test
-    fun initNative_WithGoogleCloudProjectId_CreatesInstanceWithAppAttestationClient() {
+    fun initNative_WithGoogleCloudProjectNumber_CreatesInstanceWithAppAttestationClient() {
+        stubAttestationProvider()
         val instanceField = SalesforceSDKManager::class.java.getDeclaredField("INSTANCE")
         instanceField.isAccessible = true
         val originalInstance = instanceField.get(null)
@@ -1154,13 +1476,42 @@ class SalesforceSDKManagerTests {
         }
     }
 
+    /**
+     * Verifies that repeated SDK initializer calls retain the original Google
+     * Cloud project number and appAttestationEnabled value.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
     @Test
-    fun initNative_WithoutGoogleCloudProjectId_CreatesInstanceWithoutAppAttestationClient() {
+    fun test_givenFirstProjectBinding_whenLaterInitializersRun_thenIdentityAndGateArePreserved() {
+        stubAttestationProvider()
+        val field = SalesforceSDKManager::class.java.getDeclaredField("INSTANCE").apply { isAccessible = true }
+        val original = field.get(null)
+        try {
+            field.set(null, null)
+            val context = getInstrumentation().targetContext
+            SalesforceSDKManager.initNative(context, LoginActivity::class.java, 123456L)
+            val first = SalesforceSDKManager.getInstance()
+            assertTrue(first.appAttestationEnabled)
+            first.appAttestationEnabled = false
+            SalesforceSDKManager.initNative(context, LoginActivity::class.java)
+            SalesforceSDKManager.initNative(context, LoginActivity::class.java, 654321L)
+            assertTrue(first === SalesforceSDKManager.getInstance())
+            assertFalse(first.appAttestationEnabled)
+            first.appAttestationEnabled = true
+            assertEquals(123456L, first.appAttestationClient?.googleCloudProjectNumber)
+        } finally {
+            field.set(null, original)
+        }
+    }
+
+    @Test
+    fun initNative_WithoutGoogleCloudProjectNumber_CreatesInstanceWithoutAppAttestationClient() {
         val sdkManager = TestSalesforceSDKManagerWithAttestation(
             context = getInstrumentation().targetContext,
             mainActivity = LoginActivity::class.java,
             loginActivity = LoginActivity::class.java,
-            googleCloudProjectId = null,
+            googleCloudProjectNumber = null,
         )
 
         assertNull(sdkManager.appAttestationClient)
@@ -1874,18 +2225,63 @@ class SalesforceSDKManagerTests {
     }
 
     /**
-     * Helper to create a test [SalesforceSDKManager] instance with optional
-     * [googleCloudProjectId] for app attestation tests.
+     * Invokes [block] with a freshly initialized SDK singleton, then restores
+     * the previous singleton even when [block] throws.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private fun withInitializedAppAttestationManager(
+        googleCloudProjectNumber: Long? = 123456L,
+        block: (SalesforceSDKManager) -> Unit,
+    ) {
+        val field = SalesforceSDKManager::class.java.getDeclaredField("INSTANCE").apply { isAccessible = true }
+        val original = field.get(null)
+        try {
+            field.set(null, null)
+            if (googleCloudProjectNumber == null) {
+                SalesforceSDKManager.initNative(getInstrumentation().targetContext, LoginActivity::class.java)
+            } else {
+                SalesforceSDKManager.initNative(getInstrumentation().targetContext, LoginActivity::class.java, googleCloudProjectNumber)
+            }
+            block(SalesforceSDKManager.getInstance())
+        } finally {
+            field.set(null, original)
+        }
+    }
+
+    /**
+     * Stubs Google Play Integrity manager creation and asynchronous Google Play
+     * Integrity Token Provider preparation.
+     *
+     * This is for test purposes only and not intended for production use.
+     */
+    private fun stubAttestationProvider(
+        task: Task<StandardIntegrityTokenProvider>? = null,
+    ): StandardIntegrityManager {
+        val provider = mockk<StandardIntegrityTokenProvider>(relaxed = true)
+        val integrity = mockk<StandardIntegrityManager> {
+            every { prepareIntegrityToken(any()) } returns (task ?: forResult(provider))
+        }
+        mockkStatic(IntegrityManagerFactory::class)
+        every { createStandard(any()) } returns integrity
+        return integrity
+    }
+
+    /**
+     * Creates a [SalesforceSDKManager] with an optional
+     * [googleCloudProjectNumber] and the supplied Android [context].
+     *
+     * This is for test purposes only and not intended for production use.
      */
     private fun createTestSalesforceSDKManager(
-        googleCloudProjectId: Long? = null,
+        googleCloudProjectNumber: Long? = null,
         context: Context = getInstrumentation().targetContext,
-    ): SalesforceSDKManager = if (googleCloudProjectId != null) {
+    ): SalesforceSDKManager = if (googleCloudProjectNumber != null) {
         TestSalesforceSDKManagerWithAttestation(
             context = context,
             mainActivity = LoginActivity::class.java,
             loginActivity = LoginActivity::class.java,
-            googleCloudProjectId = googleCloudProjectId,
+            googleCloudProjectNumber = googleCloudProjectNumber,
         )
     } else {
         SalesforceSDKManager(
@@ -2129,7 +2525,8 @@ class SalesforceSDKManagerTests {
 
     /**
      * A minimal subclass of [SalesforceSDKManager] that exposes the protected
-     * primary constructor so that tests can supply a [googleCloudProjectId].
+     * primary constructor so that tests can supply a
+     * [googleCloudProjectNumber].
      *
      * This subclass also overrides [loginServerManager] to provide an
      * isolated test instance that doesn't share state via SharedPreferences.
@@ -2138,10 +2535,10 @@ class SalesforceSDKManagerTests {
         context: android.content.Context,
         mainActivity: Class<out Activity>,
         loginActivity: Class<out Activity>? = null,
-        googleCloudProjectId: Long? = null,
+        googleCloudProjectNumber: Long? = null,
         private val testLoginServer: LoginServer? = null,
         private val testUserAccountManager: UserAccountManager? = null,
-    ) : SalesforceSDKManager(context, mainActivity, loginActivity, null, googleCloudProjectId) {
+    ) : SalesforceSDKManager(context, mainActivity, loginActivity, null, googleCloudProjectNumber) {
 
         /**
          * Override to provide a test-specific LoginServerManager that uses

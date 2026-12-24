@@ -641,7 +641,7 @@ class DevSupportInfoTest {
         assertEquals("App Attestation", title)
         assertEquals("false", rows.find { it.first == "Attestation Enabled" }?.second)
         assertEquals("N/A", rows.find { it.first == "API Host" }?.second)
-        assertEquals("N/A", rows.find { it.first == "Google Cloud Project ID" }?.second)
+        assertEquals("N/A", rows.find { it.first == "Google Cloud Project Number" }?.second)
         assertEquals("N/A", rows.find { it.first == "Integrity Provider Ready" }?.second)
         assertEquals("N/A", rows.find { it.first == "Used in Last Auth" }?.second)
     }
@@ -679,7 +679,7 @@ class DevSupportInfoTest {
     fun appAttestationSection_FullyConfigured_AllFieldsPopulated() {
         val client = createMockAppAttestationClient(
             apiHostName = "myorg.my.salesforce.com",
-            googleCloudProjectId = 123456789L,
+            googleCloudProjectNumber = 123456789L,
             integrityProviderReady = true,
         )
 
@@ -692,7 +692,7 @@ class DevSupportInfoTest {
         assertEquals("App Attestation", title)
         assertEquals("true", rows.find { it.first == "Attestation Enabled" }?.second)
         assertEquals("myorg.my.salesforce.com", rows.find { it.first == "API Host" }?.second)
-        assertEquals("123456789", rows.find { it.first == "Google Cloud Project ID" }?.second)
+        assertEquals("123456789", rows.find { it.first == "Google Cloud Project Number" }?.second)
         assertEquals("true", rows.find { it.first == "Integrity Provider Ready" }?.second)
     }
 
@@ -802,13 +802,13 @@ class DevSupportInfoTest {
 
     private fun createMockAppAttestationClient(
         apiHostName: String? = null,
-        googleCloudProjectId: Long = 0L,
+        googleCloudProjectNumber: Long = 0L,
         integrityProviderReady: Boolean = false,
     ): AppAttestationClient {
         return mockk<AppAttestationClient>(relaxed = true) {
             every { this@mockk.apiHostName } returns apiHostName
-            every { this@mockk.googleCloudProjectId } returns googleCloudProjectId
-            every { integrityTokenProvider } returns if (integrityProviderReady) mockk(relaxed = true) else null
+            every { this@mockk.googleCloudProjectNumber } returns googleCloudProjectNumber
+            every { googlePlayAppIntegrityClient.integrityTokenProvider } returns if (integrityProviderReady) mockk(relaxed = true) else null
         }
     }
 

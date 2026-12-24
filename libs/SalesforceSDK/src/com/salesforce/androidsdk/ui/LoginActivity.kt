@@ -348,6 +348,9 @@ open class LoginActivity : FragmentActivity() {
             onBackPressedDispatcher.addCallback(this) { handleBackBehavior() }
         }
 
+        // Refresh authentication telemetry before a WebView URL is observed.
+        viewModel.onWebViewUrlReady = ::registerAuthTypeFeatureGlobal
+
         // Set callback for when browser custom tab URL is ready to launch.
         viewModel.onBrowserCustomTabReady = ::handleBrowserCustomTabReady
 
