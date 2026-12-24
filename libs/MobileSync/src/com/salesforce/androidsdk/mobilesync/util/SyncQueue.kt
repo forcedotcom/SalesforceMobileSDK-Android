@@ -409,7 +409,7 @@ object SyncQueue {
 
     private fun inFlightKey(soupName: String, recordId: String) = "$soupName\u0000$recordId"
 
-    private fun isInFlight(store: SmartStore, soupName: String, recordId: String): Boolean =
+    internal fun isInFlight(store: SmartStore, soupName: String, recordId: String): Boolean =
         inFlightCreates[store.database.path]?.contains(inFlightKey(soupName, recordId)) == true
 
     /**

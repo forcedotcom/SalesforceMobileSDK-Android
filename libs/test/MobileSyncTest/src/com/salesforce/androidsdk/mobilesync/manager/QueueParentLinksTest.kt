@@ -499,6 +499,24 @@ class QueueParentLinksTest {
     }
 
     @Test
+    fun test_givenStoreErrorOnPreSendRead_whenSyncUp_thenSyncFailsNothingSentAndNothingMarked() {
+        manager.createLocal(ACCOUNTS, account("local_p"))
+        manager.createLocal(CONTACTS, contact("local_c"), LocalParent(ACCOUNTS, "local_p", "AccountId"))
+        // The queue soup disappears between the read of the entry and the mark: the read in markInFlight fails
+        QueueSyncUpTask.beforeInFlightMark = { store.dropSoup(SyncQueue.QUEUE_SOUP) }
+        try {
+            val sync = runQueueSync()
+
+            assertEquals(SyncState.Status.FAILED, sync.status)
+            assertEquals(0, client.requests.size)
+            assertEquals(false, SyncQueue.isInFlight(store, ACCOUNTS, "local_p"))
+            assertEquals(false, SyncQueue.isInFlight(store, CONTACTS, "local_c"))
+        } finally {
+            QueueSyncUpTask.beforeInFlightMark = null
+        }
+    }
+
+    @Test
     fun test_givenUpsertRejected_whenDeleteLocalDuringDestinationLookup_thenCascade() {
         manager.createLocal(ACCOUNTS, account("local_p").put("ExtId__c", "ext-1"))
         manager.createLocal(CONTACTS, contact("local_c"), LocalParent(ACCOUNTS, "local_p", "AccountId"))
