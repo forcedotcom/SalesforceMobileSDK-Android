@@ -380,6 +380,51 @@ class HttpAccessConscryptTest {
         assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
     }
 
+    // Settings calls made before the SDK initializes HttpAccess must not promote the provider.
+
+    @Test
+    fun test_givenBeforeInit_whenEnabledAndProcessWideSetToTrue_thenProviderIsNotInstalled() {
+        val previous = HttpAccess.setProcessWidePromotionAllowed(false)
+        try {
+            HttpAccess.setBundledConscryptEnabled(true)
+            HttpAccess.setBundledConscryptProcessWide(true)
+            assertNull(Security.getProvider(CONSCRYPT))
+        } finally {
+            HttpAccess.setProcessWidePromotionAllowed(previous)
+        }
+    }
+
+    @Test
+    fun test_givenBeforeInit_whenProcessWideTurnedOffAfterEnabling_thenFirstBuilderDoesNotPromote() {
+        val previous = HttpAccess.setProcessWidePromotionAllowed(false)
+        try {
+            HttpAccess.setBundledConscryptEnabled(true)
+            HttpAccess.setBundledConscryptProcessWide(false)
+            assertNull(Security.getProvider(CONSCRYPT))
+            httpAccess.createNewClientBuilder()
+            assertNull(Security.getProvider(CONSCRYPT))
+            assertTrue(usesBundledConscrypt())
+            assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
+        } finally {
+            HttpAccess.setProcessWidePromotionAllowed(previous)
+        }
+    }
+
+    @Test
+    fun test_givenBeforeInit_whenFirstBuilderCreated_thenProviderIsPromotedAndLaterSettingsApplyImmediately() {
+        val previous = HttpAccess.setProcessWidePromotionAllowed(false)
+        try {
+            httpAccess.createNewClientBuilder()
+            assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
+            HttpAccess.setBundledConscryptProcessWide(false)
+            assertNull(Security.getProvider(CONSCRYPT))
+            HttpAccess.setBundledConscryptProcessWide(true)
+            assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
+        } finally {
+            HttpAccess.setProcessWidePromotionAllowed(previous)
+        }
+    }
+
     private fun isFeatureRegistered(code: String) =
         SalesforceSDKManager.getInstance().isGlobalFeatureRegistered(code)
 

@@ -48,6 +48,7 @@ clients and installs it process-wide:
   (SHA256withECDSA) and `Mac` (HmacSHA256) lookups still work with Android Keystore keys, on the API 31 to 37
   emulators. They do not cover every algorithm or every library; an app with unusual JCA usage can opt out with
   `setBundledConscryptProcessWide(false)`.
+- **Early settings never promote.** `setBundledConscryptEnabled` and `setBundledConscryptProcessWide` do not install the provider before `HttpAccess.init` runs or the first client builder is created (promotion is allowed from then on, and later settings changes apply immediately). An app that opts out of the process-wide install early therefore cannot leave other libraries holding factories from a provider promoted in between. Covered by tests.
 - **Independent clients.** Tests with the provider promoted check that a plain `OkHttpClient` and an unqualified
   `SSLContext.getInstance("TLS")` initialized without trust managers accept a certificate from the test app's
   network security configuration and reject one from another CA.

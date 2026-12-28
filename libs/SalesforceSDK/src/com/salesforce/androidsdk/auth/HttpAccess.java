@@ -108,6 +108,19 @@ public class HttpAccess {
     @VisibleForTesting
     static volatile boolean forceBundledConfigureFailure = false;
 
+    // False until the SDK initializes HttpAccess or creates its first client builder. Settings changes made before
+    // that point never install the provider process-wide, so an app that opts out of the process-wide install
+    // (or of Conscrypt) early cannot leave other libraries holding factories from a provider promoted in between.
+    private static volatile boolean processWidePromotionAllowed = false;
+
+    /** Test hook: simulates the state before the SDK initialized HttpAccess; returns the previous value. */
+    @VisibleForTesting
+    static boolean setProcessWidePromotionAllowed(boolean allowed) {
+        final boolean previous = processWidePromotionAllowed;
+        processWidePromotionAllowed = allowed;
+        return previous;
+    }
+
     // Bundled Conscrypt provider; created lazily.
     private static Provider conscryptProvider;
 
@@ -176,7 +189,9 @@ public class HttpAccess {
      * libraries in the process that talk to Salesforce directly, without going through
      * {@code RestClient}/{@code HttpAccess}, also get the hybrid post-quantum key
      * exchange. On by default (when the bundled provider is enabled); the provider is
-     * installed when {@link #init(Context)} runs or the first client builder is created.
+     * installed when {@link #init(Context)} runs or the first client builder is created,
+     * never by a call to this method or to {@link #setBundledConscryptEnabled(boolean)}
+     * made before that.
      * <p>
      * This changes TLS for every library in the process that creates its connections
      * through the default JSSE providers afterwards, including libraries unrelated to
@@ -203,7 +218,8 @@ public class HttpAccess {
 
     /**
      * Installs or removes the bundled provider in the process-wide provider list to match
-     * the current settings. Only ever removes the provider instance MSDK installed.
+     * the current settings. Installs only once promotion is allowed (after {@link #init(Context)} or the first
+     * successful client builder); before that, settings changes never install it. Only ever removes the provider instance MSDK installed.
      * <p>
      * The {@code java.security.Security} registry has no compare-and-remove call, but its
      * writers ({@code insertProviderAt}, {@code addProvider}, {@code removeProvider}) are
@@ -214,7 +230,7 @@ public class HttpAccess {
      */
     private static synchronized void updateProcessWideProvider() {
         try {
-            if (bundledConscryptEnabled && bundledConscryptProcessWide) {
+            if (bundledConscryptEnabled && bundledConscryptProcessWide && processWidePromotionAllowed) {
                 final Provider provider = getConscryptProvider();
                 if (Security.getProvider(provider.getName()) == null) {
                     // Validate that the provider works before promoting it for the whole process.
@@ -314,6 +330,7 @@ public class HttpAccess {
         if (DEFAULT == null) {
             DEFAULT = new HttpAccess(app, null /* user agent will be calculated at request time */);
         }
+        processWidePromotionAllowed = true;
         updateProcessWideProvider();
     }
 
@@ -382,6 +399,7 @@ public class HttpAccess {
             // Not promoted again after a failure of the scoped setup: the failure may just have withdrawn
             // the provider, and a factory-only trial could install it again while this builder fell back.
             if (applyBundledConscrypt(builder)) {
+                processWidePromotionAllowed = true;
                 updateProcessWideProvider();
             }
         } else {
