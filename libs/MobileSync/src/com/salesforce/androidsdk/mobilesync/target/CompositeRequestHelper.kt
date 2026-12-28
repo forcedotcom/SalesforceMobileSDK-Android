@@ -82,6 +82,39 @@ object CompositeRequestHelper {
         return refIdToRecordResponses
     }
 
+    /** A sub-response with its HTTP status and body kept as they are (the body is a JSON text, or null when there is none) */
+    class RawSubResponse(val referenceId: String, val statusCode: Int, val body: String?) {
+        val isSuccess: Boolean get() = statusCode in 200..299
+    }
+
+    /**
+     * Sends raw requests (reference id to request, in order) as one composite request. Unlike
+     * [sendAsCompositeBatchRequest] the requests are any REST requests (GET lookups included) and the status and body of each
+     * sub-response are kept. Any failure of the whole request (no response, a status that is not 2xx, an envelope that is
+     * not the expected JSON) throws; it returns only when the envelope was read.
+     * @return reference id to sub-response, for the sub-responses present in the answer
+     */
+    @Throws(JSONException::class, IOException::class, MobileSyncException::class)
+    fun sendRawCompositeBatch(
+        syncManager: SyncManager,
+        allOrNone: Boolean,
+        requests: List<Pair<String, RestRequest>>
+    ): Map<String, RawSubResponse> {
+        val refIdToRequests = LinkedHashMap<String, RestRequest>()
+        for ((refId, request) in requests) refIdToRequests[refId] = request
+        val compositeRequest = RestRequest.getCompositeRequest(syncManager.apiVersion, allOrNone, refIdToRequests)
+        val response = syncManager.sendSyncWithMobileSyncUserAgent(compositeRequest)
+        if (!response.isSuccess) {
+            throw MobileSyncException("sendCompositeRequest:$response")
+        }
+        val result = LinkedHashMap<String, RawSubResponse>()
+        for (sub in CompositeResponse(response.asJSONObject()).subResponses) {
+            val body = sub.json.opt(CompositeResponse.BODY)?.takeIf { it != JSONObject.NULL }?.toString()
+            result[sub.referenceId] = RawSubResponse(sub.referenceId, sub.httpStatusCode, body)
+        }
+        return result
+    }
+
     /**
      * Send record requests using sobject collection requests
      * @param syncManager

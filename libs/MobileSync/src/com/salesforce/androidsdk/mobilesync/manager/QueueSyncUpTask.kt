@@ -31,6 +31,7 @@ import com.salesforce.androidsdk.mobilesync.manager.SyncManager.SyncUpdateCallba
 import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget
 import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget.Outcome
 import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget.PermanentErrorPolicy
+import com.salesforce.androidsdk.mobilesync.target.CompositeRequestHelper
 import com.salesforce.androidsdk.mobilesync.target.SyncTarget
 import com.salesforce.androidsdk.mobilesync.util.Constants
 import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
@@ -47,7 +48,8 @@ import kotlin.concurrent.withLock
 
 /**
  * Task running a sync up whose target is a [QueueSyncUpTarget]: it replays the pending entries of the
- * sync-up change queue in `sequence` order, strictly one at a time (never reordered, never batched).
+ * sync-up change queue in `sequence` order (never reordered). Consecutive entries that do not depend on each other are
+ * sent together in one Composite request (see [QueueSyncUpTarget.maxBatchSize]); every other entry is sent alone.
  *
  * - Success: the entry is removed. A CREATE gives the record its server id and the local id is
  *   replaced by the server id in the pending entries; an UPDATE cleans the record unless a later
@@ -216,10 +218,15 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val (entryIds, parked) = SyncQueue.snapshot(store)
         afterQueueRead?.invoke()
         sync.totalSize = entryIds.size
+        syncEntryCount = entryIds.size
         updateSync(sync, SyncState.Status.RUNNING, 0, callback)
         // Entries parked by an earlier run block what comes after them, like the ones parked in this run
         var parkedIndex = 0
-        for ((i, entryId) in entryIds.withIndex()) {
+        var i = 0
+        while (i < entryIds.size) {
+            val entryId = entryIds[i]
+            // Entries the step covered (more than 1 for a batch)
+            var covered = 1
             checkIfStopRequested()
             val entry = SyncQueue.readEntry(store, entryId)
             remaining = entryIds.size - i - 1
@@ -252,15 +259,23 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                             // Behind a blocker retried during the run: wait for the next run, which sends the blocker first
                             parkDependant(target, entryId, latest, park = liveDecision(target, entryId, latest))
                         } else {
-                            replay(target, entryId, latest)
+                            val batched = if (target.maxBatchSize > 1 && holdsNoRunState()) {
+                                replayBatch(target, entryIds, i, latest, parked, parkedIndex)
+                            } else {
+                                null
+                            }
+                            if (batched == null) replay(target, entryId, latest) else covered = batched
                         }
                     }
                 }
             }
-            val progress = (i + 1) * 100 / entryIds.size
+            // A batch that was abandoned (an entry changed before it was sent) resumes at its first entry
+            if (covered == 0) continue
+            val progress = (i + covered) * 100 / entryIds.size
             if (progress < 100) {
                 updateSync(sync, SyncState.Status.RUNNING, progress, callback)
             }
+            i += covered
         }
     }
 
@@ -545,19 +560,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
         // Problems with the entry or its record are record-level errors
         val recordEntryId = findRecordEntryId(target, soupName, recordId)
-        val problem = when {
-            kind == null -> "Unknown kind of queue entry: ${entry.opt(SyncQueue.KIND)}"
-            sobjectType.isEmpty() -> "Queue entry has no ${SyncQueue.SOBJECT_TYPE}"
-            kind == SyncQueue.Kind.CREATE && target.entryUnsupportedExternalIdType(entry) != null ->
-                target.entryUnsupportedExternalIdType(entry)
-            kind == SyncQueue.Kind.UPDATE && target.entryImpreciseUpdateProblem(entry) != null ->
-                target.entryImpreciseUpdateProblem(entry)
-            kind == SyncQueue.Kind.CREATE && isAmbiguousReference(soupName, recordId) ->
-                "Local id $recordId is used in several soups and other entries point to it: which record they mean cannot be told"
-            !store.hasSoup(soupName) -> "Soup $soupName does not exist"
-            recordEntryId == -1L -> "Record $recordId does not exist in $soupName"
-            else -> null
-        }
+        val problem = entryProblem(target, entry, kind, soupName, recordId, sobjectType, recordEntryId)
         if (problem != null || kind == null) {
             permanentError(target, entryId, entry, soupName, recordId, recordEntryId, problem ?: "Invalid queue entry", sent = false)
             return
@@ -588,26 +591,343 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 recordFailure(target, entryId, entry, e.message ?: e.toString())
                 throw e
             }
-            when (result.outcome) {
-                Outcome.SUCCESS -> {
-                    // Only a write the server accepted (2xx) can move an external id
-                    if (result.serverChanged) serverWriteSucceeded()
-                    onSuccess(target, entryId, entry, kind, soupName, recordId, recordEntryId, result.serverId)
-                }
-                Outcome.RECORD_ERROR ->
-                    if (kind == SyncQueue.Kind.UPDATE && result.isRecordGone) {
-                        recordGone(target, entryId, entry, soupName, recordId, sobjectType, recordEntryId, result.error ?: "Unknown error")
-                    } else {
-                        permanentError(target, entryId, entry, soupName, recordId, recordEntryId, result.error ?: "Unknown error", afterPersist = release)
-                    }
-                Outcome.TRANSPORT_ERROR -> {
-                    if (result.accepted) entry.put(SyncQueue.ACCEPTED_UNRESOLVED, true) // persisted by recordFailure
-                    recordFailure(target, entryId, entry, result.error ?: "Unknown error")
-                    throw MobileSyncException("Sync up of $kind $sobjectType $recordId failed: ${result.error}")
-                }
-            }
+            applyResult(target, entryId, entry, kind, soupName, recordId, sobjectType, recordEntryId, result, release)
         } finally {
             release()
+        }
+    }
+
+    // region Batched replay
+
+    /** An entry of a batch, with what it was built with */
+    private class Member(
+        val index: Int,
+        val entryId: Long,
+        val entry: JSONObject,
+        val kind: SyncQueue.Kind,
+        val soupName: String,
+        val recordId: String,
+        val sobjectType: String,
+        val changes: JSONObject?,
+        val recordEntryId: Long
+    ) {
+        /** Ids (see [orderKey]) of the other records the entry points to: `parentRef` and the string values of `changes` */
+        var refs: Set<String> = emptySet()
+    }
+
+    /** True if the run holds no state of any kind: blocks, later blocks and everything about upserts */
+    private fun holdsNoRunState(): Boolean =
+        sources.isEmpty() && laterBlocks.isEmpty() && deferredUpserts.isEmpty() && parkedUpserts.isEmpty() &&
+            rejectedUpserts.isEmpty() && staleUpserts.isEmpty() && all.isEmpty() && blocks.isEmpty()
+
+    private fun Blocks.isEmpty() = records.isEmpty() && typedIds.isEmpty() && upserts.isEmpty() && types.isEmpty() && ids.isEmpty()
+
+    /** The entry as a member of a batch, or null if it is not eligible (reads only, no side effect) */
+    private fun memberOf(target: QueueSyncUpTarget, index: Int, entryId: Long, entry: JSONObject): Member? {
+        if (entry.optString(SyncQueue.STATUS) != SyncQueue.Status.PENDING.name) return null
+        val kind = SyncQueue.Kind.entries.firstOrNull { it.name == entry.optString(SyncQueue.KIND) } ?: return null
+        if (kind == SyncQueue.Kind.UPDATE && sync.mergeMode == MergeMode.OVERWRITE) return null
+        val soupName = entry.optString(SyncQueue.SOUP_NAME)
+        val recordId = mapId(soupName, entry.optString(SyncQueue.RECORD_ID))
+        val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
+        if (kind == SyncQueue.Kind.DELETE && SyncTarget.isLocalId(recordId)) return null
+        val changes = entry.optJSONObject(SyncQueue.CHANGES)?.let {
+            mapChanges(it, target.externalIdFieldName.takeIf { kind == SyncQueue.Kind.CREATE })
+        }
+        val recordEntryId = findRecordEntryId(target, soupName, recordId)
+        if (entryProblem(target, entry, kind, soupName, recordId, sobjectType, recordEntryId) != null) return null
+        if (kind == SyncQueue.Kind.CREATE && target.entryUpsertExternalId(entry) != null) return null
+        val refs = HashSet<String>()
+        entry.optString(SyncQueue.PARENT_REF).takeIf { it.isNotEmpty() }?.let { refs.add(orderKey(mapRef(it))) }
+        changes?.let { c -> c.keys().asSequence().forEach { key -> (c.opt(key) as? String)?.takeIf { it.isNotEmpty() }?.let { refs.add(orderKey(it)) } } }
+        // An entry that points to its own record is not understood well enough to be sent with others
+        if (orderKey(recordId) in refs) return null
+        return Member(index, entryId, entry, kind, soupName, recordId, sobjectType, changes, recordEntryId).also { it.refs = refs }
+    }
+
+    /**
+     * Sends the entry at [start] together with the entries that follow it and do not depend on it (or on each other),
+     * in one Composite request. Returns null when no batch is built (the caller sends the entry alone), otherwise the
+     * number of entries covered from [start] (the entries removed in the span included), 0 when the batch was abandoned
+     * because an entry changed before it was sent (nothing was sent: the replay resumes at [start]).
+     */
+    @Throws(Exception::class)
+    private fun replayBatch(
+        target: QueueSyncUpTarget,
+        entryIds: List<Long>,
+        start: Int,
+        first: JSONObject,
+        parked: List<JSONObject>,
+        parkedIndex: Int
+    ): Int? {
+        val firstMember = memberOf(target, start, entryIds[start], first) ?: return null
+        val members = arrayListOf(firstMember)
+        val recordKeys = hashSetOf(orderKey(firstMember.recordId))
+        val refKeys = HashSet(firstMember.refs)
+        var j = start + 1
+        var end = start + 1
+        while (j < entryIds.size && members.size < target.maxBatchSize) {
+            val candidate = SyncQueue.readEntry(store, entryIds[j])
+            if (candidate == null) { // removed since the start of the run: skipped
+                j++
+                continue
+            }
+            // A parked entry ends the batch, and so does one that was parked before the candidate (it blocks it)
+            if (candidate.optString(SyncQueue.STATUS) != SyncQueue.Status.PENDING.name) break
+            if (parkedIndex < parked.size && parked[parkedIndex].optLong(SyncQueue.SEQUENCE) < candidate.optLong(SyncQueue.SEQUENCE)) break
+            val member = memberOf(target, j, entryIds[j], candidate) ?: break
+            val key = orderKey(member.recordId)
+            if (key in recordKeys || key in refKeys || member.refs.any { it in recordKeys }) break
+            members.add(member)
+            recordKeys.add(key)
+            refKeys.addAll(member.refs)
+            j++
+            end = j
+        }
+        if (members.size < 2) return null
+        val covered = end - start
+        afterBatchBuilt?.invoke()
+
+        // The decisions made for this batch, discarded if the batch is abandoned
+        val checkedBefore = HashSet(checkedRecords)
+        val registered = ArrayList<Member>()
+        fun clearRegistrations() {
+            registered.forEach { SyncQueue.clearInFlight(store, it.soupName, it.entry.optString(SyncQueue.RECORD_ID)) }
+            registered.clear()
+        }
+        fun abandon(): Int {
+            clearRegistrations()
+            checkedRecords.retainAll(checkedBefore)
+            return 0
+        }
+        try {
+            // All the lookups come before any write
+            val survivors = lookUp(target, members)
+            if (survivors.isEmpty()) return covered
+            if (survivors.size == 1) return singleSurvivor(target, survivors[0], covered)
+
+            // Dispatch boundary: the CREATEs are registered as in flight, then every member is read again in one read
+            val sendable = ArrayList<Member>()
+            for (m in survivors) {
+                if (m.kind == SyncQueue.Kind.CREATE) {
+                    beforeInFlightMark?.invoke()
+                    if (SyncQueue.markInFlight(store, m.entryId, m.soupName, m.entry.optString(SyncQueue.RECORD_ID))) {
+                        registered.add(m)
+                    } else if (SyncQueue.readEntry(store, m.entryId) != null) {
+                        return abandon() // no longer pending
+                    } else {
+                        continue // removed
+                    }
+                }
+                sendable.add(m)
+            }
+            val rows = HashMap<Long, JSONObject>()
+            val read = store.retrieve(SyncQueue.QUEUE_SOUP, *sendable.map { it.entryId }.toTypedArray())
+            for (k in 0 until read.length()) read.optJSONObject(k)?.let { rows[it.optLong(SmartStore.SOUP_ENTRY_ID)] = it }
+            val current = ArrayList<Pair<Member, JSONObject>>()
+            for (m in sendable) {
+                val row = rows[m.entryId] ?: continue // removed: dropped
+                if (!sameEntry(row, m.entry)) return abandon()
+                current.add(m to row)
+            }
+            // Registrations of the members that were dropped are not needed
+            registered.filter { r -> current.none { it.first === r } }.forEach {
+                SyncQueue.clearInFlight(store, it.soupName, it.entry.optString(SyncQueue.RECORD_ID))
+                registered.remove(it)
+            }
+            if (current.size < 2) {
+                clearRegistrations()
+                current.firstOrNull()?.let { (m, row) -> remaining = entryIds.size - m.index - 1; replay(target, m.entryId, row) }
+                return covered
+            }
+            sendAndPersist(target, entryIds.size, current, registered)
+            return covered
+        } finally {
+            clearRegistrations()
+        }
+    }
+
+    /** True if the entry is still what the batch was built with */
+    private fun sameEntry(row: JSONObject, built: JSONObject): Boolean =
+        row.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name &&
+            row.optString(SyncQueue.KIND) == built.optString(SyncQueue.KIND) &&
+            row.optString(SyncQueue.RECORD_ID) == built.optString(SyncQueue.RECORD_ID) &&
+            row.optString(SyncQueue.PARENT_REF) == built.optString(SyncQueue.PARENT_REF) &&
+            row.optJSONObject(SyncQueue.CHANGES)?.toString() == built.optJSONObject(SyncQueue.CHANGES)?.toString()
+
+    /** The one entry left of a batch is sent alone (its conflict check is decided: no second lookup) */
+    @Throws(Exception::class)
+    private fun singleSurvivor(target: QueueSyncUpTarget, m: Member, covered: Int): Int {
+        val row = SyncQueue.readEntry(store, m.entryId)?.takeIf { it.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name }
+        if (row != null) {
+            remaining = syncEntryCount - m.index - 1
+            replay(target, m.entryId, row)
+        }
+        return covered
+    }
+
+    private var syncEntryCount = 0
+
+    /**
+     * The conflict checks of the batch (`LEAVE_IF_CHANGED`): the modification dates of the records that need one come
+     * from Composite requests of 25 lookups at most, and every outcome is handled as for a single check. Returns the
+     * members that are still to be sent. A stopping outcome throws: nothing was written.
+     */
+    @Throws(Exception::class)
+    private fun lookUp(target: QueueSyncUpTarget, members: List<Member>): List<Member> {
+        val needers = ArrayList<Pair<Member, String>>()
+        for (m in members) {
+            conflictLookupDate(target, m.entry, m.kind, m.soupName, m.recordId, m.sobjectType, m.recordEntryId)?.let { needers.add(m to it) }
+        }
+        val answers = HashMap<String, CompositeRequestHelper.RawSubResponse>()
+        for (chunk in needers.chunked(QueueSyncUpTarget.MAX_BATCH_SIZE)) {
+            try {
+                answers.putAll(
+                    CompositeRequestHelper.sendRawCompositeBatch(
+                        syncManager, false,
+                        chunk.map { (m, _) -> m.entryId.toString() to target.conflictLookupRequest(syncManager, m.sobjectType, m.recordId) }
+                    )
+                )
+            } catch (e: Exception) {
+                // Only the first entry that took part in the lookup is blamed
+                val blamed = chunk[0].first
+                recordFailure(target, blamed.entryId, blamed.entry, e.message ?: e.toString())
+                throw e
+            }
+        }
+        // The sync may have been stopped while the requests were in flight: do not go on to the writes
+        checkIfStopRequested()
+        val dropped = HashSet<Long>()
+        for ((m, localDate) in needers) {
+            // Removed, parked or discarded meanwhile
+            if (SyncQueue.readEntry(store, m.entryId)?.optString(SyncQueue.STATUS) != SyncQueue.Status.PENDING.name) {
+                dropped.add(m.entryId)
+                continue
+            }
+            remaining = syncEntryCount - m.index - 1
+            val answer = answers[m.entryId.toString()]
+            val check = if (answer == null) {
+                QueueSyncUpTarget.ConflictResult(Outcome.TRANSPORT_ERROR, error = "No answer to the lookup of the modification date")
+            } else {
+                target.conflictResult(answer.statusCode, answer.body, localDate, m.kind == SyncQueue.Kind.DELETE)
+            }
+            checkedRecords.add(m.sobjectType to orderKey(m.recordId))
+            when (conflictVerdict(target, m.entryId, m.entry, m.kind, m.soupName, m.recordId, m.sobjectType, m.recordEntryId, check)) {
+                CheckDecision.SEND -> {}
+                CheckDecision.HANDLED -> dropped.add(m.entryId)
+                CheckDecision.ALREADY_DELETED -> {
+                    dropped.add(m.entryId)
+                    onSuccess(target, m.entryId, m.entry, m.kind, m.soupName, m.recordId, m.recordEntryId, null)
+                }
+            }
+        }
+        return members.filter { it.entryId !in dropped }
+    }
+
+    /**
+     * Sends the members in one Composite request and persists every sub-response in sequence order, each in its own
+     * transaction. The first stopping outcome is remembered and thrown only once every outcome is persisted: the
+     * failed sub-responses after it are left alone, the successes are persisted (the server applied them).
+     */
+    @Throws(Exception::class)
+    private fun sendAndPersist(
+        target: QueueSyncUpTarget,
+        total: Int,
+        current: List<Pair<Member, JSONObject>>,
+        registered: MutableList<Member>
+    ) {
+        val firstMember = current[0].first
+        val answers = try {
+            CompositeRequestHelper.sendRawCompositeBatch(
+                syncManager, false,
+                current.map { (m, row) ->
+                    m.entryId.toString() to target.batchRequest(syncManager, m.kind, m.sobjectType, m.recordId, m.changes, target.isPlainCreate(row))
+                }
+            )
+        } catch (e: Exception) {
+            // No usable answer: the sync fails, only the first entry gets the attempt
+            recordFailure(target, firstMember.entryId, current[0].second, e.message ?: e.toString())
+            throw e
+        }
+        var stop: Exception? = null
+        for ((m, row) in current) {
+            val answer = answers[m.entryId.toString()]
+            val result = if (answer == null) {
+                QueueSyncUpTarget.ReplayResult(Outcome.TRANSPORT_ERROR, error = "No answer for the entry in the batch")
+            } else {
+                target.batchResult(m.kind, answer.statusCode, answer.body)
+            }
+            if (stop != null && result.outcome != Outcome.SUCCESS) continue
+            remaining = total - m.index - 1
+            try {
+                applyResult(
+                    target, m.entryId, row, m.kind, m.soupName, m.recordId, m.sobjectType, m.recordEntryId, result,
+                    release = { }
+                )
+            } catch (e: Exception) {
+                if (stop == null) stop = e
+            }
+        }
+        // Registrations are cleared by the caller, once every outcome is persisted
+        stop?.let { throw it }
+    }
+
+    // endregion
+
+    /** The problem with an entry or its record that makes it a record-level error (no request is sent), null if none */
+    private fun entryProblem(
+        target: QueueSyncUpTarget,
+        entry: JSONObject,
+        kind: SyncQueue.Kind?,
+        soupName: String,
+        recordId: String,
+        sobjectType: String,
+        recordEntryId: Long
+    ): String? = when {
+        kind == null -> "Unknown kind of queue entry: ${entry.opt(SyncQueue.KIND)}"
+        sobjectType.isEmpty() -> "Queue entry has no ${SyncQueue.SOBJECT_TYPE}"
+        kind == SyncQueue.Kind.CREATE && target.entryUnsupportedExternalIdType(entry) != null ->
+            target.entryUnsupportedExternalIdType(entry)
+        kind == SyncQueue.Kind.UPDATE && target.entryImpreciseUpdateProblem(entry) != null ->
+            target.entryImpreciseUpdateProblem(entry)
+        kind == SyncQueue.Kind.CREATE && isAmbiguousReference(soupName, recordId) ->
+            "Local id $recordId is used in several soups and other entries point to it: which record they mean cannot be told"
+        !store.hasSoup(soupName) -> "Soup $soupName does not exist"
+        recordEntryId == -1L -> "Record $recordId does not exist in $soupName"
+        else -> null
+    }
+
+    /** Persists the outcome of a request of an entry (a single response or a sub-response of a batch): the same code for both */
+    @Throws(Exception::class)
+    private fun applyResult(
+        target: QueueSyncUpTarget,
+        entryId: Long,
+        entry: JSONObject,
+        kind: SyncQueue.Kind,
+        soupName: String,
+        recordId: String,
+        sobjectType: String,
+        recordEntryId: Long,
+        result: QueueSyncUpTarget.ReplayResult,
+        release: () -> Unit
+    ) {
+        when (result.outcome) {
+            Outcome.SUCCESS -> {
+                // Only a write the server accepted (2xx) can move an external id
+                if (result.serverChanged) serverWriteSucceeded()
+                onSuccess(target, entryId, entry, kind, soupName, recordId, recordEntryId, result.serverId)
+            }
+            Outcome.RECORD_ERROR ->
+                if (kind == SyncQueue.Kind.UPDATE && result.isRecordGone) {
+                    recordGone(target, entryId, entry, soupName, recordId, sobjectType, recordEntryId, result.error ?: "Unknown error")
+                } else {
+                    permanentError(target, entryId, entry, soupName, recordId, recordEntryId, result.error ?: "Unknown error", afterPersist = release)
+                }
+            Outcome.TRANSPORT_ERROR -> {
+                if (result.accepted) entry.put(SyncQueue.ACCEPTED_UNRESOLVED, true) // persisted by recordFailure
+                recordFailure(target, entryId, entry, result.error ?: "Unknown error")
+                throw MobileSyncException("Sync up of $kind $sobjectType $recordId failed: ${result.error}")
+            }
         }
     }
 
@@ -642,25 +962,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         sobjectType: String,
         recordEntryId: Long
     ): CheckDecision {
-        if (kind == SyncQueue.Kind.CREATE || SyncTarget.isLocalId(recordId) || sync.mergeMode != MergeMode.LEAVE_IF_CHANGED) {
-            return CheckDecision.SEND
-        }
+        val localDate = conflictLookupDate(target, entry, kind, soupName, recordId, sobjectType, recordEntryId)
+            ?: return CheckDecision.SEND
         val key = sobjectType to orderKey(recordId)
-        val skip = entry.optBoolean(SyncQueue.SKIP_CONFLICT_CHECK)
-        // Decided once for the record, whatever the outcome: the entries after it are never compared with its own send
-        if (key in checkedRecords) return CheckDecision.SEND
-        if (skip) {
-            checkedRecords.add(key)
-            return CheckDecision.SEND
-        }
         val isDelete = kind == SyncQueue.Kind.DELETE
-        val record = store.retrieve(soupName, recordEntryId).optJSONObject(0)
-        val localDate = record?.let { JSONObjectHelper.optString(it, target.modificationDateFieldName) }
-        // No local date: nothing to compare with, the entry is sent (a DELETE relies on the 404 handling)
-        if (localDate.isNullOrEmpty()) {
-            checkedRecords.add(key)
-            return CheckDecision.SEND
-        }
         // The entry may be removed (a sync down in OVERWRITE) or parked while the request is in flight: it is
         // revalidated before any outcome is handled, and the record is only marked checked for a surviving entry
         fun alive() = SyncQueue.readEntry(store, entryId)?.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name
@@ -675,6 +980,57 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         checkIfStopRequested()
         if (!alive()) return CheckDecision.HANDLED
         checkedRecords.add(key)
+        return conflictVerdict(target, entryId, entry, kind, soupName, recordId, sobjectType, recordEntryId, check)
+    }
+
+    /**
+     * The decisions of the conflict check that need no request. Returns null when the entry is to be sent without a
+     * lookup (and, when the record is decided for the run, marks it so), or the local modification date to compare the
+     * server one with.
+     */
+    private fun conflictLookupDate(
+        target: QueueSyncUpTarget,
+        entry: JSONObject,
+        kind: SyncQueue.Kind,
+        soupName: String,
+        recordId: String,
+        sobjectType: String,
+        recordEntryId: Long
+    ): String? {
+        if (kind == SyncQueue.Kind.CREATE || SyncTarget.isLocalId(recordId) || sync.mergeMode != MergeMode.LEAVE_IF_CHANGED) {
+            return null
+        }
+        val key = sobjectType to orderKey(recordId)
+        // Decided once for the record, whatever the outcome: the entries after it are never compared with its own send
+        if (key in checkedRecords) return null
+        if (entry.optBoolean(SyncQueue.SKIP_CONFLICT_CHECK)) {
+            checkedRecords.add(key)
+            return null
+        }
+        val record = store.retrieve(soupName, recordEntryId).optJSONObject(0)
+        val localDate = record?.let { JSONObjectHelper.optString(it, target.modificationDateFieldName) }
+        // No local date: nothing to compare with, the entry is sent (a DELETE relies on the 404 handling)
+        if (localDate.isNullOrEmpty()) {
+            checkedRecords.add(key)
+            return null
+        }
+        return localDate
+    }
+
+    /** What the conflict check decides for an entry from the answer of its lookup */
+    @Throws(Exception::class)
+    private fun conflictVerdict(
+        target: QueueSyncUpTarget,
+        entryId: Long,
+        entry: JSONObject,
+        kind: SyncQueue.Kind,
+        soupName: String,
+        recordId: String,
+        sobjectType: String,
+        recordEntryId: Long,
+        check: QueueSyncUpTarget.ConflictResult
+    ): CheckDecision {
+        val isDelete = kind == SyncQueue.Kind.DELETE
         return when (check.outcome) {
             Outcome.SUCCESS -> when {
                 check.conflict -> {
@@ -1336,6 +1692,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
         /** Answer for the lookup of an upsert the app discarded meanwhile: it blocks nothing and is not cached */
         private val DESTINATION_OF_DISCARDED = QueueSyncUpTarget.Destination(QueueSyncUpTarget.DestinationKind.NOT_FOUND)
+
+        /** Test hook: called when a batch has been built, before its lookups and its requests */
+        @Volatile
+        internal var afterBatchBuilt: (() -> Unit)? = null
 
         /** Test hook: called when a dependant has been decided to be parked, right before the transaction that writes it */
         @Volatile

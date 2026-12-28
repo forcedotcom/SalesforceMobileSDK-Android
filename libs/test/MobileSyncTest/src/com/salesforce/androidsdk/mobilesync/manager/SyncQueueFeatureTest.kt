@@ -67,6 +67,8 @@ class SyncQueueFeatureTest {
 
     @Before
     fun setUp() {
+        // These suites stub single requests: batching is covered by QueueBatchedReplayTest
+        QueueSyncUpTarget.defaultMaxBatchSize = 1
         removeAccounts()
         sdk.unregisterUsedAppFeature(Features.FEATURE_SYNC_QUEUE)
         SyncManager.reset()
@@ -83,6 +85,7 @@ class SyncQueueFeatureTest {
 
     @After
     fun tearDown() {
+        QueueSyncUpTarget.defaultMaxBatchSize = QueueSyncUpTarget.MAX_BATCH_SIZE
         if (this::userA.isInitialized) sdk.unregisterUsedAppFeature(Features.FEATURE_SYNC_QUEUE, userA)
         if (this::userB.isInitialized) sdk.unregisterUsedAppFeature(Features.FEATURE_SYNC_QUEUE, userB)
         sdk.unregisterUsedAppFeature(Features.FEATURE_SYNC_QUEUE)

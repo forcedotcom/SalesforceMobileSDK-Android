@@ -42,8 +42,8 @@ import java.net.URLEncoder
 
 /**
  * Sync up target that replays the entries of the sync-up change queue
- * ([SyncQueue.QUEUE_SOUP]) in `sequence` order, one at a time, instead of looking at the dirty
- * flags of the records.
+ * ([SyncQueue.QUEUE_SOUP]) in `sequence` order, instead of looking at the dirty flags of the records. Consecutive
+ * entries that do not depend on each other are sent in one Composite request (see [maxBatchSize]).
  *
  * Use it with a sync up whose soup name is [SyncQueue.QUEUE_SOUP]; the soup of each record comes
  * from the entry itself. The requests are built from the entries:
@@ -81,6 +81,13 @@ open class QueueSyncUpTarget : SyncUpTarget {
     val maxAttempts: Int
 
     /**
+     * Most entries sent in one Composite request (default 25, the Composite limit; clamped to `1...25`). Consecutive
+     * entries that do not depend on each other are sent together; 1 turns batching off. Batched entries are built by this
+     * class: a subclass that overrides `createOnServer`, `updateOnServer` or `deleteOnServer` must set it to 1.
+     */
+    val maxBatchSize: Int
+
+    /**
      * Constructs a QueueSyncUpTarget.
      *
      * @param externalIdFieldName Name of the external id field used to upsert created records, or null to always create
@@ -88,6 +95,7 @@ open class QueueSyncUpTarget : SyncUpTarget {
      * @param modificationDateFieldName Name of the modification date field of the records
      * @param onPermanentError What to do with an entry rejected for its record
      * @param maxAttempts Attempts after which an entry is parked, 0 for never
+     * @param maxBatchSize Most entries sent in one Composite request, clamped to `1...25` (1 turns batching off)
      * @throws IllegalArgumentException if [maxAttempts] is negative
      */
     @JvmOverloads
@@ -96,11 +104,13 @@ open class QueueSyncUpTarget : SyncUpTarget {
         idFieldName: String? = null,
         modificationDateFieldName: String? = null,
         onPermanentError: PermanentErrorPolicy = PermanentErrorPolicy.PARK,
-        maxAttempts: Int = 0
+        maxAttempts: Int = 0,
+        maxBatchSize: Int = defaultMaxBatchSize
     ) : super(null, null, idFieldName, modificationDateFieldName, externalIdFieldName) {
         require(maxAttempts >= 0) { "maxAttempts cannot be negative: $maxAttempts" }
         this.onPermanentError = onPermanentError
         this.maxAttempts = maxAttempts
+        this.maxBatchSize = maxBatchSize.coerceIn(1, MAX_BATCH_SIZE)
         requireIdField()
     }
 
@@ -139,6 +149,14 @@ open class QueueSyncUpTarget : SyncUpTarget {
                 0
             }
         }
+        maxBatchSize = when (val max = target.opt(MAX_BATCH_SIZE_KEY)) {
+            null, JSONObject.NULL -> defaultMaxBatchSize
+            is Number -> max.toDouble().let { if (it.isNaN()) defaultMaxBatchSize else it.coerceIn(1.0, MAX_BATCH_SIZE.toDouble()).toInt() }
+            else -> {
+                MobileSyncLogger.w(TAG, "Invalid $MAX_BATCH_SIZE_KEY in persisted target ($max), using $defaultMaxBatchSize")
+                defaultMaxBatchSize
+            }
+        }
         requireIdField()
     }
 
@@ -154,6 +172,7 @@ open class QueueSyncUpTarget : SyncUpTarget {
         remove(UPDATE_FIELDLIST)
         put(ON_PERMANENT_ERROR, onPermanentError.name)
         put(MAX_ATTEMPTS, maxAttempts)
+        put(MAX_BATCH_SIZE_KEY, maxBatchSize)
     }
 
     /** Outcome of the replay of one queue entry */
@@ -230,6 +249,56 @@ open class QueueSyncUpTarget : SyncUpTarget {
             }
         }
     }
+
+    /**
+     * The request of a batched entry (not an upsert): the one [replay] sends, built by the same code.
+     * Not built through the `...OnServer` methods of the base class: a subclass that overrides them must use a [maxBatchSize] of 1.
+     */
+    @Throws(JSONException::class)
+    internal fun batchRequest(
+        syncManager: SyncManager,
+        kind: SyncQueue.Kind,
+        sobjectType: String,
+        recordId: String,
+        changes: JSONObject?,
+        plainCreate: Boolean
+    ): RestRequest {
+        val fields = changes?.let {
+            buildFieldsMap(it, it.keys().asSequence().toList(), idFieldName, modificationDateFieldName)
+        } ?: HashMap()
+        return when (kind) {
+            SyncQueue.Kind.CREATE -> createRequest(syncManager, sobjectType, changes, fields, plainCreate).first
+            SyncQueue.Kind.UPDATE -> RestRequest.getRequestForUpdate(syncManager.apiVersion, sobjectType, recordId, fields)
+            SyncQueue.Kind.DELETE -> RestRequest.getRequestForDelete(syncManager.apiVersion, sobjectType, recordId)
+        }
+    }
+
+    /**
+     * The result of a sub-response of a batch, classified like the answer of the same request sent alone: a 404 on a
+     * DELETE is a success, the id of a CREATE comes from the body like the body of a `201`.
+     */
+    internal fun batchResult(kind: SyncQueue.Kind, statusCode: Int, body: String?): ReplayResult {
+        if (!RestResponse.isSuccess(statusCode)) {
+            return if (kind == SyncQueue.Kind.DELETE && statusCode == HttpURLConnection.HTTP_NOT_FOUND) {
+                ReplayResult(Outcome.SUCCESS, serverChanged = false)
+            } else {
+                classify(statusCode, body)
+            }
+        }
+        if (kind != SyncQueue.Kind.CREATE) return ReplayResult(Outcome.SUCCESS)
+        // The server accepted the create (2xx): whatever goes wrong reading the answer, the record may exist there
+        return try {
+            serverIdResult(JSONObject(body ?: "").opt(Constants.LID), "creating").let {
+                if (it.outcome == Outcome.SUCCESS) it else ReplayResult(it.outcome, error = it.error, accepted = true)
+            }
+        } catch (e: JSONException) {
+            ReplayResult(Outcome.TRANSPORT_ERROR, error = "Create accepted but the answer is unusable: ${e.message}", accepted = true)
+        }
+    }
+
+    /** The request that reads the modification date of a record (the retrieve of [checkConflict]) */
+    internal fun conflictLookupRequest(syncManager: SyncManager, sobjectType: String, recordId: String): RestRequest =
+        RestRequest.getRequestForRetrieve(syncManager.apiVersion, sobjectType, recordId, listOf(modificationDateFieldName))
 
     /**
      * Re-creates a record the server no longer has (404 on UPDATE under `OVERWRITE`): a plain
@@ -346,13 +415,14 @@ open class QueueSyncUpTarget : SyncUpTarget {
         return (if (stripped.scale() <= 0) stripped.setScale(0) else stripped).toPlainString()
     }
 
-    private fun create(
+    /** The request of a CREATE (an upsert when it has a key) and its external id key, null for a plain POST */
+    private fun createRequest(
         syncManager: SyncManager,
         sobjectType: String,
         changes: JSONObject?,
         fields: Map<String, Any>,
         plainCreate: Boolean
-    ): ReplayResult {
+    ): Pair<RestRequest, String?> {
         // Same decision as createOnServer(syncManager, record, fieldlist): the check on local ids is
         // there for an external id field that is the id field and holds a local id
         val externalId = if (plainCreate) null else upsertExternalId(changes)
@@ -365,6 +435,17 @@ open class QueueSyncUpTarget : SyncUpTarget {
             // No upsert key: the external id field (null, blank, non-string...) is left out of the plain POST too
             RestRequest.getRequestForCreate(syncManager.apiVersion, sobjectType, fields.filterKeys { it != externalIdFieldName })
         }
+        return request to externalId
+    }
+
+    private fun create(
+        syncManager: SyncManager,
+        sobjectType: String,
+        changes: JSONObject?,
+        fields: Map<String, Any>,
+        plainCreate: Boolean
+    ): ReplayResult {
+        val (request, externalId) = createRequest(syncManager, sobjectType, changes, fields, plainCreate)
         val response = syncManager.sendSyncWithMobileSyncUserAgent(request)
         if (!response.isSuccess) {
             lastError = response.asString()
@@ -506,11 +587,19 @@ open class QueueSyncUpTarget : SyncUpTarget {
         isDelete: Boolean
     ): ConflictResult {
         lastError = null
-        val request = RestRequest.getRequestForRetrieve(syncManager.apiVersion, sobjectType, recordId, listOf(modificationDateFieldName))
-        val response = syncManager.sendSyncWithMobileSyncUserAgent(request)
-        val remote = if (response.isSuccess) {
+        val response = syncManager.sendSyncWithMobileSyncUserAgent(conflictLookupRequest(syncManager, sobjectType, recordId))
+        if (!response.isSuccess) lastError = response.asString()
+        return conflictResult(response.statusCode, response.asString(), localModDate, isDelete)
+    }
+
+    /**
+     * The result of a retrieve of the modification date, from its status and body (the answer of a request sent alone
+     * or a sub-response of a batch): compared with [localModDate] when it is a success, classified like any request otherwise
+     */
+    internal fun conflictResult(statusCode: Int, body: String?, localModDate: String?, isDelete: Boolean): ConflictResult {
+        val remote = if (RestResponse.isSuccess(statusCode)) {
             val date = try {
-                response.asJSONObject().opt(modificationDateFieldName)
+                JSONObject(body ?: "").opt(modificationDateFieldName)
             } catch (e: JSONException) {
                 null
             }
@@ -520,8 +609,7 @@ open class QueueSyncUpTarget : SyncUpTarget {
             }
             RecordModDate(date, false)
         } else {
-            lastError = response.asString()
-            val failure = result(response.statusCode)
+            val failure = classify(statusCode, body)
             if (!failure.isRecordGone) {
                 return ConflictResult(failure.outcome, error = failure.error)
             }
@@ -542,11 +630,13 @@ open class QueueSyncUpTarget : SyncUpTarget {
     private fun encodePathSegment(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     /** Classifies the status of a request, using the error body kept by the base class */
-    private fun result(statusCode: Int): ReplayResult {
+    private fun result(statusCode: Int): ReplayResult = classify(statusCode, lastError)
+
+    /** Classifies a status and the error body of a request or of a sub-request of a batch: the one place that decides */
+    internal fun classify(statusCode: Int, error: String?): ReplayResult {
         if (RestResponse.isSuccess(statusCode)) {
             return ReplayResult(Outcome.SUCCESS)
         }
-        val error = lastError
         val errorCode = errorCodeOf(error)
         // Only a clear rejection of this record lets the sync go on; auth, timeout, throttling and
         // server errors may hit every entry, so they stop the sync
@@ -581,6 +671,16 @@ open class QueueSyncUpTarget : SyncUpTarget {
         private const val TAG = "QueueSyncUpTarget"
         const val ON_PERMANENT_ERROR = "onPermanentError"
         const val MAX_ATTEMPTS = "maxAttempts"
+
+        /** Key of [maxBatchSize] in the JSON of the target and of a sync config */
+        const val MAX_BATCH_SIZE_KEY = "maxBatchSize"
+
+        /** Composite requests hold at most 25 sub-requests */
+        const val MAX_BATCH_SIZE = 25
+
+        /** Default of [maxBatchSize] (test seam: suites that stub single requests pin it to 1) */
+        @Volatile
+        internal var defaultMaxBatchSize = MAX_BATCH_SIZE
         private const val NOT_FOUND = "NOT_FOUND"
         private const val ENTITY_IS_DELETED = "ENTITY_IS_DELETED"
 

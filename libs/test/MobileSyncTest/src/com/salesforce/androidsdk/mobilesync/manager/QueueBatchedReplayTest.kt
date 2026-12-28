@@ -1,0 +1,578 @@
+/*
+ * Copyright (c) 2026-present, salesforce.com, inc.
+ * All rights reserved.
+ * Redistribution and use of this software in source and binary forms, with or
+ * without modification, are permitted provided that the following conditions
+ * are met:
+ * - Redistributions of source code must retain the above copyright notice, this
+ * list of conditions and the following disclaimer.
+ * - Redistributions in binary form must reproduce the above copyright notice,
+ * this list of conditions and the following disclaimer in the documentation
+ * and/or other materials provided with the distribution.
+ * - Neither the name of salesforce.com, inc. nor the names of its contributors
+ * may be used to endorse or promote products derived from this software without
+ * specific prior written permission of salesforce.com, inc.
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+ * POSSIBILITY OF SUCH DAMAGE.
+ */
+package com.salesforce.androidsdk.mobilesync.manager
+
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.salesforce.androidsdk.mobilesync.app.MobileSyncSDKManager
+import com.salesforce.androidsdk.mobilesync.manager.QueueSyncUpTaskTest.FakeRestClient
+import com.salesforce.androidsdk.mobilesync.manager.QueueSyncUpTaskTest.Reply
+import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget
+import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget.PermanentErrorPolicy
+import com.salesforce.androidsdk.mobilesync.target.SyncTarget
+import com.salesforce.androidsdk.mobilesync.target.SyncUpTarget
+import com.salesforce.androidsdk.mobilesync.util.SyncOptions
+import com.salesforce.androidsdk.mobilesync.util.SyncQueue
+import com.salesforce.androidsdk.mobilesync.util.SyncState
+import com.salesforce.androidsdk.mobilesync.util.SyncState.MergeMode
+import com.salesforce.androidsdk.mobilesync.util.SyncUpdateCallbackQueue
+import com.salesforce.androidsdk.rest.RestRequest
+import com.salesforce.androidsdk.smartstore.store.IndexSpec
+import com.salesforce.androidsdk.smartstore.store.QuerySpec
+import com.salesforce.androidsdk.smartstore.store.SmartStore
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Batched replay of the sync-up change queue: consecutive independent entries are sent in one Composite request, the
+ * conflict checks of a batch in another one. The fake client answers Composite requests sub-request by sub-request.
+ */
+@RunWith(AndroidJUnit4::class)
+class QueueBatchedReplayTest {
+
+    private lateinit var store: SmartStore
+    private lateinit var manager: SyncManager
+    private lateinit var client: FakeRestClient
+
+    /** Every request received, in order: the sub-requests of a Composite request together, a single request alone as `single ...` */
+    private val calls = mutableListOf<List<String>>()
+    private var sub: (method: String, url: String, body: JSONObject?) -> Reply = { method, _, _ -> defaultSub(method) }
+    private var envelope: ((JSONArray) -> Reply)? = null
+    private var createCounter = 0
+
+    @Before
+    fun setUp() {
+        QueueSyncUpTarget.defaultMaxBatchSize = QueueSyncUpTarget.MAX_BATCH_SIZE
+        SyncManager.reset()
+        MobileSyncSDKManager.getInstance().removeGlobalSmartStore(DB_NAME)
+        store = MobileSyncSDKManager.getInstance().getGlobalSmartStore(DB_NAME)
+        manager = SyncManager.getInstance(null, null, store)
+        client = FakeRestClient()
+        manager.restClient = client
+        client.responder = ::answer
+        registerRecordSoup(ACCOUNTS)
+        registerRecordSoup(CONTACTS)
+    }
+
+    @After
+    fun tearDown() {
+        QueueSyncUpTask.afterBatchBuilt = null
+        QueueSyncUpTarget.defaultMaxBatchSize = QueueSyncUpTarget.MAX_BATCH_SIZE
+        SyncManager.reset()
+        MobileSyncSDKManager.getInstance().removeGlobalSmartStore(DB_NAME)
+    }
+
+    // region maxBatchSize
+
+    @Test
+    fun test_givenNoMaxBatchSize_whenTargetCreated_thenDefaultIs25AndValueIsClamped() {
+        assertEquals(25, QueueSyncUpTarget().maxBatchSize)
+        assertEquals(1, QueueSyncUpTarget(maxBatchSize = 0).maxBatchSize)
+        assertEquals(1, QueueSyncUpTarget(maxBatchSize = -5).maxBatchSize)
+        assertEquals(25, QueueSyncUpTarget(maxBatchSize = 100).maxBatchSize)
+        assertEquals(7, QueueSyncUpTarget(maxBatchSize = 7).maxBatchSize)
+    }
+
+    @Test
+    fun test_givenMaxBatchSize_whenTargetSerialized_thenJsonRoundTrips() {
+        val json = QueueSyncUpTarget(maxBatchSize = 7).asJSON()
+        assertEquals(7, json.getInt("maxBatchSize"))
+        assertEquals(7, QueueSyncUpTarget(json).maxBatchSize)
+        json.remove("maxBatchSize")
+        assertEquals(25, QueueSyncUpTarget(json).maxBatchSize)
+        assertEquals(25, QueueSyncUpTarget(json.put("maxBatchSize", 99)).maxBatchSize)
+        assertEquals(1, QueueSyncUpTarget(json.put("maxBatchSize", 0)).maxBatchSize)
+        assertEquals(25, QueueSyncUpTarget(json.put("maxBatchSize", "many")).maxBatchSize)
+    }
+
+    @Test
+    fun test_givenMaxBatchSizeOf1_whenSyncUp_thenSingleRequests() {
+        for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+
+        val sync = runQueueSync(QueueSyncUpTarget(maxBatchSize = 1))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(single("PATCH Account/001A"), single("PATCH Account/001B"), single("PATCH Account/001C")), calls)
+    }
+
+    // endregion
+
+    // region Batches
+
+    @Test
+    fun test_givenThreeIndependentUpdatesWithoutLocalDate_whenSyncUp_thenOneCompositeWithThreePatches() {
+        for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(listOf("PATCH Account/001A", "PATCH Account/001B", "PATCH Account/001C")), calls)
+        assertEquals(0, queueEntries().length())
+        for (id in listOf("001A", "001B", "001C")) assertFalse(findRecord(ACCOUNTS, id)!!.getBoolean(SyncTarget.LOCAL))
+        assertEquals(3, sync.totalSize)
+    }
+
+    @Test
+    fun test_givenSixtyCreates_whenSyncUp_thenBatchesOf25And25And10AndIdsRemapped() {
+        for (i in 1..60) manager.createLocal(ACCOUNTS, account("local_$i"))
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(25, 25, 10), calls.map { it.size })
+        assertTrue(calls.flatten().all { it == "POST Account" })
+        assertEquals(0, queueEntries().length())
+        assertEquals(60, count(ACCOUNTS))
+        for (i in 1..60) assertNull(findRecord(ACCOUNTS, "local_$i"))
+        assertEquals(60, (1..60).count { findRecord(ACCOUNTS, "001N$it") != null })
+    }
+
+    @Test
+    fun test_givenCreateAndEntryThatReferencesIt_whenSyncUp_thenSentOneAfterTheOther() {
+        manager.createLocal(ACCOUNTS, account("local_a"))
+        manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_a"))
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(single("POST Account"), single("POST Contact")), calls)
+    }
+
+    @Test
+    fun test_givenUpsertBetweenUpdates_whenSyncUp_thenUpsertIsSentAloneAndFlushesTheBatch() {
+        update("001A", modDate = null)
+        update("001B", modDate = null)
+        manager.createLocal(ACCOUNTS, account("local_u").put("ExtId__c", "e1"))
+        update("001C", modDate = null)
+        update("001D", modDate = null)
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(
+            listOf(
+                listOf("PATCH Account/001A", "PATCH Account/001B"),
+                single("PATCH Account/ExtId__c/e1"),
+                listOf("PATCH Account/001C", "PATCH Account/001D")
+            ),
+            calls
+        )
+    }
+
+    @Test
+    fun test_givenOverwriteUpdates_whenSyncUp_thenEachIsSentAloneButDeletesAreBatched() {
+        for (id in listOf("001A", "001B")) update(id, modDate = null)
+        for (id in listOf("001X", "001Y")) {
+            insertCleanRecord(ACCOUNTS, id, null)
+            manager.deleteLocal(ACCOUNTS, id)
+        }
+
+        val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(emptyList(), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(
+            listOf(single("PATCH Account/001A"), single("PATCH Account/001B"), listOf("DELETE Account/001X", "DELETE Account/001Y")),
+            calls
+        )
+    }
+
+    // endregion
+
+    // region Batched conflict checks
+
+    @Test
+    fun test_given30Updates_whenSyncUpLeaveIfChanged_thenEachBatchOf25And5LooksUpBeforeItWrites() {
+        val ids = (1..30).map { "001%03d".format(it) }
+        for (id in ids) update(id)
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // A batch holds at most 25 entries (the clamp of maxBatchSize): its 25 lookups come before its 25 writes
+        assertEquals(listOf(25, 25, 5, 5), calls.map { it.size })
+        assertEquals(listOf("GET", "PATCH", "GET", "PATCH"), calls.map { it[0].substringBefore(' ') })
+        assertTrue(calls.all { call -> call.all { it.substringBefore(' ') == call[0].substringBefore(' ') } })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenOneConflict_whenSyncUpLeaveIfChanged_thenItIsParkedAndTheOthersSentTogether() {
+        for (id in listOf("001A", "001B", "001C")) update(id)
+        sub = { method, url, _ ->
+            if (method == "GET" && url.contains("001B")) Reply(200, """{"LastModifiedDate":"$NEWER_TS"}""") else defaultSub(method)
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(
+            listOf(
+                listOf("GET Account/001A?fields=LastModifiedDate", "GET Account/001B?fields=LastModifiedDate", "GET Account/001C?fields=LastModifiedDate"),
+                listOf("PATCH Account/001A", "PATCH Account/001C")
+            ),
+            calls
+        )
+        val remaining = queueEntries()
+        assertEquals(1, remaining.length())
+        assertEquals("PARKED", remaining.getJSONObject(0).getString(SyncQueue.STATUS))
+        assertEquals(CONFLICT_ERROR, remaining.getJSONObject(0).getString(SyncQueue.LAST_ERROR))
+    }
+
+    @Test
+    fun test_givenOneSurvivorOfTheLookups_whenSyncUp_thenSentAloneWithoutSecondLookup() {
+        for (id in listOf("001A", "001B")) update(id)
+        sub = { method, url, _ ->
+            if (method == "GET" && url.contains("001A")) Reply(200, """{"LastModifiedDate":"$NEWER_TS"}""") else defaultSub(method)
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(
+            listOf(listOf("GET Account/001A?fields=LastModifiedDate", "GET Account/001B?fields=LastModifiedDate"), single("PATCH Account/001B")),
+            calls
+        )
+    }
+
+    @Test
+    fun test_givenWholeLookupFails_whenSyncUp_thenNothingWrittenAndOnlyFirstEntryBlamed() {
+        for (id in listOf("001A", "001B", "001C")) update(id)
+        envelope = { Reply(503, """[{"errorCode":"SERVER_UNAVAILABLE"}]""") }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        assertEquals(1, calls.size)
+        assertTrue(calls[0].all { it.startsWith("GET ") })
+        assertEquals(listOf(1, 0, 0), queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it).getInt(SyncQueue.ATTEMPTS) } })
+        assertEquals(listOf("PENDING", "PENDING", "PENDING"), statuses())
+    }
+
+    @Test
+    fun test_givenBareNotFoundOnLookup_whenSyncUp_thenRecordLevelFailureNotGone() {
+        for (id in listOf("001A", "001B")) update(id)
+        sub = { method, url, _ ->
+            if (method == "GET" && url.contains("001A")) Reply(404, """[{"errorCode":"NOT_A_RECORD","message":"bad type"}]""") else defaultSub(method)
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        val remaining = queueEntries()
+        assertEquals(1, remaining.length())
+        assertEquals("PARKED", remaining.getJSONObject(0).getString(SyncQueue.STATUS))
+        assertFalse(remaining.getJSONObject(0).getString(SyncQueue.LAST_ERROR) == DELETED_ERROR)
+        assertEquals(single("PATCH Account/001B"), calls.last())
+    }
+
+    @Test
+    fun test_givenGoneOnLookup_whenDeleteAndUpdate_thenDeleteCompletesWithoutRequestAndUpdateIsParked() {
+        insertCleanRecord(ACCOUNTS, "001D", LOCAL_TS)
+        manager.deleteLocal(ACCOUNTS, "001D")
+        update("001U")
+        sub = { method, _, _ ->
+            if (method == "GET") Reply(404, """[{"errorCode":"ENTITY_IS_DELETED","message":"gone"}]""") else defaultSub(method)
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(1, calls.size)
+        assertNull(findRecord(ACCOUNTS, "001D"))
+        val remaining = queueEntries()
+        assertEquals(1, remaining.length())
+        assertEquals(DELETED_ERROR, remaining.getJSONObject(0).getString(SyncQueue.LAST_ERROR))
+    }
+
+    // endregion
+
+    // region Outcomes of a batch
+
+    @Test
+    fun test_givenWholeBatchFails_whenSyncUp_thenOnlyFirstEntryGetsTheAttempt() {
+        for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+        envelope = { Reply(503, "") }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        assertEquals(listOf(1, 0, 0), queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it).getInt(SyncQueue.ATTEMPTS) } })
+        assertEquals(listOf("PENDING", "PENDING", "PENDING"), statuses())
+    }
+
+    @Test
+    fun test_givenTransportFailuresInTheMiddle_whenSyncUp_thenAllPersistedFirstStopsAndLaterFailureUntouched() {
+        for (id in listOf("001A", "001B", "001C", "001D")) update(id, modDate = null)
+        sub = { method, url, _ ->
+            if (url.endsWith("001B") || url.endsWith("001D")) Reply(503, """[{"errorCode":"SERVER_UNAVAILABLE"}]""") else defaultSub(method)
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        val remaining = queueEntries()
+        assertEquals(2, remaining.length())
+        assertEquals("001B", remaining.getJSONObject(0).getString(SyncQueue.RECORD_ID))
+        assertEquals(1, remaining.getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+        assertEquals("001D", remaining.getJSONObject(1).getString(SyncQueue.RECORD_ID))
+        assertEquals(0, remaining.getJSONObject(1).getInt(SyncQueue.ATTEMPTS))
+        assertFalse(findRecord(ACCOUNTS, "001C")!!.getBoolean(SyncTarget.LOCAL))
+        assertFalse(findRecord(ACCOUNTS, "001A")!!.getBoolean(SyncTarget.LOCAL))
+    }
+
+    @Test
+    fun test_givenPermanentFailureInTheMiddle_whenSyncUpWithPark_thenParkedAndOthersCompleted() {
+        for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+        sub = { method, url, _ ->
+            if (url.endsWith("001B")) Reply(400, """[{"errorCode":"INVALID_FIELD","message":"No such column"}]""") else defaultSub(method)
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        val remaining = queueEntries()
+        assertEquals(1, remaining.length())
+        assertEquals("PARKED", remaining.getJSONObject(0).getString(SyncQueue.STATUS))
+        assertEquals(1, remaining.getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+        assertTrue(remaining.getJSONObject(0).getString(SyncQueue.LAST_ERROR).contains("INVALID_FIELD"))
+    }
+
+    @Test
+    fun test_givenPermanentFailureInTheMiddle_whenSyncUpWithStop_thenSuccessesAfterItPersistedAndSyncFails() {
+        for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+        sub = { method, url, _ ->
+            if (url.endsWith("001B")) Reply(400, """[{"errorCode":"INVALID_FIELD","message":"No such column"}]""") else defaultSub(method)
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget(onPermanentError = PermanentErrorPolicy.STOP))
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        val remaining = queueEntries()
+        assertEquals(1, remaining.length())
+        assertEquals("PENDING", remaining.getJSONObject(0).getString(SyncQueue.STATUS))
+        assertEquals("001B", remaining.getJSONObject(0).getString(SyncQueue.RECORD_ID))
+        assertEquals(1, remaining.getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+        assertFalse(findRecord(ACCOUNTS, "001C")!!.getBoolean(SyncTarget.LOCAL))
+    }
+
+    @Test
+    fun test_givenNotFoundOnDeleteAndSuccessOnUpdate_whenSyncUp_thenBothComplete() {
+        insertCleanRecord(ACCOUNTS, "001D", null)
+        manager.deleteLocal(ACCOUNTS, "001D")
+        update("001U", modDate = null)
+        sub = { method, _, _ -> if (method == "DELETE") Reply(404, """[{"errorCode":"NOT_FOUND","message":"gone"}]""") else defaultSub(method) }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(listOf("PATCH Account/001U", "DELETE Account/001D")).flatten().toSet(), calls.single().toSet())
+        assertEquals(0, queueEntries().length())
+        assertNull(findRecord(ACCOUNTS, "001D"))
+    }
+
+    @Test
+    fun test_givenMissingSubResponse_whenSyncUp_thenThatEntryIsATransportFailureAndOthersPersisted() {
+        for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+        omit = "001B"
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        val remaining = queueEntries()
+        assertEquals(1, remaining.length())
+        assertEquals("001B", remaining.getJSONObject(0).getString(SyncQueue.RECORD_ID))
+        assertEquals(1, remaining.getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+    }
+
+    // endregion
+
+    // region Dispatch boundary
+
+    @Test
+    fun test_givenMemberRemovedAfterBuild_whenSyncUp_thenDroppedAndOthersSent() {
+        for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+        QueueSyncUpTask.afterBatchBuilt = {
+            QueueSyncUpTask.afterBatchBuilt = null
+            val entry = queueEntries().getJSONObject(1)
+            store.delete(SyncQueue.QUEUE_SOUP, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(listOf("PATCH Account/001A", "PATCH Account/001C")), calls)
+    }
+
+    @Test
+    fun test_givenMemberChangedAfterBuild_whenSyncUp_thenBatchAbandonedAndRebuiltWithTheNewChanges() {
+        for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+        QueueSyncUpTask.afterBatchBuilt = {
+            QueueSyncUpTask.afterBatchBuilt = null
+            val entry = queueEntries().getJSONObject(1)
+            entry.put(SyncQueue.CHANGES, JSONObject().put("Name", "changed"))
+            store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+        }
+        var bodies = emptyList<String>()
+        sub = { method, _, body ->
+            body?.optString("Name")?.takeIf { it.isNotEmpty() }?.let { bodies = bodies + it }
+            defaultSub(method)
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(1, calls.size)
+        assertEquals(3, calls[0].size)
+        assertTrue(bodies.contains("changed"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    // endregion
+
+    // region Helpers
+
+    private var omit: String? = null
+
+    private fun defaultSub(method: String): Reply = when (method) {
+        "POST" -> Reply(201, """{"id":"001N${++createCounter}","success":true}""")
+        "GET" -> Reply(200, """{"LastModifiedDate":"$OLDER_TS"}""")
+        else -> Reply(204, "")
+    }
+
+    private fun single(line: String) = listOf("single $line")
+
+    private fun tail(method: String, url: String) = "$method ${url.substringAfter("/sobjects/")}"
+
+    private fun answer(request: RestRequest): Reply? {
+        if (!request.path.endsWith("/composite")) {
+            calls.add(listOf("single ${request.method} ${request.path.substringAfter("/sobjects/")}"))
+            return null
+        }
+        val subs = request.requestBodyAsJson.getJSONArray("compositeRequest")
+        calls.add((0 until subs.length()).map { k -> subs.getJSONObject(k).let { tail(it.getString("method"), it.getString("url")) } })
+        envelope?.let { return it(subs) }
+        val out = JSONArray()
+        for (k in 0 until subs.length()) {
+            val s = subs.getJSONObject(k)
+            if (omit?.let { s.getString("url").endsWith(it) } == true) continue
+            val r = sub(s.getString("method"), s.getString("url"), s.optJSONObject("body"))
+            val body = if (r.body.isEmpty()) JSONObject.NULL else JSONTokener(r.body).nextValue()
+            out.put(JSONObject().put("body", body).put("httpHeaders", JSONObject()).put("httpStatusCode", r.status).put("referenceId", s.getString("referenceId")))
+        }
+        return Reply(200, JSONObject().put("compositeResponse", out).toString())
+    }
+
+    /** An UPDATE entry of a clean record of the given local modification date */
+    private fun update(id: String, modDate: String? = LOCAL_TS) {
+        insertCleanRecord(ACCOUNTS, id, modDate)
+        manager.updateLocal(ACCOUNTS, id, JSONObject().put("Name", "new-$id"))
+    }
+
+    private fun statuses(): List<String> = queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it).getString(SyncQueue.STATUS) } }
+
+    private fun runQueueSync(
+        target: QueueSyncUpTarget = QueueSyncUpTarget(),
+        options: SyncOptions = SyncOptions.optionsForSyncUp(emptyList(), MergeMode.LEAVE_IF_CHANGED),
+    ): SyncState {
+        val sync = manager.createSyncUp(target as SyncUpTarget, options, SyncQueue.QUEUE_SOUP, null)
+        val callbacks = SyncUpdateCallbackQueue(sync.id)
+        manager.runSync(sync, callbacks)
+        while (true) {
+            val state = callbacks.getNextSyncUpdate(sync.id)
+            if (state.status != SyncState.Status.RUNNING && state.status != SyncState.Status.NEW) return state
+        }
+    }
+
+    private fun findRecord(soupName: String, id: String): JSONObject? =
+        store.query(QuerySpec.buildExactQuerySpec(soupName, "Id", id, null, null, 10), 0).optJSONObject(0)
+
+    private fun count(soupName: String) = store.countQuery(QuerySpec.buildAllQuerySpec(soupName, null, null, 100))
+
+    private fun queueEntries(): JSONArray = store.query(
+        QuerySpec.buildAllQuerySpec(SyncQueue.QUEUE_SOUP, SyncQueue.SEQUENCE, QuerySpec.Order.ascending, 100),
+        0
+    )
+
+    private fun insertCleanRecord(soup: String, id: String, modDate: String?) {
+        val record = JSONObject()
+            .put("Id", id)
+            .put("Name", "name-$id")
+            .put("attributes", JSONObject().put("type", "Account"))
+            .put(SyncTarget.LOCAL, false)
+            .put(SyncTarget.LOCALLY_CREATED, false)
+            .put(SyncTarget.LOCALLY_UPDATED, false)
+            .put(SyncTarget.LOCALLY_DELETED, false)
+        modDate?.let { record.put("LastModifiedDate", it) }
+        store.create(soup, record)
+    }
+
+    private fun registerRecordSoup(name: String) {
+        store.registerSoup(
+            name,
+            arrayOf(
+                IndexSpec("Id", SmartStore.Type.string),
+                IndexSpec("Name", SmartStore.Type.string),
+                IndexSpec(SyncTarget.LOCAL, SmartStore.Type.string),
+                IndexSpec(SyncTarget.LOCALLY_CREATED, SmartStore.Type.string),
+                IndexSpec(SyncTarget.LOCALLY_UPDATED, SmartStore.Type.string),
+                IndexSpec(SyncTarget.LOCALLY_DELETED, SmartStore.Type.string),
+            )
+        )
+    }
+
+    private fun account(id: String) = JSONObject()
+        .put("Id", id)
+        .put("Name", "name-$id")
+        .put("attributes", JSONObject().put("type", "Account"))
+
+    private fun contact(id: String) = JSONObject()
+        .put("Id", id)
+        .put("LastName", "last-$id")
+        .put("attributes", JSONObject().put("type", "Contact"))
+
+    companion object {
+        private const val DB_NAME = "queueBatchedReplayTestDb"
+        private const val ACCOUNTS = "accounts"
+        private const val CONTACTS = "contacts"
+        private const val OLDER_TS = "2024-01-01T10:00:00.000+0000"
+        private const val LOCAL_TS = "2024-01-02T10:00:00.000+0000"
+        private const val NEWER_TS = "2024-01-03T10:00:00.000+0000"
+        private const val CONFLICT_ERROR = "Server record changed since the last sync down"
+        private const val DELETED_ERROR = "Server record was deleted"
+    }
+
+    // endregion
+}

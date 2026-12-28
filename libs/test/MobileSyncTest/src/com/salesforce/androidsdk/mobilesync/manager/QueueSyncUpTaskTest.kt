@@ -72,6 +72,8 @@ class QueueSyncUpTaskTest {
 
     @Before
     fun setUp() {
+        // These suites stub single requests: batching is covered by QueueBatchedReplayTest
+        QueueSyncUpTarget.defaultMaxBatchSize = 1
         SyncManager.reset()
         MobileSyncSDKManager.getInstance().removeGlobalSmartStore(DB_NAME)
         store = MobileSyncSDKManager.getInstance().getGlobalSmartStore(DB_NAME)
@@ -84,6 +86,7 @@ class QueueSyncUpTaskTest {
 
     @After
     fun tearDown() {
+        QueueSyncUpTarget.defaultMaxBatchSize = QueueSyncUpTarget.MAX_BATCH_SIZE
         SyncManager.reset()
         MobileSyncSDKManager.getInstance().removeGlobalSmartStore(DB_NAME)
     }
