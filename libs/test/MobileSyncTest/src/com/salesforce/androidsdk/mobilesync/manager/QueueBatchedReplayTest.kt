@@ -31,6 +31,7 @@ import com.salesforce.androidsdk.mobilesync.app.MobileSyncSDKManager
 import com.salesforce.androidsdk.mobilesync.manager.QueueSyncUpTaskTest.FakeRestClient
 import com.salesforce.androidsdk.mobilesync.manager.QueueSyncUpTaskTest.Reply
 import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget
+import com.salesforce.androidsdk.mobilesync.util.LocalParent
 import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget.PermanentErrorPolicy
 import com.salesforce.androidsdk.mobilesync.target.SyncTarget
 import com.salesforce.androidsdk.mobilesync.target.SyncUpTarget
@@ -90,6 +91,7 @@ class QueueBatchedReplayTest {
     @After
     fun tearDown() {
         QueueSyncUpTask.afterBatchBuilt = null
+        QueueSyncUpTask.afterQueueRead = null
         QueueSyncUpTarget.defaultMaxBatchSize = QueueSyncUpTarget.MAX_BATCH_SIZE
         SyncManager.reset()
         MobileSyncSDKManager.getInstance().removeGlobalSmartStore(DB_NAME)
@@ -173,14 +175,92 @@ class QueueBatchedReplayTest {
     }
 
     @Test
-    fun test_givenCreateAndEntryThatReferencesIt_whenSyncUp_thenSentOneAfterTheOther() {
+    fun test_givenCreateAndEntryThatReferencesIt_whenSyncUp_thenSentOneAfterTheOtherWithTheRemappedId() {
         manager.createLocal(ACCOUNTS, account("local_a"))
         manager.createLocal(CONTACTS, contact("local_c").put("AccountId", "local_a"))
+        client.nextIds.addAll(listOf("001SA", "003SC"))
 
         val sync = runQueueSync()
 
         assertEquals(SyncState.Status.DONE, sync.status)
         assertEquals(listOf(single("POST Account"), single("POST Contact")), calls)
+        assertEquals("001SA", client.requests[1].requestBodyAsJson.getString("AccountId"))
+        assertEquals(0, queueEntries().length())
+        assertNull(findRecord(ACCOUNTS, "local_a"))
+        assertNotNull(findRecord(ACCOUNTS, "001SA"))
+        assertEquals("001SA", findRecord(CONTACTS, "003SC")!!.getString("AccountId"))
+    }
+
+    @Test
+    fun test_givenCreateThenUpdateOfTheSameLocalRecord_whenSyncUp_thenUpdateSentAfterTheRemap() {
+        manager.createLocal(ACCOUNTS, account("local_a"))
+        manager.updateLocal(ACCOUNTS, "local_a", JSONObject().put("Phone", "1"))
+        client.nextIds.add("001SA")
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(single("POST Account"), single("PATCH Account/001SA")), calls)
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenCreateThenUnrelatedUpdateThenCreateReferencingTheFirst_whenSyncUp_thenFirstTwoBatchedAndReferencingCreateAfter() {
+        manager.createLocal(ACCOUNTS, account("local_a"))
+        update("001U", modDate = null)
+        manager.createLocal(CONTACTS, contact("local_c"), LocalParent(ACCOUNTS, "local_a", "AccountId"))
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(listOf("POST Account", "PATCH Account/001U"), single("POST Contact")), calls)
+        assertEquals("001N1", client.requests.last().requestBodyAsJson.getString("AccountId"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenParentAndChildCreatedOffline_whenSyncUp_thenParentAloneThenChildWithTheRemappedParent() {
+        manager.createLocal(ACCOUNTS, account("local_p"))
+        manager.createLocal(CONTACTS, contact("local_c"), LocalParent(ACCOUNTS, "local_p", "AccountId"))
+        client.nextIds.addAll(listOf("001SP", "003SC"))
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(single("POST Account"), single("POST Contact")), calls)
+        assertEquals("001SP", client.requests[1].requestBodyAsJson.getString("AccountId"))
+        assertEquals("001SP", findRecord(CONTACTS, "003SC")!!.getString("AccountId"))
+    }
+
+    @Test
+    fun test_givenDeleteOfLocalIdInTheSpan_whenSyncUp_thenCompletedLocallyAndBatchFlushedAroundIt() {
+        update("001A", modDate = null)
+        val row = JSONObject().put("Id", "local_z").put("Name", "z").put("attributes", JSONObject().put("type", "Account"))
+            .put(SyncTarget.LOCAL, true).put(SyncTarget.LOCALLY_CREATED, true).put(SyncTarget.LOCALLY_UPDATED, false).put(SyncTarget.LOCALLY_DELETED, true)
+        store.create(ACCOUNTS, row)
+        seedDelete(ACCOUNTS, "local_z")
+        update("001B", modDate = null)
+        update("001C", modDate = null)
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(single("PATCH Account/001A"), listOf("PATCH Account/001B", "PATCH Account/001C")), calls)
+        assertNull(findRecord(ACCOUNTS, "local_z"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenParkedEntryInTheSpan_whenSyncUp_thenItEndsTheBatchAndTheLoopHandlesIt() {
+        for (id in listOf("001A", "001B", "001C", "001D")) update(id, modDate = null)
+        SyncQueue.park(store, listOf(queueEntries().getJSONObject(2).getLong(SmartStore.SOUP_ENTRY_ID)))
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(listOf("PATCH Account/001A", "PATCH Account/001B"), single("PATCH Account/001D")), calls)
+        assertEquals(listOf("PARKED"), statuses())
+        assertEquals("001C", queueEntries().getJSONObject(0).getString(SyncQueue.RECORD_ID))
     }
 
     @Test
@@ -366,8 +446,9 @@ class QueueBatchedReplayTest {
     }
 
     @Test
-    fun test_givenPermanentFailureInTheMiddle_whenSyncUpWithPark_thenParkedAndOthersCompleted() {
+    fun test_givenPermanentFailureInTheMiddle_whenSyncUpWithPark_thenParkedWithItsDependantAndOthersCompleted() {
         for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+        manager.createLocal(CONTACTS, contact("local_c"), LocalParent(ACCOUNTS, "001B", "AccountId"))
         sub = { method, url, _ ->
             if (url.endsWith("001B")) Reply(400, """[{"errorCode":"INVALID_FIELD","message":"No such column"}]""") else defaultSub(method)
         }
@@ -375,29 +456,43 @@ class QueueBatchedReplayTest {
         val sync = runQueueSync()
 
         assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(listOf("PATCH Account/001A", "PATCH Account/001B", "PATCH Account/001C")), calls)
         val remaining = queueEntries()
-        assertEquals(1, remaining.length())
+        assertEquals(2, remaining.length())
         assertEquals("PARKED", remaining.getJSONObject(0).getString(SyncQueue.STATUS))
+        assertEquals("001B", remaining.getJSONObject(0).getString(SyncQueue.RECORD_ID))
         assertEquals(1, remaining.getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
         assertTrue(remaining.getJSONObject(0).getString(SyncQueue.LAST_ERROR).contains("INVALID_FIELD"))
+        // Its dependant, later in the queue, is parked by the loop
+        assertEquals("PARKED", remaining.getJSONObject(1).getString(SyncQueue.STATUS))
+        assertEquals("CREATE", remaining.getJSONObject(1).getString(SyncQueue.KIND))
+        assertFalse(findRecord(ACCOUNTS, "001A")!!.getBoolean(SyncTarget.LOCAL))
+        assertFalse(findRecord(ACCOUNTS, "001C")!!.getBoolean(SyncTarget.LOCAL))
     }
 
     @Test
-    fun test_givenPermanentFailureInTheMiddle_whenSyncUpWithStop_thenSuccessesAfterItPersistedAndSyncFails() {
-        for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+    fun test_givenPermanentFailureInTheMiddle_whenSyncUpWithStop_thenSuccessesAfterItPersistedLaterFailureUntouchedAndSyncFails() {
+        for (id in listOf("001A", "001B", "001C", "001D", "001E")) update(id, modDate = null)
         sub = { method, url, _ ->
-            if (url.endsWith("001B")) Reply(400, """[{"errorCode":"INVALID_FIELD","message":"No such column"}]""") else defaultSub(method)
+            when {
+                url.endsWith("001B") -> Reply(400, """[{"errorCode":"INVALID_FIELD","message":"No such column"}]""")
+                url.endsWith("001D") -> Reply(400, """[{"errorCode":"INVALID_FIELD","message":"Other"}]""")
+                else -> defaultSub(method)
+            }
         }
 
         val sync = runQueueSync(QueueSyncUpTarget(onPermanentError = PermanentErrorPolicy.STOP))
 
         assertEquals(SyncState.Status.FAILED, sync.status)
         val remaining = queueEntries()
-        assertEquals(1, remaining.length())
-        assertEquals("PENDING", remaining.getJSONObject(0).getString(SyncQueue.STATUS))
-        assertEquals("001B", remaining.getJSONObject(0).getString(SyncQueue.RECORD_ID))
+        assertEquals(listOf("001B", "001D"), (0 until remaining.length()).map { remaining.getJSONObject(it).getString(SyncQueue.RECORD_ID) })
+        assertEquals(listOf("PENDING", "PENDING"), statuses())
         assertEquals(1, remaining.getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+        // The failure after the stopping one is untouched
+        assertEquals(0, remaining.getJSONObject(1).getInt(SyncQueue.ATTEMPTS))
+        assertFalse(findRecord(ACCOUNTS, "001A")!!.getBoolean(SyncTarget.LOCAL))
         assertFalse(findRecord(ACCOUNTS, "001C")!!.getBoolean(SyncTarget.LOCAL))
+        assertFalse(findRecord(ACCOUNTS, "001E")!!.getBoolean(SyncTarget.LOCAL))
     }
 
     @Test
@@ -572,6 +667,166 @@ class QueueBatchedReplayTest {
 
     // endregion
 
+    // region Review fixes: stop, removed span, OVERWRITE recovery, rewritten entries, accepted creates
+
+    @Test
+    fun test_givenStopWhileBatchInFlight_whenSyncUp_thenResponsePersistedAndNoFurtherRequest() {
+        for (id in listOf("001A", "001B", "001C", "001D")) update(id, modDate = null)
+        client.onRequest = { if (it.path.endsWith("/composite")) manager.stop() }
+
+        val sync = runQueueSync(QueueSyncUpTarget(maxBatchSize = 2))
+
+        assertEquals(SyncState.Status.STOPPED, sync.status)
+        assertEquals(listOf(listOf("PATCH Account/001A", "PATCH Account/001B")), calls)
+        assertEquals(listOf("001C", "001D"), queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it).getString(SyncQueue.RECORD_ID) } })
+        assertFalse(findRecord(ACCOUNTS, "001A")!!.getBoolean(SyncTarget.LOCAL))
+        assertFalse(findRecord(ACCOUNTS, "001B")!!.getBoolean(SyncTarget.LOCAL))
+    }
+
+    @Test
+    fun test_givenRemovedEntryInTheSpan_whenSyncUp_thenSkippedAndProgressAdvancesOverTheWholeSpan() {
+        for (id in listOf("001A", "001B", "001C", "001D")) update(id, modDate = null)
+        QueueSyncUpTask.afterQueueRead = {
+            QueueSyncUpTask.afterQueueRead = null
+            store.delete(SyncQueue.QUEUE_SOUP, queueEntries().getJSONObject(1).getLong(SmartStore.SOUP_ENTRY_ID))
+        }
+        val syncUp = manager.createSyncUp(QueueSyncUpTarget() as SyncUpTarget, SyncOptions.optionsForSyncUp(emptyList(), MergeMode.LEAVE_IF_CHANGED), SyncQueue.QUEUE_SOUP, null)
+        val callbacks = SyncUpdateCallbackQueue(syncUp.id)
+        manager.runSync(syncUp, callbacks)
+        val progress = mutableListOf<Int>()
+        var last: SyncState
+        while (true) {
+            last = callbacks.getNextSyncUpdate(syncUp.id)
+            progress.add(last.progress)
+            if (last.status != SyncState.Status.RUNNING && last.status != SyncState.Status.NEW) break
+        }
+
+        assertEquals(SyncState.Status.DONE, last.status)
+        assertEquals(listOf(listOf("PATCH Account/001A", "PATCH Account/001C", "PATCH Account/001D")), calls)
+        // Nothing between the start and the end: the batch covered the whole span, the removed entry included
+        assertTrue(progress.toString(), progress.none { it in 1..99 })
+        assertEquals(100, last.progress)
+    }
+
+    @Test
+    fun test_givenOverwriteUpdateOfRecordDeletedOnServer_whenSyncUp_thenSentAloneWithRecoveryAndDeletesBatchAroundIt() {
+        for (id in listOf("001D1", "001D2", "001D3", "001D4")) insertCleanRecord(ACCOUNTS, id, null)
+        manager.deleteLocal(ACCOUNTS, "001D1")
+        manager.deleteLocal(ACCOUNTS, "001D2")
+        update("001Z", modDate = null)
+        manager.deleteLocal(ACCOUNTS, "001D3")
+        manager.deleteLocal(ACCOUNTS, "001D4")
+        client.nextIds.add("001NEW")
+        singleReply = { r ->
+            if (r.method == RestRequest.RestMethod.PATCH && r.path.endsWith("001Z")) Reply(404, """[{"errorCode":"NOT_FOUND","message":"gone"}]""") else null
+        }
+
+        val sync = runQueueSync(options = SyncOptions.optionsForSyncUp(listOf("Name"), MergeMode.OVERWRITE))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(
+            listOf(
+                listOf("DELETE Account/001D1", "DELETE Account/001D2"),
+                single("PATCH Account/001Z"),
+                single("POST Account"),
+                listOf("DELETE Account/001D3", "DELETE Account/001D4")
+            ),
+            calls
+        )
+        assertNotNull(findRecord(ACCOUNTS, "001NEW"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenMemberRewrittenDuringTheLookups_whenSyncUpLeaveIfChanged_thenBatchAbandonedAndDecisionsDiscarded() {
+        for (id in listOf("001A", "001B", "001C")) update(id)
+        var lookups = 0
+        sub = { method, url, _ ->
+            if (method == "GET" && url.contains("001B")) {
+                lookups++
+                // The first answer says unchanged; had it been kept, the second one (a conflict) would never be asked for
+                Reply(200, """{"LastModifiedDate":"${if (lookups == 1) OLDER_TS else NEWER_TS}"}""")
+            } else {
+                defaultSub(method)
+            }
+        }
+        var rewritten = false
+        client.onRequest = {
+            if (!rewritten && it.path.endsWith("/composite")) {
+                rewritten = true
+                val entry = queueEntries().getJSONObject(1)
+                entry.put(SyncQueue.CHANGES, JSONObject().put("Name", "changed"))
+                store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(2, lookups)
+        val lookupCall = listOf("GET Account/001A?fields=LastModifiedDate", "GET Account/001B?fields=LastModifiedDate", "GET Account/001C?fields=LastModifiedDate")
+        assertEquals(listOf(lookupCall, lookupCall, listOf("PATCH Account/001A", "PATCH Account/001C")), calls)
+        assertEquals(listOf("PARKED"), statuses())
+        assertEquals(CONFLICT_ERROR, queueEntries().getJSONObject(0).getString(SyncQueue.LAST_ERROR))
+    }
+
+    @Test
+    fun test_givenSoleSurvivorRewrittenDuringTheLookups_whenSyncUpLeaveIfChanged_thenItsConflictCheckRunsAgain() {
+        for (id in listOf("001A", "001B")) update(id)
+        sub = { method, url, _ ->
+            if (method == "GET" && url.contains("001A")) Reply(200, """{"LastModifiedDate":"$NEWER_TS"}""") else defaultSub(method)
+        }
+        singleReply = { r -> if (r.method == RestRequest.RestMethod.GET) Reply(200, """{"LastModifiedDate":"$OLDER_TS"}""") else null }
+        var rewritten = false
+        client.onRequest = {
+            if (!rewritten && it.path.endsWith("/composite")) {
+                rewritten = true
+                val entry = queueEntries().getJSONObject(1)
+                entry.put(SyncQueue.CHANGES, JSONObject().put("Name", "changed"))
+                store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(
+            listOf(
+                listOf("GET Account/001A?fields=LastModifiedDate", "GET Account/001B?fields=LastModifiedDate"),
+                single("GET Account/001B?fields=LastModifiedDate"),
+                single("PATCH Account/001B")
+            ),
+            calls
+        )
+        assertEquals("changed", client.requests.last().requestBodyAsJson.getString("Name"))
+        assertEquals(listOf("PARKED"), statuses())
+    }
+
+    @Test
+    fun test_givenEarlierStopAndLaterCreateAcceptedWithoutUsableId_whenSyncUp_thenAcceptanceIsPersistedAndDeleteLocalDoesNotRemoveIt() {
+        update("001Y", modDate = null)
+        manager.createLocal(ACCOUNTS, account("local_x"))
+        sub = { method, _, _ ->
+            when (method) {
+                "PATCH" -> Reply(503, """[{"errorCode":"SERVER_UNAVAILABLE"}]""")
+                "POST" -> Reply(201, "{}")
+                else -> defaultSub(method)
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        val create = (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }.single { it.getString(SyncQueue.KIND) == "CREATE" }
+        assertTrue(create.optBoolean(SyncQueue.ACCEPTED_UNRESOLVED))
+        assertEquals(0, create.getInt(SyncQueue.ATTEMPTS))
+        // The record may exist on the server: the app's delete is queued, the local record is not removed
+        manager.deleteLocal(ACCOUNTS, "local_x")
+        assertTrue(findRecord(ACCOUNTS, "local_x")!!.getBoolean(SyncTarget.LOCALLY_DELETED))
+    }
+
+    // endregion
+
     // region Dispatch boundary
 
     @Test
@@ -675,6 +930,22 @@ class QueueBatchedReplayTest {
             val state = callbacks.getNextSyncUpdate(id)
             if (state.status != SyncState.Status.RUNNING && state.status != SyncState.Status.NEW) return state
         }
+    }
+
+    /** Queues a DELETE of an unsent record (deleteLocal itself removes such a record): the row is flagged and a DELETE entry follows */
+    private fun seedDelete(soupName: String, id: String) {
+        val row = findRecord(soupName, id)!!
+        val entry = JSONObject()
+            .put(SyncQueue.SEQUENCE, 0L)
+            .put(SyncQueue.SOUP_NAME, soupName)
+            .put(SyncQueue.RECORD_ID, id)
+            .put(SyncQueue.SOBJECT_TYPE, row.getJSONObject("attributes").getString("type"))
+            .put(SyncQueue.KIND, "DELETE")
+            .put(SyncQueue.STATUS, "PENDING")
+            .put(SyncQueue.ATTEMPTS, 0)
+        val created = store.create(SyncQueue.QUEUE_SOUP, entry, false)
+        created.put(SyncQueue.SEQUENCE, created.getLong(SmartStore.SOUP_ENTRY_ID))
+        store.update(SyncQueue.QUEUE_SOUP, created, created.getLong(SmartStore.SOUP_ENTRY_ID), false)
     }
 
     private fun statuses(): List<String> = queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it).getString(SyncQueue.STATUS) } }

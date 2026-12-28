@@ -704,7 +704,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             // All the lookups come before any write
             val survivors = lookUp(target, members)
             if (survivors.isEmpty()) return covered
-            if (survivors.size == 1) return singleSurvivor(target, survivors[0], covered)
+            if (survivors.size == 1) return singleSurvivor(target, survivors[0], covered) ?: abandon()
 
             // Dispatch boundary: the CREATEs are registered as in flight, then every member is read again in one read
             val sendable = ArrayList<Member>()
@@ -755,14 +755,16 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             row.optString(SyncQueue.PARENT_REF) == built.optString(SyncQueue.PARENT_REF) &&
             row.optJSONObject(SyncQueue.CHANGES)?.toString() == built.optJSONObject(SyncQueue.CHANGES)?.toString()
 
-    /** The one entry left of a batch is sent alone (its conflict check is decided: no second lookup) */
+    /**
+     * The one entry left of a batch is sent alone (its conflict check is decided: no second lookup), provided it is
+     * still what the batch was built with. Returns null if it was rewritten or parked meanwhile: the decisions are stale.
+     */
     @Throws(Exception::class)
-    private fun singleSurvivor(target: QueueSyncUpTarget, m: Member, covered: Int): Int {
-        val row = SyncQueue.readEntry(store, m.entryId)?.takeIf { it.optString(SyncQueue.STATUS) == SyncQueue.Status.PENDING.name }
-        if (row != null) {
-            remaining = syncEntryCount - m.index - 1
-            replay(target, m.entryId, row)
-        }
+    private fun singleSurvivor(target: QueueSyncUpTarget, m: Member, covered: Int): Int? {
+        val row = SyncQueue.readEntry(store, m.entryId) ?: return covered // removed
+        if (!sameEntry(row, m.entry)) return null
+        remaining = syncEntryCount - m.index - 1
+        replay(target, m.entryId, row)
         return covered
     }
 
@@ -857,7 +859,11 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             } else {
                 target.batchResult(m.kind, answer.statusCode, answer.body)
             }
-            if (stop != null && result.outcome != Outcome.SUCCESS) continue
+            if (stop != null && result.outcome != Outcome.SUCCESS) {
+                // Not counted as an attempt, but a create the server accepted must be remembered: its record may exist there
+                if (result.accepted) persistAcceptance(m.entryId, row, result.error ?: "Unknown error")
+                continue
+            }
             remaining = total - m.index - 1
             try {
                 applyResult(
@@ -1658,6 +1664,19 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 // Set on the snapshot by this run (an upsert was accepted but its id could not be resolved)
                 if (entry.optBoolean(SyncQueue.ACCEPTED_UNRESOLVED)) e.put(SyncQueue.ACCEPTED_UNRESOLVED, true)
             }
+            updateOrThrow(SyncQueue.QUEUE_SOUP, fresh, entryId)
+            true
+        }
+    }
+
+    /** Marks the entry as accepted by the server whose record could not be identified (no attempt counted) */
+    private fun persistAcceptance(entryId: Long, entry: JSONObject, error: String) {
+        if (isGone(entryId)) return
+        SyncQueue.inTransaction(store, entry.optString(SyncQueue.SOUP_NAME)) {
+            if (isGone(entryId)) return@inTransaction false
+            val fresh = SyncQueue.readEntry(store, entryId) ?: return@inTransaction false
+            fresh.put(SyncQueue.LAST_ERROR, error)
+            fresh.put(SyncQueue.ACCEPTED_UNRESOLVED, true)
             updateOrThrow(SyncQueue.QUEUE_SOUP, fresh, entryId)
             true
         }
