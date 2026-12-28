@@ -783,7 +783,12 @@ open class LoginViewModel(
             // The credential ID the DPoP step used to derive dpop_jkt, returned (not re-read from the
             // shared slot, which an earlier login's completion can clear) so the snapshot's ID always
             // matches the thumbprint in this request's URL. Null when no dpop_jkt was added.
-            val capturedPendingCredentialsId = addDpopJktIfNeeded(server, sdkManager, additionalParameters)
+            // Request-local parameters: dpop_jkt is written into this copy, never into the shared
+            // (host-visible) map, so an overlapping request cannot swap this URL's thumbprint.
+            // dpop_jkt is SDK-owned; drop any stale value from the shared map as before.
+            additionalParameters.remove("dpop_jkt")
+            val requestParameters = HashMap(additionalParameters)
+            val capturedPendingCredentialsId = addDpopJktIfNeeded(server, sdkManager, requestParameters)
 
             val webServerAuthorizationUrl = OAuth2.getAuthorizationUrl(
                 /* useWebServerAuthentication = */ true,
@@ -795,7 +800,7 @@ open class LoginViewModel(
                 loginHint,
                 authorizationDisplayType,
                 codeChallenge,
-                additionalParameters
+                requestParameters
             )
 
             val browserTabUrlValue = webServerAuthorizationUrl.toString()
@@ -813,7 +818,7 @@ open class LoginViewModel(
                     loginHint,
                     authorizationDisplayType,
                     codeChallenge,
-                    additionalParameters
+                    requestParameters
                 )
                 userAgentAuthorizationUrl.toString()
             }

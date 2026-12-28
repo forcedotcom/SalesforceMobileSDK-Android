@@ -632,6 +632,44 @@ class LoginViewModelTest {
         assertEquals(expected, urls.single().toUri().getQueryParameter("dpop_jkt"))
     }
 
+    /**
+     * Two overlapping requests: while request A is building its URL, request B runs to completion
+     * (with a fresh credential ID). Each URL's dpop_jkt must still match its own snapshot ID.
+     */
+    @Test
+    fun generateAuthorizationUrl_overlappingRequests_eachUrlThumbprintMatchesItsSnapshotCredentialId() {
+        val results = mutableListOf<Pair<String, LoginViewModel.LaunchAttemptSnapshot>>()
+        viewModel.onBrowserCustomTabReady = { u, snap -> results.add(u to snap) }
+        val sdk = browserSdkManagerMock(true)
+        var first = true
+
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        try {
+            every {
+                com.salesforce.androidsdk.auth.OAuth2.getAuthorizationUrl(any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
+            } answers {
+                if (first) {
+                    first = false
+                    viewModel.pendingCredentialsIdentifier = null  // B starts a fresh attempt (new key)
+                    runBlocking { viewModel.generateAuthorizationUrl("https://other.my.salesforce.com", sdk) }
+                }
+                callOriginal()
+            }
+            runBlocking { viewModel.generateAuthorizationUrl("https://myorg.my.salesforce.com", sdk) }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+
+        assertEquals(2, results.size)
+        assertTrue(results[0].second.pendingCredentialsId != results[1].second.pendingCredentialsId)
+        results.forEach { (url, snap) ->
+            val expected = DPoPProofBuilder.jwkThumbprint(
+                DPoPKeyManager.generateOrLoadKeyPair(DPoPKeyManager.aliasForCredentialsIdentifier(snap.pendingCredentialsId!!)).public as java.security.interfaces.ECPublicKey
+            )
+            assertEquals(expected, url.toUri().getQueryParameter("dpop_jkt"))
+        }
+    }
+
     @Test
     fun generateAuthorizationUrl_nonDpop_snapshotCredentialIdNull_evenIfAnotherAttemptPublishedOne() {
         val snapshots = mutableListOf<LoginViewModel.LaunchAttemptSnapshot>()
