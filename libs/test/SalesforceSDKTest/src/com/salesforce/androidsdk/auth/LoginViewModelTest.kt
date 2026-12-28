@@ -403,6 +403,41 @@ class LoginViewModelTest {
         )
     }
 
+    /**
+     * Regression: URL and snapshot must be built from the same request-local config even if the
+     * live [LoginViewModel.oAuthConfig] is overwritten (overlapping generation) mid-generation.
+     */
+    @Test
+    fun generateAuthorizationUrl_urlAndSnapshotAgree_whenLiveConfigChangesDuringGeneration() {
+        val sdkManagerMock = mockk<SalesforceSDKManager>(relaxed = true)
+        every { sdkManagerMock.isDebugBuild } returns false
+        every { sdkManagerMock.useHybridAuthentication } returns false
+        every { sdkManagerMock.isBrowserLoginEnabled } returns true
+        every { sdkManagerMock.debugOverrideAppConfig } returns null
+        val resolved = OAuthConfig("resolved-key", "resolved://cb")
+        coEvery { sdkManagerMock.resolveOAuthConfigForLoginServer(any()) } returns resolved
+
+        val urls = mutableListOf<String>()
+        val snapshots = mutableListOf<LoginViewModel.LaunchAttemptSnapshot>()
+        viewModel.onBrowserCustomTabReady = { u, snap -> urls.add(u); snapshots.add(snap) }
+
+        // Overlapping generation overwrites the live config while this one is mid-flight.
+        every { sdkManagerMock.useDPoP } answers {
+            viewModel.oAuthConfig = OAuthConfig("other-key", "other://cb")
+            false
+        }
+
+        runBlocking { viewModel.generateAuthorizationUrl("test.salesforce.com", sdkManagerMock) }
+
+        val url = java.net.URLDecoder.decode(urls.single(), "UTF-8")
+        val snap = snapshots.single()
+        assertEquals(resolved, snap.oAuthConfig)
+        assertEquals("resolved-key", snap.resolvedConsumerKey)
+        assertTrue("URL must carry the snapshot redirect_uri", url.contains("redirect_uri=resolved://cb"))
+        assertTrue("URL must carry the snapshot client_id", url.contains("client_id=resolved-key"))
+        assertTrue(!url.contains("other"))
+    }
+
     @Test
     fun generateAuthorizationUrl_InvokesOnBrowserCustomTabReady_WhenBrowserLoginEnabled() {
         val sdkManagerMock = mockk<SalesforceSDKManager>(relaxed = true)

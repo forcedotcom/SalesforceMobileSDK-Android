@@ -706,7 +706,10 @@ open class LoginViewModel(
 
         // Perform heavy work (config fetch, URL generation) on the IO dispatcher.
         val (browserTabUrl, webViewUrl, attemptSnapshot) = withContext(coroutineContext) {
-            oAuthConfig = sdkManager.resolveOAuthConfigForLoginServer(server)
+            // Request-local config: the URL and the snapshot must both be built from this exact
+            // value, not from the live property an overlapping generation may overwrite.
+            val capturedOAuthConfig = sdkManager.resolveOAuthConfigForLoginServer(server)
+            oAuthConfig = capturedOAuthConfig
 
             val codeVerifier = getRandom128ByteKey().also { codeVerifier = it }
             val codeChallenge = getSHA256Hash(codeVerifier)
@@ -716,8 +719,9 @@ open class LoginViewModel(
             // Capture ALL attempt inputs now, so the Activity receives the same values that
             // were used to build this URL — no later read can pick up a concurrent change to
             // any of these fields (oAuthConfig, codeVerifier, server, pendingCredentialsIdentifier, clientId).
-            val capturedConsumerKey = consumerKey
-            val capturedOAuthConfig = oAuthConfig
+            @Suppress("DEPRECATION")
+            val capturedConsumerKey = if (clientId != bootConfig.remoteAccessConsumerKey) clientId
+                else capturedOAuthConfig.consumerKey  // not the live oAuthConfig
             val capturedCodeVerifier = codeVerifier
             val capturedPendingCredentialsId = pendingCredentialsIdentifier
 
@@ -726,8 +730,8 @@ open class LoginViewModel(
                 sdkManager.useHybridAuthentication,
                 URI(server),
                 capturedConsumerKey,
-                oAuthConfig.redirectUri,
-                oAuthConfig.scopes?.toTypedArray(),
+                capturedOAuthConfig.redirectUri,
+                capturedOAuthConfig.scopes?.toTypedArray(),
                 loginHint,
                 authorizationDisplayType,
                 codeChallenge,
@@ -744,8 +748,8 @@ open class LoginViewModel(
                     sdkManager.useHybridAuthentication,
                     URI(server),
                     capturedConsumerKey,
-                    oAuthConfig.redirectUri,
-                    oAuthConfig.scopes?.toTypedArray(),
+                    capturedOAuthConfig.redirectUri,
+                    capturedOAuthConfig.scopes?.toTypedArray(),
                     loginHint,
                     authorizationDisplayType,
                     codeChallenge,
