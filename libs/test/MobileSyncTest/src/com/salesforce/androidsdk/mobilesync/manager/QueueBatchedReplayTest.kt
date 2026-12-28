@@ -122,6 +122,10 @@ class QueueBatchedReplayTest {
         // A value that is not an integer is not truncated
         assertEquals(25, QueueSyncUpTarget(json.put("maxBatchSize", 2.7)).maxBatchSize)
         assertEquals(7, QueueSyncUpTarget(json.put("maxBatchSize", 7.0)).maxBatchSize)
+        assertEquals(25, QueueSyncUpTarget(json.put("maxBatchSize", true)).maxBatchSize)
+        assertEquals(25, QueueSyncUpTarget(json.put("maxBatchSize", false)).maxBatchSize)
+        assertEquals(1, QueueSyncUpTarget(json.put("maxBatchSize", -3)).maxBatchSize)
+        assertEquals(25, QueueSyncUpTarget(json.put("maxBatchSize", 1000)).maxBatchSize)
     }
 
     @Test
@@ -942,6 +946,21 @@ class QueueBatchedReplayTest {
     }
 
     @Test
+    fun test_givenLookupsAndWrites_whenSyncUp_thenReferenceIdsStartWithALetterAndAreDistinctPerRequest() {
+        for (id in listOf("001A", "001B", "001C")) update(id)
+        manager.createLocal(ACCOUNTS, account("local_x"))
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(2, referenceIds.size)
+        for (ids in referenceIds) {
+            assertTrue(ids.toString(), ids.all { it.first().isLetter() })
+            assertEquals(ids.toString(), ids.size, ids.toSet().size)
+        }
+    }
+
+    @Test
     fun test_givenOverwriteUpdateOfRecordDeletedOnServer_whenSyncUp_thenSentAloneWithRecoveryAndDeletesBatchAroundIt() {
         for (id in listOf("001D1", "001D2", "001D3", "001D4")) insertCleanRecord(ACCOUNTS, id, null)
         manager.deleteLocal(ACCOUNTS, "001D1")
@@ -1120,6 +1139,7 @@ class QueueBatchedReplayTest {
     }
 
     private var omit: String? = null
+    private val referenceIds = mutableListOf<List<String>>()
 
     private fun defaultSub(method: String): Reply = when (method) {
         "POST" -> Reply(201, """{"id":"001N${++createCounter}","success":true}""")
@@ -1139,6 +1159,7 @@ class QueueBatchedReplayTest {
             return singleReply?.invoke(request)
         }
         val subs = request.requestBodyAsJson.getJSONArray("compositeRequest")
+        referenceIds.add((0 until subs.length()).map { subs.getJSONObject(it).getString("referenceId") })
         calls.add((0 until subs.length()).map { k -> subs.getJSONObject(k).let { tail(it.getString("method"), it.getString("url")) } })
         envelope?.invoke(subs)?.let { return it }
         val out = JSONArray()
