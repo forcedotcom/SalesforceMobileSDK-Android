@@ -128,6 +128,18 @@ class QueueBatchedReplayTest {
         assertEquals(listOf(single("PATCH Account/001A"), single("PATCH Account/001B"), single("PATCH Account/001C")), calls)
     }
 
+    @Test
+    fun test_givenSubclassOverridingUpdateOnServerWithMaxBatchSize1_whenSyncUp_thenOverrideCalledForEveryEntry() {
+        OverridingTarget.updates.clear()
+        for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+
+        val sync = runQueueSync(OverridingTarget(JSONObject().put("maxBatchSize", 1)))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("001A", "001B", "001C"), OverridingTarget.updates)
+        assertEquals(listOf(single("PATCH Account/001A"), single("PATCH Account/001B"), single("PATCH Account/001C")), calls)
+    }
+
     // endregion
 
     // region Batches
@@ -463,6 +475,20 @@ class QueueBatchedReplayTest {
     // endregion
 
     // region Helpers
+
+    /** A target that overrides `updateOnServer`: batched entries would bypass it, so it keeps `maxBatchSize` at 1 */
+    class OverridingTarget(json: JSONObject) : QueueSyncUpTarget(json) {
+        override fun updateOnServer(syncManager: SyncManager, objectType: String, objectId: String, fields: Map<String, Any>): Int {
+            updates.add(objectId)
+            return super.updateOnServer(syncManager, objectType, objectId, fields)
+        }
+
+        override fun asJSON(): JSONObject = super.asJSON().put("maxBatchSize", 1)
+
+        companion object {
+            val updates = mutableListOf<String>()
+        }
+    }
 
     private var omit: String? = null
 
