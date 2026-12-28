@@ -226,6 +226,45 @@
         "fieldlist":[],
         "mergeMode":"LEAVE_IF_CHANGED"
       }
+    },
+    {
+      "syncName": "queueSyncUp",
+      "syncType": "syncUp",
+      "target": {
+        "type": "queue",
+        "onPermanentError": "STOP",
+        "maxAttempts": 3
+      },
+      "options": {
+        "fieldlist": ["Name"],
+        "mergeMode": "LEAVE_IF_CHANGED"
+      }
+    },
+    {
+      "syncName": "queueSyncUpExplicitSoup",
+      "syncType": "syncUp",
+      "soupName": "accounts",
+      "target": {
+        "type": "queue"
+      },
+      "options": {
+        "fieldlist": [],
+        "mergeMode": "OVERWRITE"
+      }
+    },
+    {
+      "syncName": "queueSyncUpImplKey",
+      "syncType": "syncUp",
+      "soupName": "mobilesync_queue",
+      "target": {
+        "iOSImpl": "SFQueueSyncUpTarget",
+        "androidImpl": "com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget",
+        "maxAttempts": 2
+      },
+      "options": {
+        "fieldlist": [],
+        "mergeMode": "LEAVE_IF_CHANGED"
+      }
     }
   ]
 }

@@ -69,10 +69,11 @@ class OAuth2MockTests {
     @Test
     fun oauth2_makeTokenEndpointRequest_includesAttestationParameterWhenNotNull() {
         val appAttestationClient = mockk<AppAttestationClient>(relaxed = true) {
-            every { fetchMobileAppAttestationChallengeBlocking() } returns "__TEST_CHALLENGE_VALUE__"
+            every { fetchChallengeForTokenBlocking(any(), any()) } returns "__TEST_CHALLENGE_VALUE__"
             every { createAppAttestationBlocking("__TEST_CHALLENGE_VALUE__") } returns "__ATTESTATION_TOKEN__"
         }
         val salesforceSdkManager = mockk<SalesforceSDKManager>(relaxed = true) {
+            every { appAttestationEnabled } returns true
             every { this@mockk.appAttestationClient } returns appAttestationClient
             every { deviceId } returns "__DEVICE_ID__"
         }

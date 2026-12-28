@@ -86,6 +86,13 @@ android { // TODO: This cannot be resolved until newDSL=true
             assets.directories.add("assets")
         }
 
+        getByName("debug") {
+            java.directories.add("debugSrc")
+        }
+        getByName("release") {
+            java.directories.add("releaseSrc")
+        }
+
         getByName("androidTest") {
             setRoot("../test/SalesforceSDKTest")
             java.directories.add("../test/SalesforceSDKTest/src")

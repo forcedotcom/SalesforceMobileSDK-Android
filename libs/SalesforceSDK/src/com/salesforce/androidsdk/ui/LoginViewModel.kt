@@ -54,6 +54,9 @@ import com.salesforce.androidsdk.accounts.UserAccount
 import com.salesforce.androidsdk.app.SalesforceSDKManager
 import com.salesforce.androidsdk.app.SalesforceSDKManager.Theme.DARK
 import com.salesforce.androidsdk.app.SalesforceSDKManager.Theme.LIGHT
+import com.salesforce.androidsdk.auth.AppAttestationContext.captureAppAttestationTransaction
+import com.salesforce.androidsdk.auth.AppAttestationContext.withAppAttestationTransaction
+import com.salesforce.androidsdk.auth.AppAttestationTransaction
 import com.salesforce.androidsdk.auth.HttpAccess
 import com.salesforce.androidsdk.auth.OAuth2
 import com.salesforce.androidsdk.auth.OAuth2.TokenEndpointResponse
@@ -187,6 +190,12 @@ open class LoginViewModel(
      */
     internal var onBrowserCustomTabReady: ((url: String, snapshot: LaunchAttemptSnapshot) -> Unit)? = null
 
+    /**
+     * The callback notified when a WebView OAuth authorization URL's matching
+     * token-exchange state is set, before URL observers are notified.
+     */
+    internal var onWebViewUrlReady: (() -> Unit)? = null
+
     var showServerPicker = mutableStateOf(false)
     var loading = mutableStateOf(false)
 
@@ -275,23 +284,45 @@ open class LoginViewModel(
         SalesforceSDKManager.getInstance().appContext.getString(oauth_display_type)
 
     /**
-     * Determines use of OAuth 2.0 Web Server Flow or User-Agent Flow.
+     * Returns the OAuth flow selected for the current authorization URL. Before
+     * URL generation, selects from [sdkManager]'s current settings. A
+     * front-door bridge uses its PKCE verifier to select the flow.
      *
-     * When a Salesforce Identity API UI Bridge Front-Door URL is in use for log
-     * in and it has a PKCE/Code verifier Web Server Flow will be Enabled.  For
-     * a Front-Door Bridge URL without a PKCE/Code Verifier User-Agent Flow will
-     * be enabled.
-     *
-     * When no Front-Door Bridge URL is in use, Web Server Flow is
-     * enabled when web server authentication or browser login are enabled.
-     * @param sdkManager The Salesforce SDK manager.  This parameter is intended
-     * for testing purposes only. Defaults to the shared instance
-     * @return True if Web Server Flow is enabled, false if User-Agent Flow is
-     * enabled.
+     * @param sdkManager The SDK authentication settings.
+     * @return True for Web Server Flow, false for User-Agent Flow.
      */
-    @Suppress("DEPRECATION") // Reads the deprecated useWebServerAuthentication flag until it is removed in 15.0.
     internal fun useWebServerFlow(
         sdkManager: SalesforceSDKManager = SalesforceSDKManager.getInstance(),
+    ) = if (isUsingFrontDoorBridge) frontdoorBridgeCodeVerifier != null
+    else authorizationUsesWebServerFlow
+        ?: useWebServerFlow(sdkManager, sdkManager.appAttestationEnabled)
+
+    /**
+     * The OAuth flow selected for the current authorization URL, or null before
+     * an authorization URL has been generated.
+     */
+    private var authorizationUsesWebServerFlow: Boolean? = null
+
+    /**
+     * The OAuth login server for the published authorization URL, or null
+     * before an authorization URL has been generated.
+     */
+    private var authorizationServer: String? = null
+
+    /**
+     * Determines whether OAuth authorization requires Web Server Flow using
+     * [capturedAppAttestationEnabled] and [sdkManager]'s authentication
+     * settings.
+     *
+     * A front-door bridge URL takes precedence: a PKCE code verifier selects
+     * Web Server Flow; its absence selects User-Agent Flow. Otherwise, Web
+     * Server Flow is selected when web-server authentication, browser login, a
+     * single-server custom tab or [capturedAppAttestationEnabled] is true.
+     */
+    @Suppress("DEPRECATION") // Reads the deprecated useWebServerAuthentication flag until it is removed in 15.0.
+    private fun useWebServerFlow(
+        sdkManager: SalesforceSDKManager,
+        capturedAppAttestationEnabled: Boolean,
     ): Boolean = with(sdkManager) {
         // First, an in-use Salesforce Identity API UI Bridge front-door bridge URL takes precedence.
         if (isUsingFrontDoorBridge) {
@@ -301,7 +332,7 @@ open class LoginViewModel(
         // Second, when not using a front-door bridge URL, the app's preferences can be used.
         // App attestation always requires Web Server Flow because attestation is only supported at the token endpoint.
         else {
-            useWebServerAuthentication || isBrowserLoginEnabled || singleServerCustomTabActivity || appAttestationClient != null
+            useWebServerAuthentication || isBrowserLoginEnabled || singleServerCustomTabActivity || capturedAppAttestationEnabled
         }
     }
 
@@ -344,6 +375,12 @@ open class LoginViewModel(
     internal val isUsingFrontDoorBridge: Boolean
         get() = frontDoorBridgeUrl.value != null
 
+    /**
+     * The App Attestation transaction captured for the current OAuth
+     * authorization attempt.
+     */
+    private var appAttestationTransaction: AppAttestationTransaction? = null
+
     // The optional server used for code exchange.
     internal var frontdoorBridgeServer: String? = null
 
@@ -364,11 +401,13 @@ open class LoginViewModel(
 
     @VisibleForTesting
     internal val consumerKey: String
-        get() = if (clientId != bootConfig.remoteAccessConsumerKey) {
-            clientId
-        } else {
-            oAuthConfig.consumerKey
-        }
+        get() = consumerKeyFor(oAuthConfig)
+
+    /**
+     * Returns the legacy [clientId] override or [config]'s OAuth consumer key.
+     */
+    private fun consumerKeyFor(config: OAuthConfig) =
+        if (clientId != bootConfig.remoteAccessConsumerKey) clientId else config.consumerKey
 
     init {
         // When the login server manager selects a login server, first fetch its authentication configuration by setting the pending login server. Second, the selected login server will be set afterwards.
@@ -620,6 +659,7 @@ open class LoginViewModel(
         frontDoorBridgeUrl.postValue(null)
         frontdoorBridgeServer = null
         frontdoorBridgeCodeVerifier = null
+        authorizationUsesWebServerFlow = null
     }
 
     /**
@@ -660,8 +700,11 @@ open class LoginViewModel(
         // callback URL match and doCodeExchange's consumerKey/redirectUri) use the
         // migration config rather than the default boot config.
         oAuthConfig = migrationOAuthConfig
+        authorizationServer = server
 
         val codeVerifier = getRandom128ByteKey().also { codeVerifier = it }
+        appAttestationTransaction = captureAppAttestationTransaction(sdkManager)
+        authorizationUsesWebServerFlow = true
         val codeChallenge = getSHA256Hash(codeVerifier)
 
         val additionalParameters = mutableMapOf<String, String>()
@@ -689,6 +732,29 @@ open class LoginViewModel(
     }
 
     /**
+     * OAuth authorization URLs and their matching token-exchange state.
+     *
+     * @property server The OAuth login server for these URLs and code exchange.
+     * @property config The OAuth client configuration for these URLs.
+     * @property codeVerifier The PKCE verifier for these URLs' code challenge.
+     * @property attestationTransaction The App Attestation transaction.
+     * @property usesWebServerFlow The OAuth flow selected for the WebView URL.
+     * @property browserTabUrl The Web Server Flow URL for a custom tab.
+     * @property webViewUrl The URL for the selected WebView OAuth flow.
+     * @property attemptSnapshot The browser-attempt inputs that produced these URLs.
+     */
+    private class AuthorizationUrls(
+        val server: String,
+        val config: OAuthConfig,
+        val codeVerifier: String,
+        val attestationTransaction: AppAttestationTransaction,
+        val usesWebServerFlow: Boolean,
+        val browserTabUrl: String,
+        val webViewUrl: String,
+        val attemptSnapshot: LaunchAttemptSnapshot,
+    )
+
+    /**
      * Generates an OAuth authorization URL for the provided server.
      * @param server The login server URL
      * @param sdkManager The Salesforce SDK manager.  This parameter is intended
@@ -705,33 +771,27 @@ open class LoginViewModel(
         loading.value = true
 
         // Perform heavy work (config fetch, URL generation) on the IO dispatcher.
-        val (browserTabUrl, webViewUrl, attemptSnapshot) = withContext(coroutineContext) {
-            // Request-local config: the URL and the snapshot must both be built from this exact
-            // value, not from the live property an overlapping generation may overwrite.
-            val capturedOAuthConfig = sdkManager.resolveOAuthConfigForLoginServer(server)
-            oAuthConfig = capturedOAuthConfig
+        val urls = withContext(coroutineContext) {
+            val config = sdkManager.resolveOAuthConfigForLoginServer(server)
+            val consumerKey = consumerKeyFor(config)
 
-            val codeVerifier = getRandom128ByteKey().also { codeVerifier = it }
+            val codeVerifier = getRandom128ByteKey()
+            val attestationTransaction = captureAppAttestationTransaction(sdkManager)
+            val webServerFlow = useWebServerFlow(sdkManager, attestationTransaction.enabled)
             val codeChallenge = getSHA256Hash(codeVerifier)
 
             addDpopJktIfNeeded(server, sdkManager, additionalParameters)
 
-            // Capture ALL attempt inputs now, so the Activity receives the same values that
-            // were used to build this URL — no later read can pick up a concurrent change to
-            // any of these fields (oAuthConfig, codeVerifier, server, pendingCredentialsIdentifier, clientId).
-            @Suppress("DEPRECATION")
-            val capturedConsumerKey = if (clientId != bootConfig.remoteAccessConsumerKey) clientId
-                else capturedOAuthConfig.consumerKey  // not the live oAuthConfig
-            val capturedCodeVerifier = codeVerifier
+            // Read the credential ID right after addDpopJktIfNeeded so it stays paired with dpop_jkt in the URL.
             val capturedPendingCredentialsId = pendingCredentialsIdentifier
 
             val webServerAuthorizationUrl = OAuth2.getAuthorizationUrl(
                 /* useWebServerAuthentication = */ true,
                 sdkManager.useHybridAuthentication,
                 URI(server),
-                capturedConsumerKey,
-                capturedOAuthConfig.redirectUri,
-                capturedOAuthConfig.scopes?.toTypedArray(),
+                consumerKey,
+                config.redirectUri,
+                config.scopes?.toTypedArray(),
                 loginHint,
                 authorizationDisplayType,
                 codeChallenge,
@@ -740,16 +800,16 @@ open class LoginViewModel(
 
             val browserTabUrlValue = webServerAuthorizationUrl.toString()
 
-            val webViewUrlValue = if (useWebServerFlow(sdkManager)) {
+            val webViewUrlValue = if (webServerFlow) {
                 browserTabUrlValue
             } else {
                 val userAgentAuthorizationUrl = OAuth2.getAuthorizationUrl(
                     false,
                     sdkManager.useHybridAuthentication,
                     URI(server),
-                    capturedConsumerKey,
-                    capturedOAuthConfig.redirectUri,
-                    capturedOAuthConfig.scopes?.toTypedArray(),
+                    consumerKey,
+                    config.redirectUri,
+                    config.scopes?.toTypedArray(),
                     loginHint,
                     authorizationDisplayType,
                     codeChallenge,
@@ -761,29 +821,39 @@ open class LoginViewModel(
             // The Salesforce Welcome login hint is only used once.
             loginHint = null
 
-            val snapshot = LaunchAttemptSnapshot(
-                loginServerUrl = server,
-                oAuthConfig = capturedOAuthConfig,
-                codeVerifier = capturedCodeVerifier,
-                pendingCredentialsId = capturedPendingCredentialsId,
-                resolvedConsumerKey = capturedConsumerKey,
+            AuthorizationUrls(
+                server, config, codeVerifier, attestationTransaction, webServerFlow,
+                browserTabUrlValue, webViewUrlValue,
+                LaunchAttemptSnapshot(
+                    loginServerUrl = server,
+                    oAuthConfig = config,
+                    codeVerifier = codeVerifier,
+                    pendingCredentialsId = capturedPendingCredentialsId,
+                    resolvedConsumerKey = consumerKey,
+                ),
             )
-            Triple(browserTabUrlValue, webViewUrlValue, snapshot)
         }
-
-        // Set LiveData values on the main thread.
-        browserCustomTabUrl.value = browserTabUrl
-        pendingLaunchAttemptSnapshot = attemptSnapshot  // stored for the admin launch path
 
         val launchingCustomTab = (sdkManager.isBrowserLoginEnabled || singleServerCustomTabActivity)
                 && !isUsingFrontDoorBridge
+
+        // Publish matching token-exchange state before notifying URL observers.
+        authorizationServer = urls.server
+        oAuthConfig = urls.config
+        codeVerifier = urls.codeVerifier
+        appAttestationTransaction = urls.attestationTransaction
+        authorizationUsesWebServerFlow = launchingCustomTab || urls.usesWebServerFlow
+        if (!launchingCustomTab) onWebViewUrlReady?.invoke()
+        pendingLaunchAttemptSnapshot = urls.attemptSnapshot  // stored for the admin launch path
+        browserCustomTabUrl.value = urls.browserTabUrl
+
         // When a Custom Tab is the login surface the WebView is never used for login, so keep it blank.
-        loginUrl.value = if (launchingCustomTab) ABOUT_BLANK else webViewUrl
+        loginUrl.value = if (launchingCustomTab) ABOUT_BLANK else urls.webViewUrl
 
         // Launch the browser custom tab when applicable, passing the full attempt snapshot so the
         // Activity does not re-read any live ViewModel field for this URL's inputs.
         if (launchingCustomTab) {
-            onBrowserCustomTabReady?.invoke(browserTabUrl, attemptSnapshot)
+            onBrowserCustomTabReady?.invoke(urls.browserTabUrl, urls.attemptSnapshot)
         }
     }
 
@@ -810,7 +880,7 @@ open class LoginViewModel(
             val server = when {
                 loginServer != null -> loginServer
                 isUsingFrontDoorBridge -> frontdoorBridgeServer
-                else -> selectedServer.value
+                else -> authorizationServer ?: selectedServer.value
             }
             // Use override values when present so a concurrent generateAuthorizationUrl cannot
             // overwrite ViewModel fields between the main-thread assignment and this IO read.
@@ -860,16 +930,20 @@ open class LoginViewModel(
                         ?: java.util.UUID.randomUUID().toString()
             }
 
-            val tokenResponse = exchangeCode(
-                HttpAccess.DEFAULT,
-                URI.create(server),
-                effectiveConsumerKey,
-                code,
-                verifier,
-                effectiveConfig.redirectUri,
-                SalesforceSDKManager.getInstance(),
-                credentialsIdentifier,
-            )
+            val attestationTransaction = appAttestationTransaction.takeUnless { isUsingFrontDoorBridge }
+            appAttestationTransaction = null
+            val tokenResponse = withAppAttestationTransaction(attestationTransaction) {
+                exchangeCode(
+                    HttpAccess.DEFAULT,
+                    URI.create(server),
+                    effectiveConsumerKey,
+                    code,
+                    verifier,
+                    effectiveConfig.redirectUri,
+                    SalesforceSDKManager.getInstance(),
+                    credentialsIdentifier,
+                )
+            }
             // Pass the ORIGINAL oAuthConfigOverride (not effectiveConfig) so the WebView path
             // (oAuthConfigOverride == null) keeps using the consumerKey ViewModel property.
             onAuthFlowComplete(tokenResponse, onAuthFlowError, onAuthFlowSuccess, tokenMigration, server, credentialsIdentifier, oAuthConfigOverride = oAuthConfigOverride, consumerKeyOverride = consumerKeyOverride, onAuthFlowFinished)

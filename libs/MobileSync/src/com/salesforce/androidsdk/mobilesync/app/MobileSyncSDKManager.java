@@ -59,13 +59,14 @@ public class MobileSyncSDKManager extends SmartStoreSDKManager {
      * @param mainActivity         Activity that should be launched after the login flow.
      * @param loginActivity        Login activity.
      * @param nativeLoginActivity  Native login activity.
-     * @param googleCloudProjectId Google Cloud project ID for app attestation (nullable).
+     * @param googleCloudProjectNumber The numeric Google Cloud project number
+     * for App Attestation, or null if App Attestation is not configured.
      */
     protected MobileSyncSDKManager(Context context, Class<? extends Activity> mainActivity,
                                    Class<? extends Activity> loginActivity,
                                    Class<? extends Activity> nativeLoginActivity,
-                                   Long googleCloudProjectId) {
-        super(context, mainActivity, loginActivity, nativeLoginActivity, googleCloudProjectId);
+                                   Long googleCloudProjectNumber) {
+        super(context, mainActivity, loginActivity, nativeLoginActivity, googleCloudProjectNumber);
     }
 
     /**

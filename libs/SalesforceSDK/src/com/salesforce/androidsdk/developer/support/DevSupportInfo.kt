@@ -170,7 +170,8 @@ data class DevSupportInfo(
          * @param currentUser The current user account, or null if no user is logged in.
          * @param aaFeatureActive True if the AA feature flag is registered for the current user.
          * @return An "App Attestation" section with rows for enabled state, API host,
-         * Google Cloud Project ID, integrity provider readiness, and feature flag.
+         * Google Cloud Project Number, integrity provider readiness, and
+         * feature flag.
          */
         internal fun parseAppAttestationSection(
             appAttestationClient: AppAttestationClient?,
@@ -179,12 +180,12 @@ data class DevSupportInfo(
         ): DevInfoSection {
             val attestationEnabled = appAttestationClient != null && appAttestationClient.apiHostName != null
             val apiHost = appAttestationClient?.apiHostName ?: "N/A"
-            val gcpProjectId = if (appAttestationClient != null) {
-                appAttestationClient.googleCloudProjectId.toString()
+            val googleCloudProjectNumber = if (appAttestationClient != null) {
+                appAttestationClient.googleCloudProjectNumber.toString()
             } else "N/A"
             val providerReady = when {
                 appAttestationClient == null -> "N/A"
-                appAttestationClient.integrityTokenProvider != null -> "true"
+                appAttestationClient.googlePlayAppIntegrityClient.integrityTokenProvider != null -> "true"
                 else -> "false"
             }
             val featureFlag = when {
@@ -195,7 +196,7 @@ data class DevSupportInfo(
             return "App Attestation" to listOf(
                 "Attestation Enabled" to attestationEnabled.toString(),
                 "API Host" to apiHost,
-                "Google Cloud Project ID" to gcpProjectId,
+                "Google Cloud Project Number" to googleCloudProjectNumber,
                 "Integrity Provider Ready" to providerReady,
                 "Used in Last Auth" to featureFlag,
             )

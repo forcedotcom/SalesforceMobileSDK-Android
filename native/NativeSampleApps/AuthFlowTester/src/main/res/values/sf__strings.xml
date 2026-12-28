@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="sf__aa_title">App Attestation controls</string>
+    <string name="sf__aa_variant">Internal AuthFlowTester App Attestation controls. Injected OAuth errors and App Attestation failures are simulations.</string>
+    <string name="sf__aa_enabled">Enable SDK App Attestation (requires Google Cloud project number)</string>
+    <string name="sf__aa_code">OAuth authorization code exchange</string>
+    <string name="sf__aa_refresh">OAuth token refresh for the selected account</string>
+    <string name="sf__aa_phase_code">Code exchange</string>
+    <string name="sf__aa_phase_refresh">Token refresh</string>
+    <string name="sf__aa_selected_code">Code exchange selection: %1$s</string>
+    <string name="sf__aa_selected_refresh">Token refresh selection: %1$s</string>
+    <string name="sf__aa_arm_code">Arm next OAuth browser authorization attempt</string>
+    <string name="sf__aa_arm_refresh">Arm next OAuth token refresh</string>
+    <string name="sf__aa_reset">Reset App Attestation faults and counters</string>
+    <string name="sf__aa_update_report">Update redacted App Attestation report</string>
+    <string name="sf__aa_done">Return to authentication</string>
+    <string name="sf__aa_normal">Normal App Attestation</string>
+    <string name="sf__aa_omit">Omit OAuth attestation parameter</string>
+    <string name="sf__aa_skip">Skip Salesforce Challenge request</string>
+    <string name="sf__aa_mismatch">Alter Salesforce Challenge before hashing</string>
+    <string name="sf__aa_local_failure">Simulate unavailable Google Play Integrity Token</string>
+    <string name="sf__aa_terminal">Simulate OAuth app_attest_failed</string>
+    <string name="sf__aa_retryable">Simulate OAuth app_attest_failed_retry</string>
+</resources>

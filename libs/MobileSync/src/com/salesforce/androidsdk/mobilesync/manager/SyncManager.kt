@@ -32,8 +32,10 @@ import com.salesforce.androidsdk.auth.HttpAccess.UserAgentInterceptor
 import com.salesforce.androidsdk.mobilesync.app.Features
 import com.salesforce.androidsdk.mobilesync.app.MobileSyncSDKManager
 import com.salesforce.androidsdk.mobilesync.target.AdvancedSyncUpTarget
+import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget
 import com.salesforce.androidsdk.mobilesync.target.SyncDownTarget
 import com.salesforce.androidsdk.mobilesync.target.SyncUpTarget
+import com.salesforce.androidsdk.mobilesync.util.LocalParent
 import com.salesforce.androidsdk.mobilesync.util.MobileSyncLogger
 import com.salesforce.androidsdk.mobilesync.util.SyncOptions
 import com.salesforce.androidsdk.mobilesync.util.SyncQueue
@@ -66,7 +68,7 @@ import kotlin.math.max
 /**
  * Sync Manager
  */
-class SyncManager private constructor(smartStore: SmartStore, restClient: RestClient?) {
+class SyncManager private constructor(smartStore: SmartStore, restClient: RestClient?, private val user: UserAccount?) {
     // Keeping track of active syncs (could be waiting for thread or running on a thread)
     private val activeSyncs: MutableMap<Long?, SyncTask> = HashMap()
 
@@ -375,7 +377,9 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
                 callback
             )
 
-            syncUp -> if (sync.target is AdvancedSyncUpTarget) {
+            syncUp -> if (sync.target is QueueSyncUpTarget) {
+                QueueSyncUpTask(this, sync, callback)
+            } else if (sync.target is AdvancedSyncUpTarget) {
                 AdvancedSyncUpTask(this, sync, callback)
             } else {
                 SyncUpTask(this, sync, callback)
@@ -664,6 +668,58 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
     }
 
     /**
+     * Returns the parked entries of the sync-up change queue (see [SyncQueue]), ordered by sequence. Each entry is a
+     * JSON object with `sequence`, `soupName`, `recordId`, `sobjectType`, `kind` (`CREATE`, `UPDATE` or `DELETE`),
+     * `changes`, `status` (always `PARKED`), `lastError` and `attempts`. The entries are copies: changing them does
+     * not change the queue; use [retryParkedEntries] and [discardParkedEntries] to act on it.
+     *
+     * @return The parked entries, empty when there are none (or no queue yet)
+     * @throws JSONException
+     */
+    @Throws(JSONException::class)
+    fun listParkedEntries(): List<JSONObject> {
+        if (!smartStore.hasSoup(SyncQueue.QUEUE_SOUP)) return emptyList()
+        return SyncQueue.parkedEntries(smartStore)
+    }
+
+    /**
+     * Puts parked entries of the sync-up change queue back to pending, so that the next queue sync up replays
+     * them: their status becomes pending, `attempts` 0 (`lastError` is kept until the entry is replayed). The
+     * parked dependants of the given entries (entries of the same record, or pointing to it) are retried with them.
+     * The given entries skip the conflict check of the next run (the app decided to send them anyway).
+     *
+     * All the sequences must be parked entries: otherwise nothing is changed and a [MobileSyncException] is thrown.
+     * An empty list does nothing. The change is done in one SmartStore transaction.
+     *
+     * @param sequences Sequences of the parked entries to retry (see [listParkedEntries])
+     * @throws MobileSyncException If a sequence is not the sequence of a parked entry
+     */
+    @Throws(JSONException::class)
+    fun retryParkedEntries(sequences: List<Long>) {
+        if (sequences.isEmpty()) return
+        SyncQueue.retry(smartStore, sequences)
+    }
+
+    /**
+     * Removes parked entries of the sync-up change queue, with all their dependants (entries of the same record,
+     * or pointing to it), without sending anything. The local change is abandoned: when a discarded entry is the
+     * CREATE of a record, the local record is deleted; otherwise the dirty flags and the error of the record are
+     * cleared once no entry of the record remains (the local record keeps its content: a sync down brings the
+     * server version back).
+     *
+     * All the sequences must be parked entries: otherwise nothing is changed and a [MobileSyncException] is thrown.
+     * An empty list does nothing. The change is done in one SmartStore transaction.
+     *
+     * @param sequences Sequences of the parked entries to discard (see [listParkedEntries])
+     * @throws MobileSyncException If a sequence is not the sequence of a parked entry
+     */
+    @Throws(JSONException::class)
+    fun discardParkedEntries(sequences: List<Long>) {
+        if (sequences.isEmpty()) return
+        SyncQueue.discard(smartStore, sequences)
+    }
+
+    /**
      * Throw excpetion if no sync found with name syncName
      * @param syncName Name of sync to look for.
      * @return sync if found.
@@ -689,19 +745,30 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      * large volumes. It does not require the sync manager to be accepting syncs.
      *
      * A record soup must use either queue-based or flag-based sync up, never both: this API sets the
-     * dirty flags that flag-based sync up reads, and nothing reads the queue yet, so mixing both on
-     * the same soup is unsupported.
+     * dirty flags that flag-based sync up reads, and a queue sync (`QueueSyncUpTarget`) replays the queue,
+     * so mixing both on the same soup is unsupported.
+     *
+     * With a [parent], the record is linked to a record that is created or already synced: the lookup field
+     * [LocalParent.referenceField] is set to the parent id (kept if it already holds it), and the CREATE entry
+     * records the parent, so that the replay sends the parent first and the record is held back (parked) whenever
+     * its parent is. The parent can itself have a parent, to any depth.
      *
      * @param soupName Name of the record soup
      * @param record The record to create. It is not modified.
+     * @param parent The parent of the record, if any: its soup must exist and index `Id`, its row must exist and
+     * not be deleted, and a local id must have a queued CREATE. The reference field must be a plain field name (not
+     * empty, internal, `LastModifiedDate`, starting with `_soup` or containing a dot) that is absent or null in the
+     * record, or already holds the parent id.
      * @return The saved record
      * @throws MobileSyncException if the soup is missing or has no `Id` index, the record is
-     * invalid (missing type, non-local or existing `Id`, `_soup*` field, not serializable), or
-     * a write fails. Nothing is written in that case.
+     * invalid (missing type, non-local or existing `Id`, `_soup*` field, not serializable), the parent is invalid
+     * (see above), or a write fails. Nothing is written in that case.
      */
+    @JvmOverloads
     @Throws(MobileSyncException::class)
-    fun createLocal(soupName: String, record: JSONObject): JSONObject =
-        SyncQueue.createLocal(smartStore, soupName, record)
+    fun createLocal(soupName: String, record: JSONObject, parent: LocalParent? = null): JSONObject {
+        return SyncQueue.createLocal(smartStore, soupName, record, parent, ::registerSyncQueueFeature)
+    }
 
     /**
      * Merges changes into a record of a soup, locally, and appends an UPDATE entry holding only
@@ -712,21 +779,26 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      * from the JSON object instead, so it would not be part of the changes).
      *
      * A record soup must use either queue-based or flag-based sync up, never both: this API sets the
-     * dirty flags that flag-based sync up reads, and nothing reads the queue yet, so mixing both on
-     * the same soup is unsupported.
+     * dirty flags that flag-based sync up reads, and a queue sync (`QueueSyncUpTarget`) replays the queue,
+     * so mixing both on the same soup is unsupported.
      *
      * @param soupName Name of the record soup
      * @param id Id of the record (local or server id)
      * @param changes The fields to change. Must not be empty nor contain internal fields
-     * (`Id`, `attributes`, `_soup*`, dirty flags, `__last_error__`, `__sync_id__`, `__display__`).
+     * (`Id`, `attributes`, `_soup*`, dirty flags, `__last_error__`, `__sync_id__`, `__display__`) nor the
+     * modification date field `LastModifiedDate`: it is owned by sync down, and the conflict check of
+     * `LEAVE_IF_CHANGED` compares it with the server's. (A target with another `modificationDateFieldName`
+     * cannot be detected here: the app must not write that field either.)
      * @return The saved (merged) record
      * @throws MobileSyncException if the soup is missing or has no `Id` index, the record is
-     * missing or already flagged deleted, the changes are empty or invalid, or a write fails.
+     * missing or already flagged deleted, the changes are empty or invalid (internal fields,
+     * `LastModifiedDate`), or a write fails.
      * Nothing is written in that case.
      */
     @Throws(MobileSyncException::class)
-    fun updateLocal(soupName: String, id: String, changes: JSONObject): JSONObject =
-        SyncQueue.updateLocal(smartStore, soupName, id, changes)
+    fun updateLocal(soupName: String, id: String, changes: JSONObject): JSONObject {
+        return SyncQueue.updateLocal(smartStore, soupName, id, changes, ::registerSyncQueueFeature)
+    }
 
     /**
      * Flags a record of a soup as deleted, locally (the record stays in its soup), and appends a
@@ -734,19 +806,45 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
      *
      * `__local__` and `__locally_deleted__` are set to true; the other flags are unchanged.
      *
+     * Exception: a record that was never sent (local id, queued CREATE) is removed instead, with its descendants
+     * created with [createLocal] and a [LocalParent] (if any), in the same transaction and
+     * without a request: their rows (in any soup that exists and indexes `Id`) and all their queue entries are
+     * deleted, no DELETE entry is queued, and the record is returned as it was stored. This does not apply when the
+     * CREATE of the record or of a descendant was accepted by the server without being confirmed, when one of them
+     * is in flight (its request was sent and the answer is not processed yet: the DELETE queued is remapped to the
+     * server id and sent by the next sync, the descendants are untouched), or when one of
+     * these local ids is used in several soups: the record is then flagged as above. In flight is tracked in memory:
+     * after a process death between the send and the answer nothing is left, and the server may keep the record. A record that only holds the
+     * id in a lookup field set by hand (or in an update) is not removed.
+     *
      * A record soup must use either queue-based or flag-based sync up, never both: this API sets the
-     * dirty flags that flag-based sync up reads, and nothing reads the queue yet, so mixing both on
-     * the same soup is unsupported.
+     * dirty flags that flag-based sync up reads, and a queue sync (`QueueSyncUpTarget`) replays the queue,
+     * so mixing both on the same soup is unsupported.
      *
      * @param soupName Name of the record soup
      * @param id Id of the record (local or server id)
-     * @return The saved (flagged) record
+     * @return The saved (flagged) record, or the removed record for an unsent record
      * @throws MobileSyncException if the soup is missing or has no `Id` index, the record is
      * missing or already flagged deleted, or a write fails. Nothing is written in that case.
      */
     @Throws(MobileSyncException::class)
-    fun deleteLocal(soupName: String, id: String): JSONObject =
-        SyncQueue.deleteLocal(smartStore, soupName, id)
+    fun deleteLocal(soupName: String, id: String): JSONObject {
+        return SyncQueue.deleteLocal(smartStore, soupName, id, ::registerSyncQueueFeature)
+    }
+
+    /**
+     * Reports the use of the sync-up queue in the user agent: called by the local write API once the
+     * soup checks passed (before the write), and by a queue replay when it starts (after its stop check).
+     *
+     * The feature is registered for the user this manager was created for, else globally. The account
+     * is looked up again here: the one given to the manager is a snapshot, and saving it back would
+     * overwrite tokens refreshed since. If the account is gone, it is registered globally.
+     */
+    internal fun registerSyncQueueFeature() {
+        val sdkManager = SalesforceSDKManager.getInstance()
+        val current = user?.let { sdkManager.userAccountManager.getUserFromOrgAndUserId(it.orgId, it.userId) }
+        sdkManager.registerUsedAppFeature(Features.FEATURE_SYNC_QUEUE, current)
+    }
 
     /**
      * Exception thrown by mobile sync manager
@@ -909,7 +1007,7 @@ class SyncManager private constructor(smartStore: SmartStore, restClient: RestCl
                     ClientManager(SalesforceSDKManager.getInstance().appContext, user)
                         .peekRestClient()
                 }
-                instance = SyncManager(store, restClient)
+                instance = SyncManager(store, restClient, user)
                 instance.also { INSTANCES[uniqueId] = it }
             }
             SalesforceSDKManager.getInstance().registerUsedAppFeature(Features.FEATURE_MOBILE_SYNC, user)

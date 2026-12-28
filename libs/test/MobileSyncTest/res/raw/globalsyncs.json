@@ -13,6 +13,17 @@
       "soupName": "accounts",
       "target": {"createFieldlist":["Name"]},
       "options": {"fieldlist":["Id", "Name", "LastModifiedDate"], "mergeMode":"LEAVE_IF_CHANGED"}
+    },
+    {
+      "syncName": "globalQueueSync",
+      "syncType": "syncUp",
+      "target": {
+        "type": "queue"
+      },
+      "options": {
+        "fieldlist": [],
+        "mergeMode": "LEAVE_IF_CHANGED"
+      }
     }
   ]
 }

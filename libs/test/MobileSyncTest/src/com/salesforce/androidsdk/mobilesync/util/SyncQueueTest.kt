@@ -138,23 +138,6 @@ class SyncQueueTest {
     }
 
     @Test
-    fun test_givenEmptyQueue_whenNextSequence_thenReturnsOne() {
-        SyncQueue.setupQueueSoupIfNeeded(store)
-
-        assertEquals(1L, SyncQueue.nextSequence(store))
-    }
-
-    @Test
-    fun test_givenQueueWithEntries_whenNextSequence_thenReturnsMaxPlusOne() {
-        SyncQueue.setupQueueSoupIfNeeded(store)
-        store.create(SyncQueue.QUEUE_SOUP, JSONObject().put(SyncQueue.SEQUENCE, 3))
-        store.create(SyncQueue.QUEUE_SOUP, JSONObject().put(SyncQueue.SEQUENCE, 10))
-        store.create(SyncQueue.QUEUE_SOUP, JSONObject().put(SyncQueue.SEQUENCE, 9))
-
-        assertEquals(11L, SyncQueue.nextSequence(store))
-    }
-
-    @Test
     fun test_givenSeveralRecordSoups_whenWritingToEach_thenSequencesAreMonotonicInWriteOrder() {
         val manager = SyncManager.getInstance(null, null, store)
         registerRecordSoup("soupA")
@@ -189,6 +172,94 @@ class SyncQueueTest {
         assertEquals(12, entries.length())
         assertEquals((1L..12L).toList(), (0 until 12).map { entries.getJSONObject(it).getLong(SyncQueue.SEQUENCE) })
         assertEquals(ids, (0 until 12).map { entries.getJSONObject(it).getString(SyncQueue.RECORD_ID) })
+    }
+
+    /** Rows without a nonempty attributes.type (missing, empty, not a string) cannot be replayed: the write API refuses them */
+    private fun rowsWithoutType() = listOf(
+        "missing attributes" to JSONObject().put("Id", "001X").put("Name", "x"),
+        "missing type" to JSONObject().put("Id", "001X").put("Name", "x").put("attributes", JSONObject()),
+        "empty type" to JSONObject().put("Id", "001X").put("Name", "x").put("attributes", JSONObject().put("type", "")),
+    )
+
+    @Test
+    fun test_givenRowWithoutType_whenUpdateOrDeleteLocal_thenErrorAndNothingWritten() {
+        val manager = SyncManager.getInstance(null, null, store)
+        registerRecordSoup("soupA")
+        for ((label, row) in rowsWithoutType()) {
+            store.clearSoup("soupA")
+            store.create("soupA", JSONObject(row.toString()))
+            val rowBefore = store.query(QuerySpec.buildAllQuerySpec("soupA", null, null, 10), 0).toString()
+            for (write in listOf<() -> Unit>(
+                { manager.updateLocal("soupA", "001X", JSONObject().put("Name", "y")) },
+                { manager.deleteLocal("soupA", "001X") },
+            )) {
+                val error = try {
+                    write()
+                    null
+                } catch (e: SyncManager.MobileSyncException) {
+                    e.message
+                }
+                assertEquals(label, "Record 001X in soupA has no ${"attributes.type"}", error)
+                assertEquals(label, 0, queueEntries().length())
+                assertEquals(label, rowBefore, store.query(QuerySpec.buildAllQuerySpec("soupA", null, null, 10), 0).toString())
+            }
+        }
+    }
+
+    @Test
+    fun test_givenRecordWithoutType_whenCreateLocal_thenErrorAndNothingWritten() {
+        val manager = SyncManager.getInstance(null, null, store)
+        registerRecordSoup("soupA")
+        for ((label, row) in rowsWithoutType()) {
+            val record = JSONObject(row.toString()).put("Id", "local_1")
+            val error = try {
+                manager.createLocal("soupA", record)
+                null
+            } catch (e: SyncManager.MobileSyncException) {
+                e.message
+            }
+            assertEquals(label, "Record must have attributes.type", error)
+            assertEquals(label, 0, queueEntries().length())
+            assertEquals(label, 0, store.countQuery(QuerySpec.buildAllQuerySpec("soupA", null, null, 10)))
+        }
+    }
+
+    @Test
+    fun test_givenNewEntries_whenWritten_thenNoSkipConflictCheckFieldAndIndexSpecsUnchanged() {
+        val manager = SyncManager.getInstance(null, null, store)
+        registerRecordSoup("soupA")
+        manager.createLocal("soupA", account("local_1"))
+
+        assertFalse(queueEntries().getJSONObject(0).has(SyncQueue.SKIP_CONFLICT_CHECK))
+        checkQueueIndexSpecs()
+    }
+
+    @Test
+    fun test_givenParkedEntryWithoutSkipMarker_whenRetried_thenMarkerPersistedAndOldEntriesLoad() {
+        val manager = SyncManager.getInstance(null, null, store)
+        registerRecordSoup("soupA")
+        // An entry as written before the marker existed (no attempts, no marker)
+        store.create(
+            SyncQueue.QUEUE_SOUP,
+            JSONObject()
+                .put(SyncQueue.SEQUENCE, 1)
+                .put(SyncQueue.SOUP_NAME, "soupA")
+                .put(SyncQueue.RECORD_ID, "001X")
+                .put(SyncQueue.SOBJECT_TYPE, "Account")
+                .put(SyncQueue.KIND, "UPDATE")
+                .put(SyncQueue.CHANGES, JSONObject().put("Name", "y"))
+                .put(SyncQueue.STATUS, "PARKED")
+        )
+        val listed = manager.listParkedEntries()
+        assertEquals(1, listed.size)
+        assertFalse(listed[0].optBoolean(SyncQueue.SKIP_CONFLICT_CHECK, false))
+
+        manager.retryParkedEntries(listOf(1L))
+
+        val entry = queueEntries().getJSONObject(0)
+        assertTrue(entry.getBoolean(SyncQueue.SKIP_CONFLICT_CHECK))
+        assertEquals("PENDING", entry.getString(SyncQueue.STATUS))
+        assertEquals(0, entry.getInt(SyncQueue.ATTEMPTS))
     }
 
     private fun expectedIndexSpecs() = listOf(

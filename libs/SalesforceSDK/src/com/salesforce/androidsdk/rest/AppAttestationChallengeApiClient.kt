@@ -30,13 +30,14 @@ import android.net.Uri
 import com.salesforce.androidsdk.rest.RestRequest.RestMethod.GET
 
 /**
- * Provides REST client methods for the Salesforce Mobile App Attestation
- * Challenge API endpoint.
+ * Provides REST client methods for the Salesforce App Attestation ECA Plug-In
+ * challenge API endpoint.
  *
  * See https://docs.google.com/document/d/1MGw0-dO4Q-CJLNuqYBSYKAbEUy484lpLLX20ZIvwU6Y/edit?tab=t.0
  * TODO: Replace with final documentation when available. ECJ20260311
  *
- * @param apiHostName The Salesforce App Attestation Challenge API host
+ * @param apiHostName The Salesforce App Attestation ECA Plug-In challenge API
+ * host
  * @param restClient The REST client to use
  */
 @Suppress("unused")
@@ -46,14 +47,13 @@ internal class AppAttestationChallengeApiClient(
 ) {
 
     /**
-     * Submit a request to the Salesforce Mobile App Attestation Challenge API
-     * `/mobile/attest/challenge` endpoint.
+     * Submit a request to the Salesforce App Attestation External Client App
+     * (ECA) Plug-In challenge API `/mobile/attest/challenge` endpoint.
      * @param attestationId The request's attestation id, which is intended to
      * be the mobile device id
-     * @param remoteConsumerKey The Salesforce Mobile External Client App's
-     * Remote Consumer Key
-     * @return The API's "challenge", which is intended to be used as the Google
-     * Play Integrity API's request hash
+     * @param remoteConsumerKey The Salesforce Mobile ECA's Remote Consumer Key
+     * @return The Salesforce App Attestation ECA Plug-In challenge to hash
+     * for a Google Play Integrity Token request
      */
     @Suppress("unused")
     @Throws(AppAttestationChallengeApiException::class)
@@ -67,7 +67,7 @@ internal class AppAttestationChallengeApiClient(
             GET,
             "https://$apiHostName/mobile/attest/challenge?attestationId=${Uri.encode(attestationId)}&consumerKey=${Uri.encode(remoteConsumerKey)}"
         )
-        val restResponse = restClient.sendSync(restRequest)
+        val restResponse = SalesforceAppAttestationChallengeRequests.sendChallenge(restClient, restRequest)
         val responseBodyString = restResponse.asString()
         return if (restResponse.isSuccess && responseBodyString != null) {
             responseBodyString

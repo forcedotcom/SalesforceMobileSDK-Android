@@ -40,6 +40,7 @@ import com.salesforce.androidsdk.mobilesync.target.MruSyncDownTarget;
 import com.salesforce.androidsdk.mobilesync.target.ParentChildrenSyncDownTarget;
 import com.salesforce.androidsdk.mobilesync.target.ParentChildrenSyncTargetHelper;
 import com.salesforce.androidsdk.mobilesync.target.ParentChildrenSyncUpTarget;
+import com.salesforce.androidsdk.mobilesync.target.QueueSyncUpTarget;
 import com.salesforce.androidsdk.mobilesync.target.RefreshSyncDownTarget;
 import com.salesforce.androidsdk.mobilesync.target.SoqlSyncDownTarget;
 import com.salesforce.androidsdk.mobilesync.target.SoslSyncDownTarget;
@@ -47,6 +48,7 @@ import com.salesforce.androidsdk.mobilesync.target.SyncUpTarget;
 import com.salesforce.androidsdk.mobilesync.util.BriefcaseObjectInfo;
 import com.salesforce.androidsdk.mobilesync.util.ChildrenInfo;
 import com.salesforce.androidsdk.mobilesync.util.ParentInfo;
+import com.salesforce.androidsdk.mobilesync.util.SyncQueue;
 import com.salesforce.androidsdk.mobilesync.util.SyncOptions;
 import com.salesforce.androidsdk.mobilesync.util.SyncState;
 import com.salesforce.androidsdk.mobilesync.util.SyncState.MergeMode;
@@ -99,6 +101,15 @@ public class SyncsConfigTest extends SyncManagerTestCase {
     }
 
     @Test
+    public void testSetupGlobalQueueSyncFromDefaultConfig() throws JSONException {
+        MobileSyncSDKManager.getInstance().setupGlobalSyncsFromDefaultConfig();
+
+        SyncState sync = globalSyncManager.getSyncStatus("globalQueueSync");
+        Assert.assertEquals("Wrong soup name", SyncQueue.QUEUE_SOUP, sync.getSoupName());
+        Assert.assertTrue("Wrong target class", sync.getTarget() instanceof QueueSyncUpTarget);
+    }
+
+    @Test
     public void testSetupUserSyncsFromDefaultConfig() {
         Assert.assertFalse(syncManager.hasSyncWithName("soqlSyncDown"));
         Assert.assertFalse(syncManager.hasSyncWithName("soslSyncDown"));
@@ -112,6 +123,7 @@ public class SyncsConfigTest extends SyncManagerTestCase {
         Assert.assertFalse(syncManager.hasSyncWithName("batchSyncUp"));
         Assert.assertFalse(syncManager.hasSyncWithName("collectionSyncUp"));
         Assert.assertFalse(syncManager.hasSyncWithName("parentChildrenSyncUp"));
+        Assert.assertFalse(syncManager.hasSyncWithName("queueSyncUp"));
 
         // Setting up syncs
         MobileSyncSDKManager.getInstance().setupUserSyncsFromDefaultConfig();
@@ -129,6 +141,7 @@ public class SyncsConfigTest extends SyncManagerTestCase {
         Assert.assertTrue(syncManager.hasSyncWithName("batchSyncUp"));
         Assert.assertTrue(syncManager.hasSyncWithName("collectionSyncUp"));
         Assert.assertTrue(syncManager.hasSyncWithName("parentChildrenSyncUp"));
+        Assert.assertTrue(syncManager.hasSyncWithName("queueSyncUp"));
     }
 
     @Test
@@ -304,5 +317,61 @@ public class SyncsConfigTest extends SyncManagerTestCase {
                         ParentChildrenSyncTargetHelper.RelationshipType.MASTER_DETAIL),
                 SyncOptions.optionsForSyncUp(Arrays.asList(new String[]{}), MergeMode.LEAVE_IF_CHANGED),
                 SyncState.Status.NEW, 0);
+    }
+
+    @Test
+    public void testQueueSyncUpFromConfigDefaultsToQueueSoup() throws JSONException {
+        MobileSyncSDKManager.getInstance().setupUserSyncsFromDefaultConfig();
+
+        SyncState sync = syncManager.getSyncStatus("queueSyncUp");
+        Assert.assertEquals("Wrong soup name", SyncQueue.QUEUE_SOUP, sync.getSoupName());
+        Assert.assertTrue("Wrong target class", sync.getTarget() instanceof QueueSyncUpTarget);
+        QueueSyncUpTarget target = (QueueSyncUpTarget) sync.getTarget();
+        Assert.assertEquals(QueueSyncUpTarget.PermanentErrorPolicy.STOP, target.getOnPermanentError());
+        Assert.assertEquals(3, target.getMaxAttempts());
+        checkStatus(sync, SyncState.Type.syncUp, sync.getId(),
+                new QueueSyncUpTarget(null, null, null, QueueSyncUpTarget.PermanentErrorPolicy.STOP, 3),
+                SyncOptions.optionsForSyncUp(Arrays.asList("Name"), MergeMode.LEAVE_IF_CHANGED),
+                SyncState.Status.NEW, 0);
+    }
+
+    @Test
+    public void testQueueSyncUpFromConfigKeepsExplicitSoupName() throws JSONException {
+        MobileSyncSDKManager.getInstance().setupUserSyncsFromDefaultConfig();
+
+        SyncState sync = syncManager.getSyncStatus("queueSyncUpExplicitSoup");
+        Assert.assertEquals("Wrong soup name", ACCOUNTS_SOUP, sync.getSoupName());
+        Assert.assertTrue("Wrong target class", sync.getTarget() instanceof QueueSyncUpTarget);
+        Assert.assertEquals(SyncState.Type.syncUp, sync.getType());
+    }
+
+    @Test
+    public void testQueueSyncUpFromConfigWithImplKeyStillWorks() throws JSONException {
+        MobileSyncSDKManager.getInstance().setupUserSyncsFromDefaultConfig();
+
+        SyncState sync = syncManager.getSyncStatus("queueSyncUpImplKey");
+        Assert.assertEquals("Wrong soup name", SyncQueue.QUEUE_SOUP, sync.getSoupName());
+        Assert.assertTrue("Wrong target class", sync.getTarget() instanceof QueueSyncUpTarget);
+        Assert.assertEquals(2, ((QueueSyncUpTarget) sync.getTarget()).getMaxAttempts());
+    }
+
+    @Test
+    public void testQueueSyncUpFromConfigIsCreatedOnce() throws JSONException {
+        MobileSyncSDKManager.getInstance().setupUserSyncsFromDefaultConfig();
+        long firstId = syncManager.getSyncStatus("queueSyncUp").getId();
+
+        MobileSyncSDKManager.getInstance().setupUserSyncsFromDefaultConfig();
+
+        Assert.assertEquals(firstId, syncManager.getSyncStatus("queueSyncUp").getId());
+    }
+
+    @Test
+    public void testExistingSyncUpConfigsAreNotQueueTargets() throws JSONException {
+        MobileSyncSDKManager.getInstance().setupUserSyncsFromDefaultConfig();
+
+        Assert.assertTrue(syncManager.getSyncStatus("singleRecordSyncUp").getTarget() instanceof SyncUpTarget);
+        Assert.assertFalse(syncManager.getSyncStatus("singleRecordSyncUp").getTarget() instanceof QueueSyncUpTarget);
+        Assert.assertTrue(syncManager.getSyncStatus("collectionSyncUp").getTarget() instanceof CollectionSyncUpTarget);
+        Assert.assertTrue(syncManager.getSyncStatus("parentChildrenSyncUp").getTarget() instanceof ParentChildrenSyncUpTarget);
     }
 }
