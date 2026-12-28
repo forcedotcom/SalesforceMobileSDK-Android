@@ -123,7 +123,7 @@ current state and are not persisted:
 
 | Code | Meaning |
 |---|---|
-| `CS` | The SDK's own OkHttp clients use the bundled Conscrypt provider (scoped install). Absent if the app opted out or the provider could not be initialized (the clients then use the device's provider). |
+| `CS` | The most recent client builder the SDK created was configured with the bundled Conscrypt provider (scoped install). Absent if that builder fell back to the device's provider (the bundled provider could not be initialized), or after the app opted out. It is a global flag, not a per-client property: cached `RestClient` clients created earlier keep their configuration, so after a late opt-out they can still use the bundled provider while `CS` is absent. |
 | `CP` | The SDK installed the bundled provider process-wide. Absent if the app turned it off, opted out, or another provider named "Conscrypt" was already installed. |
 
 With the defaults both are present. `CS` appears once the first client is created. The flags are registered

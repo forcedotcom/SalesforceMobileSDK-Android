@@ -111,7 +111,9 @@ public class HttpAccess {
     // Bundled Conscrypt provider; created lazily.
     private static Provider conscryptProvider;
 
-    // Whether a client builder was last configured with the bundled provider (reported as feature flag CS).
+    // Outcome of the most recent client builder setup: true if the last builder was configured with the bundled
+    // provider, false if it fell back to the device's provider. Reset when the app opts out. Reported as feature
+    // flag CS. It is a global flag, not a per-client property.
     private static volatile boolean bundledConscryptInUse = false;
 
     /**
@@ -274,6 +276,12 @@ public class HttpAccess {
      * ({@link Features#FEATURE_CONSCRYPT_SCOPED} and {@link Features#FEATURE_CONSCRYPT_PROCESS_WIDE}).
      * Does nothing until {@link SalesforceSDKManager} is initialized; the flags are registered
      * by the next call after that (HttpAccess initialization or client creation).
+     * <p>
+     * {@code CS} is the outcome of the most recent client builder setup: it is set when the last builder was
+     * configured with the bundled provider, and cleared when a builder falls back to the device's provider and
+     * when the app opts out. It does not describe each client: cached {@code RestClient} clients created earlier keep
+     * the TLS configuration they were built with, so after a late opt-out they can still use the bundled provider
+     * while {@code CS} is absent.
      * <p>
      * The flags are the state the SDK last observed, refreshed when SDK code runs (settings changes,
      * {@code init}, client creation). If an app removes or replaces the provider through

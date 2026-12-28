@@ -361,6 +361,25 @@ class HttpAccessConscryptTest {
         assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_PROCESS_WIDE))
     }
 
+    @Test
+    fun test_givenCachedBundledClient_whenOptedOutLate_thenScopedFlagIsClearedButCachedClientKeepsBundledProvider() {
+        val cachedClient = httpAccess.createNewClientBuilder().build()
+        assertTrue(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        HttpAccess.setBundledConscryptEnabled(false)
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        @Suppress("DEPRECATION")
+        assertTrue(HttpAccess.isBundledSocketFactory(cachedClient.sslSocketFactory))
+    }
+
+    @Test
+    fun test_givenBundledScopedSetupFailsAfterSuccess_whenBuilderCreated_thenScopedFlagIsCleared() {
+        httpAccess.createNewClientBuilder()
+        assertTrue(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        HttpAccess.forceBundledSetupFailure = true
+        httpAccess.createNewClientBuilder()
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+    }
+
     private fun isFeatureRegistered(code: String) =
         SalesforceSDKManager.getInstance().isGlobalFeatureRegistered(code)
 
@@ -629,6 +648,18 @@ class HttpAccessConscryptTest {
         assumeTrue("Network unavailable", isCloudflareReachable())
         val trace = fetchTrace()
         assertTrue(trace, trace.contains("tls=TLSv1.3"))
+    }
+
+    @Test
+    fun test_givenPromotedProvider_whenIndependentOkHttpClientRequestsCloudflareTrace_thenNegotiatesHybridMlKem() {
+        assumeTrue("Network unavailable", isCloudflareReachable())
+        promoteAndAssertProvider()
+        // A plain client created after promotion: it is not given the SDK's socket factory or trust manager,
+        // so ML-KEM here comes only from the process-wide provider.
+        val trace = okhttp3.OkHttpClient().newCall(Request.Builder().url("https://cloudflare.com/cdn-cgi/trace").build())
+            .execute().use { it.body.string() }
+        assertTrue(trace, trace.contains("tls=TLSv1.3"))
+        assertTrue(trace, trace.contains("kex=X25519MLKEM768"))
     }
 
     /** True if the client built from a new builder uses a socket factory the SDK created from its bundled provider. */
