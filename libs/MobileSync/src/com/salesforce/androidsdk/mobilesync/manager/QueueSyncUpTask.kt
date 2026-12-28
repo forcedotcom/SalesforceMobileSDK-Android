@@ -668,8 +668,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         var end = start + 1
         while (j < entryIds.size && members.size < target.maxBatchSize) {
             val candidate = SyncQueue.readEntry(store, entryIds[j])
-            if (candidate == null) { // removed since the start of the run: skipped
+            if (candidate == null) { // removed since the start of the run: skipped, and covered by the batch
                 j++
+                end = j
                 continue
             }
             // A parked entry ends the batch, and so does one that was parked before the candidate (it blocks it)
@@ -702,7 +703,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         }
         try {
             // All the lookups come before any write
-            val survivors = lookUp(target, members)
+            val survivors = lookUp(target, members) ?: return abandon()
             if (survivors.isEmpty()) return covered
             if (survivors.size == 1) return singleSurvivor(target, survivors[0], covered) ?: abandon()
 
@@ -773,10 +774,12 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
     /**
      * The conflict checks of the batch (`LEAVE_IF_CHANGED`): the modification dates of the records that need one come
      * from Composite requests of 25 lookups at most, and every outcome is handled as for a single check. Returns the
-     * members that are still to be sent. A stopping outcome throws: nothing was written.
+     * members that are still to be sent, or null if a member was rewritten or parked while the requests were in flight
+     * (no outcome of its lookup is applied: the batch is rebuilt and checked again). A stopping outcome throws: nothing
+     * was written.
      */
     @Throws(Exception::class)
-    private fun lookUp(target: QueueSyncUpTarget, members: List<Member>): List<Member> {
+    private fun lookUp(target: QueueSyncUpTarget, members: List<Member>): List<Member>? {
         val needers = ArrayList<Pair<Member, String>>()
         for (m in members) {
             conflictLookupDate(target, m.entry, m.kind, m.soupName, m.recordId, m.sobjectType, m.recordEntryId)?.let { needers.add(m to it) }
@@ -801,11 +804,13 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         checkIfStopRequested()
         val dropped = HashSet<Long>()
         for ((m, localDate) in needers) {
-            // Removed, parked or discarded meanwhile
-            if (SyncQueue.readEntry(store, m.entryId)?.optString(SyncQueue.STATUS) != SyncQueue.Status.PENDING.name) {
+            // Removed meanwhile: dropped. Rewritten or parked: the decisions made for the batch are stale
+            val row = SyncQueue.readEntry(store, m.entryId)
+            if (row == null) {
                 dropped.add(m.entryId)
                 continue
             }
+            if (!sameEntry(row, m.entry)) return null
             remaining = syncEntryCount - m.index - 1
             val answer = answers[m.entryId.toString()]
             val check = if (answer == null) {
@@ -861,7 +866,13 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             }
             if (stop != null && result.outcome != Outcome.SUCCESS) {
                 // Not counted as an attempt, but a create the server accepted must be remembered: its record may exist there
-                if (result.accepted) persistAcceptance(m.entryId, row, result.error ?: "Unknown error")
+                if (result.accepted) {
+                    try {
+                        persistAcceptance(m.entryId, row, result.error ?: "Unknown error")
+                    } catch (e: Exception) {
+                        // The successes after it must still be persisted: the sync already fails with the first stop
+                    }
+                }
                 continue
             }
             remaining = total - m.index - 1

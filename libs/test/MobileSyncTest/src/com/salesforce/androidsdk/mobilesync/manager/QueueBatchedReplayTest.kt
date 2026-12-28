@@ -709,6 +709,154 @@ class QueueBatchedReplayTest {
     }
 
     @Test
+    fun test_givenTrailingRemovedEntryAfterTwoWrites_whenSyncUp_thenProgressAdvancesOverTheWholeSpan() {
+        for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+        QueueSyncUpTask.afterQueueRead = {
+            QueueSyncUpTask.afterQueueRead = null
+            store.delete(SyncQueue.QUEUE_SOUP, queueEntries().getJSONObject(2).getLong(SmartStore.SOUP_ENTRY_ID))
+        }
+        val syncUp = manager.createSyncUp(QueueSyncUpTarget() as SyncUpTarget, SyncOptions.optionsForSyncUp(emptyList(), MergeMode.LEAVE_IF_CHANGED), SyncQueue.QUEUE_SOUP, null)
+        val callbacks = SyncUpdateCallbackQueue(syncUp.id)
+        manager.runSync(syncUp, callbacks)
+        val progress = mutableListOf<Int>()
+        var last: SyncState
+        while (true) {
+            last = callbacks.getNextSyncUpdate(syncUp.id)
+            progress.add(last.progress)
+            if (last.status != SyncState.Status.RUNNING && last.status != SyncState.Status.NEW) break
+        }
+
+        assertEquals(SyncState.Status.DONE, last.status)
+        assertEquals(listOf(listOf("PATCH Account/001A", "PATCH Account/001B")), calls)
+        assertTrue(progress.toString(), progress.none { it in 1..99 })
+    }
+
+    @Test
+    fun test_givenLookupRejectedUnderPark_whenSyncUpLeaveIfChanged_thenThatEntryParkedAndOthersSent() {
+        for (id in listOf("001A", "001B", "001C")) update(id)
+        sub = { method, url, _ ->
+            if (method == "GET" && url.contains("001B")) Reply(400, """[{"errorCode":"INVALID_FIELD","message":"bad"}]""") else defaultSub(method)
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PATCH Account/001A", "PATCH Account/001C"), calls.last())
+        assertEquals(listOf("PARKED"), statuses())
+        assertTrue(queueEntries().getJSONObject(0).getString(SyncQueue.LAST_ERROR).contains("INVALID_FIELD"))
+    }
+
+    @Test
+    fun test_givenLookupRejectedUnderStop_whenSyncUpLeaveIfChanged_thenSyncStopsBeforeAnyWrite() {
+        for (id in listOf("001A", "001B", "001C")) update(id)
+        sub = { method, url, _ ->
+            if (method == "GET" && url.contains("001B")) Reply(400, """[{"errorCode":"INVALID_FIELD","message":"bad"}]""") else defaultSub(method)
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget(onPermanentError = PermanentErrorPolicy.STOP))
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        assertEquals(1, calls.size)
+        assertTrue(calls[0].all { it.startsWith("GET ") })
+        assertEquals(listOf("PENDING", "PENDING", "PENDING"), statuses())
+        assertEquals(listOf(0, 1, 0), queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it).getInt(SyncQueue.ATTEMPTS) } })
+    }
+
+    @Test
+    fun test_givenMemberRemovedDuringTheLookups_whenSyncUpLeaveIfChanged_thenDroppedAndOthersSent() {
+        for (id in listOf("001A", "001B", "001C")) update(id)
+        var removed = false
+        client.onRequest = {
+            if (!removed && it.path.endsWith("/composite")) {
+                removed = true
+                store.delete(SyncQueue.QUEUE_SOUP, queueEntries().getJSONObject(1).getLong(SmartStore.SOUP_ENTRY_ID))
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("PATCH Account/001A", "PATCH Account/001C"), calls.last())
+        assertEquals(2, calls.size)
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenWholeWriteFailureReachingMaxAttempts_whenSyncUp_thenFirstEntryParkedAndOthersPending() {
+        for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+        envelope = { Reply(503, "") }
+
+        val sync = runQueueSync(QueueSyncUpTarget(maxAttempts = 1))
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        assertEquals(listOf("PARKED", "PENDING", "PENDING"), statuses())
+        assertEquals(listOf(1, 0, 0), queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it).getInt(SyncQueue.ATTEMPTS) } })
+    }
+
+    @Test
+    fun test_givenRecognizedNotFoundOnUpdateWrite_whenSyncUpLeaveIfChangedUnderParkOrStop_thenForceParkedWithTheServerError() {
+        for (policy in listOf(PermanentErrorPolicy.PARK, PermanentErrorPolicy.STOP)) {
+            tearDown()
+            setUp()
+            for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+            sub = { method, url, _ ->
+                if (url.endsWith("001B")) Reply(404, """[{"errorCode":"NOT_FOUND","message":"gone"}]""") else defaultSub(method)
+            }
+
+            val sync = runQueueSync(QueueSyncUpTarget(onPermanentError = policy))
+
+            assertEquals(policy.name, SyncState.Status.DONE, sync.status)
+            assertEquals(listOf("PARKED"), statuses())
+            assertTrue(queueEntries().getJSONObject(0).getString(SyncQueue.LAST_ERROR).contains("NOT_FOUND"))
+            assertFalse(findRecord(ACCOUNTS, "001A")!!.getBoolean(SyncTarget.LOCAL))
+            assertFalse(findRecord(ACCOUNTS, "001C")!!.getBoolean(SyncTarget.LOCAL))
+        }
+    }
+
+    @Test
+    fun test_givenBareNotFoundOnUpdateWrite_whenSyncUpUnderStop_thenFollowsThePolicyAndStops() {
+        for (id in listOf("001A", "001B", "001C")) update(id, modDate = null)
+        sub = { method, url, _ -> if (url.endsWith("001B")) Reply(404, "") else defaultSub(method) }
+
+        val sync = runQueueSync(QueueSyncUpTarget(onPermanentError = PermanentErrorPolicy.STOP))
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        assertEquals(listOf("PENDING"), statuses())
+        assertEquals("001B", queueEntries().getJSONObject(0).getString(SyncQueue.RECORD_ID))
+        assertEquals(1, queueEntries().getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+    }
+
+    @Test
+    fun test_givenMemberRewrittenDuringTheLookupsWithAConflictAnswer_whenSyncUp_thenNoOutcomeAppliedAndBatchRebuilt() {
+        for (id in listOf("001A", "001B", "001C")) update(id)
+        var lookups = 0
+        sub = { method, url, _ ->
+            if (method == "GET" && url.contains("001B")) {
+                lookups++
+                Reply(200, """{"LastModifiedDate":"${if (lookups == 1) NEWER_TS else OLDER_TS}"}""")
+            } else {
+                defaultSub(method)
+            }
+        }
+        var rewritten = false
+        client.onRequest = {
+            if (!rewritten && it.path.endsWith("/composite")) {
+                rewritten = true
+                val entry = queueEntries().getJSONObject(1)
+                entry.put(SyncQueue.CHANGES, JSONObject().put("Name", "changed"))
+                store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(2, lookups)
+        assertEquals(listOf("PATCH Account/001A", "PATCH Account/001B", "PATCH Account/001C"), calls.last())
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
     fun test_givenOverwriteUpdateOfRecordDeletedOnServer_whenSyncUp_thenSentAloneWithRecoveryAndDeletesBatchAroundIt() {
         for (id in listOf("001D1", "001D2", "001D3", "001D4")) insertCleanRecord(ACCOUNTS, id, null)
         manager.deleteLocal(ACCOUNTS, "001D1")
