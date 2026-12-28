@@ -71,7 +71,7 @@ class QueueBatchedReplayTest {
     /** Every request received, in order: the sub-requests of a Composite request together, a single request alone as `single ...` */
     private val calls = mutableListOf<List<String>>()
     private var sub: (method: String, url: String, body: JSONObject?) -> Reply = { method, _, _ -> defaultSub(method) }
-    private var envelope: ((JSONArray) -> Reply)? = null
+    private var envelope: ((JSONArray) -> Reply?)? = null
     private var createCounter = 0
 
     @Before
@@ -857,6 +857,41 @@ class QueueBatchedReplayTest {
     }
 
     @Test
+    fun test_givenWholeLookupFailsWhileFirstEntryRewrittenOrRemoved_whenSyncUp_thenNoAttemptChargedAndBatchRebuilt() {
+        for (removeIt in listOf(false, true)) {
+            tearDown()
+            setUp()
+            calls.clear()
+            for (id in listOf("001A", "001B", "001C")) update(id)
+            var failed = false
+            envelope = {
+                if (failed) {
+                    null
+                } else {
+                    failed = true
+                    val entry = queueEntries().getJSONObject(0)
+                    if (removeIt) {
+                        store.delete(SyncQueue.QUEUE_SOUP, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+                    } else {
+                        entry.put(SyncQueue.CHANGES, JSONObject().put("Name", "changed"))
+                        store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+                    }
+                    Reply(503, "")
+                }
+            }
+
+            val sync = runQueueSync()
+
+            assertEquals("removed=$removeIt", SyncState.Status.DONE, sync.status)
+            assertEquals(3, calls.size)
+            assertEquals(3, calls[0].size)
+            assertEquals(if (removeIt) 2 else 3, calls[1].size)
+            assertTrue(calls[2].all { it.startsWith("PATCH ") })
+            assertEquals(0, queueEntries().length())
+        }
+    }
+
+    @Test
     fun test_givenOverwriteUpdateOfRecordDeletedOnServer_whenSyncUp_thenSentAloneWithRecoveryAndDeletesBatchAroundIt() {
         for (id in listOf("001D1", "001D2", "001D3", "001D4")) insertCleanRecord(ACCOUNTS, id, null)
         manager.deleteLocal(ACCOUNTS, "001D1")
@@ -1055,7 +1090,7 @@ class QueueBatchedReplayTest {
         }
         val subs = request.requestBodyAsJson.getJSONArray("compositeRequest")
         calls.add((0 until subs.length()).map { k -> subs.getJSONObject(k).let { tail(it.getString("method"), it.getString("url")) } })
-        envelope?.let { return it(subs) }
+        envelope?.invoke(subs)?.let { return it }
         val out = JSONArray()
         for (k in 0 until subs.length()) {
             val s = subs.getJSONObject(k)

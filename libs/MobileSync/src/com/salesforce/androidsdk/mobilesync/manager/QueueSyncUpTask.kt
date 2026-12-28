@@ -794,8 +794,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                     )
                 )
             } catch (e: Exception) {
-                // Only the first entry that took part in the lookup is blamed
+                // Only the first entry that took part in the lookup is blamed, if it is still what the batch was built with
                 val blamed = chunk[0].first
+                val current = SyncQueue.readEntry(store, blamed.entryId)
+                if (current == null || !sameEntry(current, blamed.entry)) return null
                 recordFailure(target, blamed.entryId, blamed.entry, e.message ?: e.toString())
                 throw e
             }
