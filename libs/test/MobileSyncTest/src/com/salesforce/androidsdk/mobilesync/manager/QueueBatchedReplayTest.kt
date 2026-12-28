@@ -352,6 +352,33 @@ class QueueBatchedReplayTest {
     }
 
     @Test
+    fun test_givenConflictOnLaterMemberAndRecordErrorOnEarlierWrite_whenSyncUpUnderStop_thenSyncStopsAndTheConflictIsParked() {
+        for (id in listOf("001A", "001B")) update(id)
+        sub = { method, url, _ ->
+            when {
+                method == "GET" && url.contains("001B") -> Reply(200, """{"LastModifiedDate":"$NEWER_TS"}""")
+                else -> defaultSub(method)
+            }
+        }
+        // The only survivor of the lookups is written alone
+        singleReply = { r ->
+            if (r.method == RestRequest.RestMethod.PATCH && r.path.endsWith("001A")) Reply(400, """[{"errorCode":"INVALID_FIELD","message":"No such column"}]""") else null
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget(onPermanentError = PermanentErrorPolicy.STOP))
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        val remaining = queueEntries()
+        assertEquals(listOf("001A", "001B"), (0 until remaining.length()).map { remaining.getJSONObject(it).getString(SyncQueue.RECORD_ID) })
+        // A follows the STOP rule: it stays pending with its attempt charged
+        assertEquals("PENDING", remaining.getJSONObject(0).getString(SyncQueue.STATUS))
+        assertEquals(1, remaining.getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+        // B's conflict decision was persisted before the writes, so it is parked although the sync stopped
+        assertEquals("PARKED", remaining.getJSONObject(1).getString(SyncQueue.STATUS))
+        assertEquals(CONFLICT_ERROR, remaining.getJSONObject(1).getString(SyncQueue.LAST_ERROR))
+    }
+
+    @Test
     fun test_givenOneSurvivorOfTheLookups_whenSyncUp_thenSentAloneWithoutSecondLookup() {
         for (id in listOf("001A", "001B")) update(id)
         sub = { method, url, _ ->
