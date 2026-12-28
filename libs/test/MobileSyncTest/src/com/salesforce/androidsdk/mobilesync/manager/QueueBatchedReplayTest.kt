@@ -92,6 +92,7 @@ class QueueBatchedReplayTest {
     fun tearDown() {
         QueueSyncUpTask.afterBatchBuilt = null
         QueueSyncUpTask.afterQueueRead = null
+        QueueSyncUpTask.beforeRowRemapWrite = null
         QueueSyncUpTarget.defaultMaxBatchSize = QueueSyncUpTarget.MAX_BATCH_SIZE
         SyncManager.reset()
         MobileSyncSDKManager.getInstance().removeGlobalSmartStore(DB_NAME)
@@ -118,6 +119,9 @@ class QueueBatchedReplayTest {
         assertEquals(25, QueueSyncUpTarget(json.put("maxBatchSize", 99)).maxBatchSize)
         assertEquals(1, QueueSyncUpTarget(json.put("maxBatchSize", 0)).maxBatchSize)
         assertEquals(25, QueueSyncUpTarget(json.put("maxBatchSize", "many")).maxBatchSize)
+        // A value that is not an integer is not truncated
+        assertEquals(25, QueueSyncUpTarget(json.put("maxBatchSize", 2.7)).maxBatchSize)
+        assertEquals(7, QueueSyncUpTarget(json.put("maxBatchSize", 7.0)).maxBatchSize)
     }
 
     @Test
@@ -901,6 +905,40 @@ class QueueBatchedReplayTest {
         val remaining = queueEntries()
         assertEquals(listOf("CREATE", "UPDATE", "UPDATE"), (0 until 3).map { remaining.getJSONObject(it).getString(SyncQueue.KIND) })
         assertEquals(listOf(0, 1, 0), (0 until 3).map { remaining.getJSONObject(it).getInt(SyncQueue.ATTEMPTS) })
+    }
+
+    @Test
+    fun test_givenCreateOutcomePersistedDuringTheDrain_whenLaterMemberIsPersisted_thenTheCreateIsNoLongerInFlight() {
+        manager.createLocal(ACCOUNTS, account("local_x"))
+        manager.createLocal(ACCOUNTS, account("local_z"))
+        manager.createLocal(CONTACTS, contact("local_c"), LocalParent(ACCOUNTS, "local_z", "AccountId"))
+        var inFlightDuringDrain: Boolean? = null
+        // Reached while the outcome of the second create is persisted: the first one is already persisted
+        QueueSyncUpTask.beforeRowRemapWrite = { _, _ ->
+            QueueSyncUpTask.beforeRowRemapWrite = null
+            inFlightDuringDrain = SyncQueue.isInFlight(store, ACCOUNTS, "local_x")
+        }
+
+        val sync = runQueueSync()
+
+        QueueSyncUpTask.beforeRowRemapWrite = null
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("POST Account", "POST Account"), calls[0])
+        // Freed as soon as the outcome was persisted, not at the end of the batch
+        assertEquals(false, inFlightDuringDrain)
+    }
+
+    @Test
+    fun test_givenUpdateOfALocalIdRecord_whenSyncUp_thenItIsNotBatched() {
+        update("001A", modDate = null)
+        insertCleanRecord(ACCOUNTS, "local_u", null)
+        manager.updateLocal(ACCOUNTS, "local_u", JSONObject().put("Name", "new"))
+        update("001B", modDate = null)
+
+        runQueueSync()
+
+        assertEquals(single("PATCH Account/001A"), calls.first())
+        assertTrue(calls.none { it.size > 1 && it.any { line -> line.contains("local_u") } })
     }
 
     @Test

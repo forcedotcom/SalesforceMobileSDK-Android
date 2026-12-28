@@ -151,7 +151,14 @@ open class QueueSyncUpTarget : SyncUpTarget {
         }
         maxBatchSize = when (val max = target.opt(MAX_BATCH_SIZE_KEY)) {
             null, JSONObject.NULL -> defaultMaxBatchSize
-            is Number -> max.toDouble().let { if (it.isNaN()) defaultMaxBatchSize else it.coerceIn(1.0, MAX_BATCH_SIZE.toDouble()).toInt() }
+            is Number -> max.toDouble().let {
+                if (it.isNaN() || it != Math.floor(it)) {
+                    MobileSyncLogger.w(TAG, "Invalid $MAX_BATCH_SIZE_KEY in persisted target ($max), using $defaultMaxBatchSize")
+                    defaultMaxBatchSize
+                } else {
+                    it.coerceIn(1.0, MAX_BATCH_SIZE.toDouble()).toInt()
+                }
+            }
             else -> {
                 MobileSyncLogger.w(TAG, "Invalid $MAX_BATCH_SIZE_KEY in persisted target ($max), using $defaultMaxBatchSize")
                 defaultMaxBatchSize

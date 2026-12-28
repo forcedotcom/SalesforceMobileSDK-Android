@@ -630,7 +630,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         val soupName = entry.optString(SyncQueue.SOUP_NAME)
         val recordId = mapId(soupName, entry.optString(SyncQueue.RECORD_ID))
         val sobjectType = entry.optString(SyncQueue.SOBJECT_TYPE)
-        if (kind == SyncQueue.Kind.DELETE && SyncTarget.isLocalId(recordId)) return null
+        // A local id is only known to the server once its CREATE is sent: an UPDATE or DELETE of one goes alone
+        if (kind != SyncQueue.Kind.CREATE && SyncTarget.isLocalId(recordId)) return null
         val changes = entry.optJSONObject(SyncQueue.CHANGES)?.let {
             mapChanges(it, target.externalIdFieldName.takeIf { kind == SyncQueue.Kind.CREATE })
         }
@@ -769,6 +770,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         return covered
     }
 
+    /** The reference id of a member in a Composite request: letter-prefixed (the ones of the record based targets are ids) */
+    private fun referenceId(m: Member) = "e${m.entryId}"
+
     private var syncEntryCount = 0
 
     /**
@@ -790,7 +794,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 answers.putAll(
                     CompositeRequestHelper.sendRawCompositeBatch(
                         syncManager, false,
-                        chunk.map { (m, _) -> m.entryId.toString() to target.conflictLookupRequest(syncManager, m.sobjectType, m.recordId) }
+                        chunk.map { (m, _) -> referenceId(m) to target.conflictLookupRequest(syncManager, m.sobjectType, m.recordId) }
                     )
                 )
             } catch (e: Exception) {
@@ -815,7 +819,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             }
             if (!sameEntry(row, m.entry)) return null
             remaining = syncEntryCount - m.index - 1
-            val answer = answers[m.entryId.toString()]
+            val answer = answers[referenceId(m)]
             val check = if (answer == null) {
                 QueueSyncUpTarget.ConflictResult(Outcome.TRANSPORT_ERROR, error = "No answer to the lookup of the modification date")
             } else {
@@ -851,7 +855,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             CompositeRequestHelper.sendRawCompositeBatch(
                 syncManager, false,
                 current.map { (m, row) ->
-                    m.entryId.toString() to target.batchRequest(syncManager, m.kind, m.sobjectType, m.recordId, m.changes, target.isPlainCreate(row))
+                    referenceId(m) to target.batchRequest(syncManager, m.kind, m.sobjectType, m.recordId, m.changes, target.isPlainCreate(row))
                 }
             )
         } catch (e: Exception) {
@@ -861,11 +865,17 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         }
         var stop: Exception? = null
         for ((m, row) in current) {
-            val answer = answers[m.entryId.toString()]
+            val answer = answers[referenceId(m)]
             val result = if (answer == null) {
                 QueueSyncUpTarget.ReplayResult(Outcome.TRANSPORT_ERROR, error = "No answer for the entry in the batch")
             } else {
                 target.batchResult(m.kind, answer.statusCode, answer.body)
+            }
+            // Freed as soon as the outcome is persisted, like for a single send (the caller's finally is the safety net)
+            fun release() {
+                if (m.kind == SyncQueue.Kind.CREATE && registered.remove(m)) {
+                    SyncQueue.clearInFlight(store, m.soupName, m.entry.optString(SyncQueue.RECORD_ID))
+                }
             }
             if (stop != null && result.outcome != Outcome.SUCCESS) {
                 // Not counted as an attempt, but a create the server accepted must be remembered: its record may exist there
@@ -876,16 +886,19 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                         // The successes after it must still be persisted: the sync already fails with the first stop
                     }
                 }
+                release()
                 continue
             }
             remaining = total - m.index - 1
             try {
                 applyResult(
                     target, m.entryId, row, m.kind, m.soupName, m.recordId, m.sobjectType, m.recordEntryId, result,
-                    release = { }
+                    release = ::release
                 )
             } catch (e: Exception) {
                 if (stop == null) stop = e
+            } finally {
+                release()
             }
         }
         // Registrations are cleared by the caller, once every outcome is persisted
