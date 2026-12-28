@@ -33,7 +33,7 @@ clients and installs it process-wide:
   bundled Conscrypt 2.10.0 provider does not offer a `TrustManagerFactory` on the tested devices, so installing
   it process-wide does not change the default trust manager of independent clients (a test asserts this). The test app's network
   security configuration trusts a test CA for `localhost`; tests verify a server certificate signed by that CA is
-  accepted and one from another CA is rejected through the production client builder.
+  accepted through the production client builder, and a self-signed certificate that no trust store contains (the fixture is a self-signed leaf, not a leaf issued by a separate untrusted CA) is rejected.
 - If the bundled provider cannot be initialized, the SDK logs a warning and configures the client explicitly
   with an `SSLContext` from a TLS provider other than its own bundled one, trying each in turn. The fallback does
   not rely on provider order, so it does not pick the bundled provider even if it was already installed
@@ -48,10 +48,10 @@ clients and installs it process-wide:
   (SHA256withECDSA) and `Mac` (HmacSHA256) lookups still work with Android Keystore keys, on the API 31 to 37
   emulators. They do not cover every algorithm or every library; an app with unusual JCA usage can opt out with
   `setBundledConscryptProcessWide(false)`.
-- **Early settings never promote.** `setBundledConscryptEnabled` and `setBundledConscryptProcessWide` do not install the provider before `HttpAccess.init` runs or the first client builder is created (promotion is allowed from then on, and later settings changes apply immediately). An app that opts out of the process-wide install early therefore cannot leave other libraries holding factories from a provider promoted in between. Covered by tests.
+- **Early settings never promote.** `setBundledConscryptEnabled` and `setBundledConscryptProcessWide` do not install the provider before `HttpAccess.init` runs or the first client builder is created (creating any builder counts, even while Conscrypt is disabled or when the scoped setup fails, though a failed builder never promotes by itself; promotion is allowed from then on, and later settings changes apply immediately). An app that opts out of the process-wide install early therefore cannot leave other libraries holding factories from a provider promoted in between. Covered by tests.
 - **Independent clients.** Tests with the provider promoted check that a plain `OkHttpClient` and an unqualified
   `SSLContext.getInstance("TLS")` initialized without trust managers accept a certificate from the test app's
-  network security configuration and reject one from another CA.
+  network security configuration and reject a self-signed certificate that no trust store contains.
 - **Feature flags are the last observed state.** `CS` and `CP` are refreshed when SDK code runs (settings changes,
   `HttpAccess.init`, client creation). If an app removes or replaces the provider through `java.security.Security`
   while clients are cached, requests keep reporting the last observed state until the SDK refreshes it.
@@ -136,4 +136,4 @@ only after `SalesforceSDKManager` is initialized.
 `HttpAccessConscryptTest` (network security configuration trust, no-device-provider fallback, default-on, default process-wide install, opt-out, turning process-wide off, untrusted certificate
 rejected with a certificate error, the `CS`/`CP` feature flags, ownership of the process-wide provider (SDK-installed vs app-installed), the fallback when the bundled setup fails, `cloudflare.com/cdn-cgi/trace` reporting `kex=X25519MLKEM768`) in `libs/test/SalesforceSDKTest`. Run
 them on an emulator or device with
-`./gradlew :libs:SalesforceSDK:connectedAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.salesforce.androidsdk.auth.HttpAccessConscryptTest`.
+`./gradlew :libs:SalesforceSDK:connectedAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=com.salesforce.androidsdk.auth.HttpAccessConscryptTest,com.salesforce.androidsdk.auth.HttpAccessTlsTest` (both classes, comma-separated).

@@ -92,15 +92,28 @@ class HttpAccessConscryptTest {
         HttpAccess.forceBundledConfigureFailure = false
         HttpAccess.setBundledConscryptEnabled(originalEnabled)
         HttpAccess.setBundledConscryptProcessWide(originalProcessWide)
-        // Restore the exact provider objects in their original order (identity, not names).
-        val current = Security.getProviders()
-        if (current.size != originalProviders.size || current.indices.any { current[it] !== originalProviders[it] }) {
-            current.forEach { Security.removeProvider(it.name) }
-            originalProviders.forEachIndexed { index, provider -> Security.insertProviderAt(provider, index + 1) }
-        }
+        HttpAccess.afterScopedSetupHook = null
+        restoreProviders()
         // The providers were changed directly: restore the scoped state (CS) and reconcile the flags (CP).
         HttpAccess.restoreBundledConscryptInUse(originalInUse)
         HttpAccess.refreshFeatureFlags()
+    }
+
+    /**
+     * Restores the provider list captured in setUp (identity, not names) changing only what differs, so that
+     * platform providers that were never touched stay registered for background TLS/JCA lookups meanwhile.
+     */
+    private fun restoreProviders() {
+        // Drop providers that were not there originally (SDK- or test-installed ones).
+        Security.getProviders().filter { current -> originalProviders.none { it === current } }
+            .forEach { Security.removeProvider(it.name) }
+        originalProviders.forEachIndexed { index, provider ->
+            val current = Security.getProviders()
+            if (current.getOrNull(index) !== provider) {
+                if (current.any { it === provider }) Security.removeProvider(provider.name)
+                Security.insertProviderAt(provider, index + 1)
+            }
+        }
     }
 
     @Test
@@ -378,6 +391,41 @@ class HttpAccessConscryptTest {
         HttpAccess.forceBundledSetupFailure = true
         httpAccess.createNewClientBuilder()
         assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+    }
+
+    @Test
+    fun test_givenBuilderSucceededAndAnotherFailsBeforePromotion_whenBothFinish_thenProviderIsNotReinstalledByTheFirst() {
+        var failing: Thread? = null
+        var failingState: Thread.State? = null
+        HttpAccess.afterScopedSetupHook = Runnable {
+            // Runs inside the first builder, after its scoped setup succeeded and before its promotion decision.
+            HttpAccess.afterScopedSetupHook = null
+            HttpAccess.forceBundledConfigureFailure = true
+            failing = Thread { httpAccess.createNewClientBuilder() }.also { it.start() }
+            failing!!.join(1000)
+            failingState = failing!!.state
+        }
+        httpAccess.createNewClientBuilder()
+        failing!!.join(10000)
+        assertFalse("The failing builder must not finish while the first holds the lock", failingState == Thread.State.TERMINATED)
+        assertEquals(Thread.State.BLOCKED, failingState)
+        assertFalse(failing!!.isAlive)
+        // The failure came last, so the provider must be withdrawn and not reinstalled by the first builder.
+        assertNull(Security.getProvider(CONSCRYPT))
+    }
+
+    @Test
+    fun test_givenBeforeInit_whenFirstBuilderCreatedWhileDisabled_thenReEnablingPromotes() {
+        val previous = HttpAccess.setProcessWidePromotionAllowed(false)
+        try {
+            HttpAccess.setBundledConscryptEnabled(false)
+            httpAccess.createNewClientBuilder()
+            assertNull(Security.getProvider(CONSCRYPT))
+            HttpAccess.setBundledConscryptEnabled(true)
+            assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
+        } finally {
+            HttpAccess.setProcessWidePromotionAllowed(previous)
+        }
     }
 
     // Settings calls made before the SDK initializes HttpAccess must not promote the provider.

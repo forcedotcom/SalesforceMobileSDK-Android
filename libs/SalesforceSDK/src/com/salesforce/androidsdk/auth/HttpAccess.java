@@ -121,6 +121,10 @@ public class HttpAccess {
         return previous;
     }
 
+    /** Test hook: runs between a successful scoped setup and the promotion decision, while the lock is held. */
+    @VisibleForTesting
+    static volatile Runnable afterScopedSetupHook = null;
+
     // Bundled Conscrypt provider; created lazily.
     private static Provider conscryptProvider;
 
@@ -395,16 +399,27 @@ public class HttpAccess {
                 .connectTimeout(CONNECT_TIMEOUT, TimeUnit.SECONDS)
                 .readTimeout(READ_TIMEOUT, TimeUnit.SECONDS)
                 .addNetworkInterceptor(new UserAgentInterceptor());
-        if (bundledConscryptEnabled) {
-            // Not promoted again after a failure of the scoped setup: the failure may just have withdrawn
-            // the provider, and a factory-only trial could install it again while this builder fell back.
-            if (applyBundledConscrypt(builder)) {
-                processWidePromotionAllowed = true;
-                updateProcessWideProvider();
+        // One lock for the scoped setup and the promotion decision that follows it. Without it, a builder that
+        // succeeded could be overtaken by another builder whose provider-level failure withdraws the provider,
+        // and the first would then reinstall it on the strength of a factory-only trial. (The monitor is
+        // reentrant: the methods called below are static synchronized on the same class.)
+        synchronized (HttpAccess.class) {
+            // Creating any builder ends the "before the SDK started using HttpAccess" phase, whether or not
+            // bundled Conscrypt is enabled or its setup succeeds, so a later settings change can promote.
+            processWidePromotionAllowed = true;
+            if (bundledConscryptEnabled) {
+                // Not promoted after a failure of the scoped setup: the failure may just have withdrawn
+                // the provider, and a factory-only trial could install it again while this builder fell back.
+                if (applyBundledConscrypt(builder)) {
+                    if (afterScopedSetupHook != null) {
+                        afterScopedSetupHook.run();
+                    }
+                    updateProcessWideProvider();
+                }
+            } else {
+                // Corrects the feature flags if a builder in flight published them before the opt-out.
+                updateFeatureFlags();
             }
-        } else {
-            // Corrects the feature flags if a builder in flight published them before the opt-out.
-            updateFeatureFlags();
         }
         return builder;
     }
