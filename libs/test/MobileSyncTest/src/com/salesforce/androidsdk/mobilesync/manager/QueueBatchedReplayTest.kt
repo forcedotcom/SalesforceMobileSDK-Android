@@ -857,38 +857,50 @@ class QueueBatchedReplayTest {
     }
 
     @Test
-    fun test_givenWholeLookupFailsWhileFirstEntryRewrittenOrRemoved_whenSyncUp_thenNoAttemptChargedAndBatchRebuilt() {
+    fun test_givenWholeLookupFailsWhileFirstParticipantRewrittenOrRemoved_whenSyncUp_thenNoAttemptChargedNothingWrittenAndSyncFails() {
         for (removeIt in listOf(false, true)) {
             tearDown()
             setUp()
             calls.clear()
             for (id in listOf("001A", "001B", "001C")) update(id)
-            var failed = false
             envelope = {
-                if (failed) {
-                    null
+                val entry = queueEntries().getJSONObject(0)
+                if (removeIt) {
+                    store.delete(SyncQueue.QUEUE_SOUP, entry.getLong(SmartStore.SOUP_ENTRY_ID))
                 } else {
-                    failed = true
-                    val entry = queueEntries().getJSONObject(0)
-                    if (removeIt) {
-                        store.delete(SyncQueue.QUEUE_SOUP, entry.getLong(SmartStore.SOUP_ENTRY_ID))
-                    } else {
-                        entry.put(SyncQueue.CHANGES, JSONObject().put("Name", "changed"))
-                        store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
-                    }
-                    Reply(503, "")
+                    entry.put(SyncQueue.CHANGES, JSONObject().put("Name", "changed"))
+                    store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
                 }
+                Reply(503, "")
             }
 
-            val sync = runQueueSync()
+            val sync = runQueueSync(QueueSyncUpTarget(maxAttempts = 1))
 
-            assertEquals("removed=$removeIt", SyncState.Status.DONE, sync.status)
-            assertEquals(3, calls.size)
-            assertEquals(3, calls[0].size)
-            assertEquals(if (removeIt) 2 else 3, calls[1].size)
-            assertTrue(calls[2].all { it.startsWith("PATCH ") })
-            assertEquals(0, queueEntries().length())
+            assertEquals("removed=$removeIt", SyncState.Status.FAILED, sync.status)
+            assertEquals(1, calls.size)
+            assertTrue(calls[0].all { it.startsWith("GET ") })
+            val remaining = queueEntries()
+            assertEquals(if (removeIt) 2 else 3, remaining.length())
+            assertTrue((0 until remaining.length()).all {
+                remaining.getJSONObject(it).getString(SyncQueue.STATUS) == "PENDING" && remaining.getJSONObject(it).getInt(SyncQueue.ATTEMPTS) == 0
+            })
         }
+    }
+
+    @Test
+    fun test_givenLeadingCreateThenUpdates_whenWholeLookupFails_thenOnlyTheFirstLookupParticipantIsCharged() {
+        manager.createLocal(ACCOUNTS, account("local_x"))
+        for (id in listOf("001A", "001B")) update(id)
+        envelope = { subs -> if (subs.getJSONObject(0).getString("method") == "GET") Reply(503, "") else null }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        assertEquals(1, calls.size)
+        assertTrue(calls[0].all { it.startsWith("GET ") })
+        val remaining = queueEntries()
+        assertEquals(listOf("CREATE", "UPDATE", "UPDATE"), (0 until 3).map { remaining.getJSONObject(it).getString(SyncQueue.KIND) })
+        assertEquals(listOf(0, 1, 0), (0 until 3).map { remaining.getJSONObject(it).getInt(SyncQueue.ATTEMPTS) })
     }
 
     @Test
