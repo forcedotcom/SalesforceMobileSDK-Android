@@ -260,6 +260,40 @@ class LoginActivityTest {
     }
 
     /**
+     * The admin tab must launch with the snapshot stored beside the already-built URL, so its
+     * server/config/verifier/client ID are those that produced the URL (not live ViewModel reads).
+     */
+    @Test
+    fun launchLoginForAdminsAction_usesPendingLaunchAttemptSnapshot() {
+        val testUrl = "https://example.com/services/oauth2/authorize"
+        val snapshot = LoginViewModel.LaunchAttemptSnapshot(
+            loginServerUrl = "https://example.com",
+            oAuthConfig = com.salesforce.androidsdk.config.OAuthConfig("snap-key", "snap://cb"),
+            codeVerifier = "snap-verifier",
+            pendingCredentialsId = "snap-cred",
+            resolvedConsumerKey = "snap-key",
+        )
+        val browserCustomTabUrl = mockk<MediatorLiveData<String>>()
+        every { browserCustomTabUrl.value } returns testUrl
+        val selectedServer = mockk<MediatorLiveData<String>>()
+        every { selectedServer.value } returns "https://example.com"
+        val viewModel = mockk<LoginViewModel>(relaxed = true)
+        every { viewModel.browserCustomTabUrl } returns browserCustomTabUrl
+        every { viewModel.selectedServer } returns selectedServer
+        every { viewModel.pendingLaunchAttemptSnapshot } returns snapshot
+
+        val activity = mockk<LoginActivity>(relaxed = true)
+        every { activity.viewModel } returns viewModel
+        every { activity.launchLoginForAdminsAction() } answers { callOriginal() }
+
+        activity.launchLoginForAdminsAction()
+
+        verify(exactly = 1) {
+            activity.launchBrowserCustomTab(eq(testUrl), any(), eq(true), eq(snapshot))
+        }
+    }
+
+    /**
      * Phase 2 of Welcome Discovery: viewModel.selectedServer is the discovered My Domain (even
      * though LoginServerManager still has the Welcome URL selected).  Login for Admin is valid
      * here and MUST launch the Custom Tab.  Regression guard: keying the no-op off
