@@ -780,10 +780,10 @@ open class LoginViewModel(
             val webServerFlow = useWebServerFlow(sdkManager, attestationTransaction.enabled)
             val codeChallenge = getSHA256Hash(codeVerifier)
 
-            addDpopJktIfNeeded(server, sdkManager, additionalParameters)
-
-            // Read the credential ID right after addDpopJktIfNeeded so it stays paired with dpop_jkt in the URL.
-            val capturedPendingCredentialsId = pendingCredentialsIdentifier
+            // The credential ID the DPoP step used to derive dpop_jkt, returned (not re-read from the
+            // shared slot, which an earlier login's completion can clear) so the snapshot's ID always
+            // matches the thumbprint in this request's URL. Null when no dpop_jkt was added.
+            val capturedPendingCredentialsId = addDpopJktIfNeeded(server, sdkManager, additionalParameters)
 
             val webServerAuthorizationUrl = OAuth2.getAuthorizationUrl(
                 /* useWebServerAuthentication = */ true,
@@ -985,12 +985,16 @@ open class LoginViewModel(
      * Whether DPoP is enabled is determined by [dpopOverride] when set (a per-call intent for
      * a pending token migration), falling back to [SalesforceSDKManager.useDPoP] otherwise —
      * the normal-login path never sets [dpopOverride], so its gating is unchanged.
+     *
+     * @return The credential ID whose key produced the `dpop_jkt` added to [params], or null when
+     * no `dpop_jkt` was added. Callers must use this value rather than re-reading the shared
+     * [pendingCredentialsIdentifier] slot, which an earlier login's completion can clear.
      */
     private fun addDpopJktIfNeeded(
         server: String,
         sdkManager: SalesforceSDKManager,
         params: MutableMap<String, String>,
-    ) {
+    ): String? {
         // Welcome Discovery is a pre-authentication host, not a resource server — never attach
         // dpop_jkt there. Belt-and-suspenders guard: generateAuthorizationUrl is not called for
         // the discovery URL today (reloadWebView short-circuits it), but this prevents a stale
@@ -1006,9 +1010,9 @@ open class LoginViewModel(
                 }
             }
             pendingCredentialsIdentifier = null
-            return
+            return null
         }
-        runCatching {
+        return runCatching {
             val credId = pendingCredentialsIdentifier
                 ?: java.util.UUID.randomUUID().toString().also { pendingCredentialsIdentifier = it }
             val alias = DPoPKeyManager.aliasForCredentialsIdentifier(credId)
@@ -1016,9 +1020,10 @@ open class LoginViewModel(
             val thumbprint = DPoPProofBuilder.jwkThumbprint(keyPair.public as ECPublicKey)
             params["dpop_jkt"] = thumbprint
             i(TAG, "DPoP binding at /authorize: scope=$credId jkt=$thumbprint")
+            credId
         }.onFailure { t ->
             android.util.Log.w(TAG, "Failed to compute dpop_jkt for /authorize; proceeding without it", t)
-        }
+        }.getOrNull()
     }
 
     companion object {

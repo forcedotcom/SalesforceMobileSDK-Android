@@ -40,6 +40,7 @@ import com.salesforce.androidsdk.app.Features.FEATURE_AUTH_TYPE_WEB_SERVER_HYBRI
 import com.salesforce.androidsdk.app.Features.FEATURE_AUTH_TYPE_WEB_SERVER_NON_HYBRID
 import com.salesforce.androidsdk.app.SalesforceSDKManager
 import com.salesforce.androidsdk.auth.dpop.DPoPKeyManager
+import com.salesforce.androidsdk.auth.dpop.DPoPProofBuilder
 import com.salesforce.androidsdk.config.BootConfig
 import com.salesforce.androidsdk.config.LoginServerManager.LoginServer
 import com.salesforce.androidsdk.config.LoginServerManager.WELCOME_LOGIN_URL
@@ -590,6 +591,58 @@ class LoginViewModelTest {
         assert(thumbprint.matches(Regex("[A-Za-z0-9_-]{43}"))) {
             "dpop_jkt must be 43-char base64url RFC 7638 thumbprint, got: '$thumbprint'"
         }
+    }
+
+    private fun browserSdkManagerMock(dpop: Boolean) = mockk<SalesforceSDKManager>(relaxed = true).also {
+        every { it.isDebugBuild } returns false
+        every { it.useHybridAuthentication } returns false
+        every { it.isBrowserLoginEnabled } returns true
+        every { it.appConfigForLoginHost } returns { _ -> null }
+        every { it.debugOverrideAppConfig } returns null
+        every { it.useDPoP } returns dpop
+    }
+
+    /**
+     * Spec: the snapshot's credential ID is the one the DPoP step used for dpop_jkt, not a later
+     * read of the shared slot. An earlier login clearing the slot inside the DPoP step (after the
+     * thumbprint is computed) must not leave the URL with dpop_jkt and the snapshot without its ID.
+     */
+    @Test
+    fun generateAuthorizationUrl_dpopJktAndSnapshotCredentialId_match_whenSlotClearedDuringGeneration() {
+        val snapshots = mutableListOf<LoginViewModel.LaunchAttemptSnapshot>()
+        val urls = mutableListOf<String>()
+        viewModel.onBrowserCustomTabReady = { u, snap -> urls.add(u); snapshots.add(snap) }
+
+        mockkObject(DPoPProofBuilder)
+        try {
+            every { DPoPProofBuilder.jwkThumbprint(any()) } answers {
+                viewModel.pendingCredentialsIdentifier = null  // earlier login's completion clears the slot
+                callOriginal()
+            }
+            runBlocking { viewModel.generateAuthorizationUrl("https://myorg.my.salesforce.com", browserSdkManagerMock(true)) }
+        } finally {
+            unmockkObject(DPoPProofBuilder)
+        }
+
+        val credId = snapshots.single().pendingCredentialsId
+        assertNotNull("snapshot must carry the credential ID used for dpop_jkt", credId)
+        val expected = DPoPProofBuilder.jwkThumbprint(
+            DPoPKeyManager.generateOrLoadKeyPair(DPoPKeyManager.aliasForCredentialsIdentifier(credId!!)).public as java.security.interfaces.ECPublicKey
+        )
+        assertEquals(expected, urls.single().toUri().getQueryParameter("dpop_jkt"))
+    }
+
+    @Test
+    fun generateAuthorizationUrl_nonDpop_snapshotCredentialIdNull_evenIfAnotherAttemptPublishedOne() {
+        val snapshots = mutableListOf<LoginViewModel.LaunchAttemptSnapshot>()
+        val urls = mutableListOf<String>()
+        viewModel.onBrowserCustomTabReady = { u, snap -> urls.add(u); snapshots.add(snap) }
+        viewModel.pendingCredentialsIdentifier = "another-attempt"
+
+        runBlocking { viewModel.generateAuthorizationUrl("https://myorg.my.salesforce.com", browserSdkManagerMock(false)) }
+
+        assertNull(urls.single().toUri().getQueryParameter("dpop_jkt"))
+        assertNull(snapshots.single().pendingCredentialsId)
     }
 
     @Test
