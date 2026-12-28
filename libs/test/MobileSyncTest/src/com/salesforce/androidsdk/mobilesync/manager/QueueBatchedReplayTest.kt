@@ -241,6 +241,59 @@ class QueueBatchedReplayTest {
     }
 
     @Test
+    fun test_givenLaterEntryIsTheRecordAnEarlierMemberPointsToInItsChanges_whenSyncUp_thenNotInTheSameBatch() {
+        insertCleanRecord(ACCOUNTS, "001A", null)
+        insertCleanRecord(ACCOUNTS, "001P", null)
+        manager.updateLocal(ACCOUNTS, "001A", JSONObject().put("ParentId", "001P"))
+        manager.updateLocal(ACCOUNTS, "001P", JSONObject().put("Name", "new-001P"))
+        update("001C", modDate = null)
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // The later entry waits for the outcome of the earlier one; the entries after it are batched again
+        assertEquals(listOf(single("PATCH Account/001A"), listOf("PATCH Account/001P", "PATCH Account/001C")), calls)
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenLaterEntryIsTheParentRefOfAnEarlierMember_whenSyncUp_thenNotInTheSameBatch() {
+        insertCleanRecord(ACCOUNTS, "001P", null)
+        manager.createLocal(CONTACTS, contact("local_c"), LocalParent(ACCOUNTS, "001P", "AccountId"))
+        // Only the parentRef is left to point to the parent
+        val child = queueEntries().getJSONObject(0)
+        child.put(SyncQueue.CHANGES, child.getJSONObject(SyncQueue.CHANGES).apply { remove("AccountId") })
+        store.update(SyncQueue.QUEUE_SOUP, child, child.getLong(SmartStore.SOUP_ENTRY_ID))
+        assertEquals("001P", child.getString(SyncQueue.PARENT_REF))
+        manager.updateLocal(ACCOUNTS, "001P", JSONObject().put("Name", "new-001P"))
+        update("001C", modDate = null)
+        client.nextIds.add("003SC")
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf(single("POST Contact"), listOf("PATCH Account/001P", "PATCH Account/001C")), calls)
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenLookupAndWriteBatches_whenSyncUp_thenNoCompositeBodySetsCollateSubrequestsToTrue() {
+        for (id in listOf("001A", "001B", "001C")) update(id)
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(2, calls.size)
+        assertTrue(calls[0].all { it.startsWith("GET ") })
+        assertTrue(calls[1].all { it.startsWith("PATCH ") })
+        val composites = client.requests.filter { it.path.endsWith("/composite") }
+        assertEquals(2, composites.size)
+        for (request in composites) {
+            assertFalse(request.requestBodyAsJson.optBoolean("collateSubrequests", false))
+        }
+    }
+
+    @Test
     fun test_givenDeleteOfLocalIdInTheSpan_whenSyncUp_thenCompletedLocallyAndBatchFlushedAroundIt() {
         update("001A", modDate = null)
         val row = JSONObject().put("Id", "local_z").put("Name", "z").put("attributes", JSONObject().put("type", "Account"))
@@ -892,33 +945,40 @@ class QueueBatchedReplayTest {
     }
 
     @Test
-    fun test_givenWholeLookupFailsWhileFirstParticipantRewrittenOrRemoved_whenSyncUp_thenNoAttemptChargedNothingWrittenAndSyncFails() {
+    fun test_givenWholeLookupFailsWhileFirstParticipantRewrittenOrRemoved_whenSyncUp_thenNoAttemptChargedNothingParkedAndReplayRestartsAtTheEntry() {
         for (removeIt in listOf(false, true)) {
             tearDown()
             setUp()
             calls.clear()
             for (id in listOf("001A", "001B", "001C")) update(id)
+            var failed = false
             envelope = {
-                val entry = queueEntries().getJSONObject(0)
-                if (removeIt) {
-                    store.delete(SyncQueue.QUEUE_SOUP, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+                if (failed) {
+                    null
                 } else {
-                    entry.put(SyncQueue.CHANGES, JSONObject().put("Name", "changed"))
-                    store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+                    failed = true
+                    val entry = queueEntries().getJSONObject(0)
+                    if (removeIt) {
+                        store.delete(SyncQueue.QUEUE_SOUP, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+                    } else {
+                        entry.put(SyncQueue.CHANGES, JSONObject().put("Name", "changed"))
+                        store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+                    }
+                    Reply(503, "")
                 }
-                Reply(503, "")
             }
 
             val sync = runQueueSync(QueueSyncUpTarget(maxAttempts = 1))
 
-            assertEquals("removed=$removeIt", SyncState.Status.FAILED, sync.status)
-            assertEquals(1, calls.size)
-            assertTrue(calls[0].all { it.startsWith("GET ") })
-            val remaining = queueEntries()
-            assertEquals(if (removeIt) 2 else 3, remaining.length())
-            assertTrue((0 until remaining.length()).all {
-                remaining.getJSONObject(it).getString(SyncQueue.STATUS) == "PENDING" && remaining.getJSONObject(it).getInt(SyncQueue.ATTEMPTS) == 0
-            })
+            // The failed lookup blamed nobody (maxAttempts = 1 would have parked the entry): the replay restarted and went on
+            assertEquals("removed=$removeIt", SyncState.Status.DONE, sync.status)
+            val first = listOf("GET Account/001A?fields=LastModifiedDate", "GET Account/001B?fields=LastModifiedDate", "GET Account/001C?fields=LastModifiedDate")
+            val ids = if (removeIt) listOf("001B", "001C") else listOf("001A", "001B", "001C")
+            assertEquals(
+                listOf(first, ids.map { "GET Account/$it?fields=LastModifiedDate" }, ids.map { "PATCH Account/$it" }),
+                calls
+            )
+            assertEquals(0, queueEntries().length())
         }
     }
 
