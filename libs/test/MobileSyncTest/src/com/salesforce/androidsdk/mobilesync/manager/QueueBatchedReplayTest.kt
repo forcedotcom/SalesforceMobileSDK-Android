@@ -431,6 +431,147 @@ class QueueBatchedReplayTest {
 
     // endregion
 
+    // region In-flight batches, run state, envelope and lookup failures
+
+    @Test
+    fun test_givenDeleteLocalOfCreateInBatchInFlight_whenSyncUp_thenQueuedDeleteSentByNextSyncAndIdRemapped() {
+        manager.createLocal(ACCOUNTS, account("local_x"))
+        manager.createLocal(ACCOUNTS, account("local_y"))
+        var done = false
+        client.onRequest = {
+            if (!done && it.path.endsWith("/composite")) {
+                done = true
+                manager.deleteLocal(ACCOUNTS, "local_x")
+            }
+        }
+
+        val first = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, first.status)
+        assertEquals(listOf(listOf("POST Account", "POST Account")), calls)
+        val remaining = queueEntries()
+        assertEquals(1, remaining.length())
+        assertEquals("DELETE", remaining.getJSONObject(0).getString(SyncQueue.KIND))
+        assertEquals("001N1", remaining.getJSONObject(0).getString(SyncQueue.RECORD_ID))
+        assertTrue(findRecord(ACCOUNTS, "001N1")!!.getBoolean(SyncTarget.LOCALLY_DELETED))
+
+        val second = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertEquals(single("DELETE Account/001N1"), calls.last())
+        assertNull(findRecord(ACCOUNTS, "001N1"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenUpdateFailsAndLaterCreateSucceeds_whenDeleteLocalAndSecondSyncWait_thenCreatePersistedBeforeGateReleasedAndNotResent() {
+        update("001Y", modDate = null)
+        manager.createLocal(ACCOUNTS, account("local_x"))
+        var failed = false
+        sub = { method, url, _ ->
+            if (method == "PATCH" && url.endsWith("001Y") && !failed) {
+                failed = true
+                Reply(503, """[{"errorCode":"SERVER_UNAVAILABLE"}]""")
+            } else {
+                defaultSub(method)
+            }
+        }
+        var second: Pair<SyncState, SyncUpdateCallbackQueue>? = null
+        client.onRequest = {
+            if (second == null && it.path.endsWith("/composite")) {
+                // The create is in flight: the app deletes the record and a second sync up is waiting for the gate
+                manager.deleteLocal(ACCOUNTS, "local_x")
+                val sync = manager.createSyncUp(QueueSyncUpTarget() as SyncUpTarget, SyncOptions.optionsForSyncUp(emptyList(), MergeMode.LEAVE_IF_CHANGED), SyncQueue.QUEUE_SOUP, null)
+                val callbacks = SyncUpdateCallbackQueue(sync.id)
+                manager.runSync(sync, callbacks)
+                second = sync to callbacks
+            }
+        }
+
+        val first = runQueueSync()
+
+        assertEquals(SyncState.Status.FAILED, first.status)
+        val (sync, callbacks) = second!!
+        val secondResult = waitTerminal(callbacks, sync.id)
+        assertEquals(SyncState.Status.DONE, secondResult.status)
+        // The create was sent once; the delete of its record took the queued path and went with the second sync up
+        assertEquals(1, calls.flatten().count { it == "POST Account" })
+        assertTrue(calls.flatten().contains("DELETE Account/001N1"))
+        assertNull(findRecord(ACCOUNTS, "001N1"))
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenRejectedUpsertInTheRun_whenSyncUp_thenNoBatchForTheRest() {
+        manager.createLocal(ACCOUNTS, account("local_u").put("ExtId__c", "e1"))
+        for (i in 1..3) manager.createLocal(CONTACTS, contact("local_c$i"))
+        singleReply = { r ->
+            if (r.path.contains("ExtId__c")) Reply(400, """[{"errorCode":"INVALID_FIELD","message":"bad"}]""") else null
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertTrue(calls.all { it.size == 1 && it[0].startsWith("single ") })
+        assertEquals(3, calls.count { it[0] == "single POST Contact" })
+        assertEquals("single PATCH Account/ExtId__c/e1", calls[0][0])
+    }
+
+    @Test
+    fun test_givenMalformedEnvelope_whenSyncUp_thenFirstEntryBlamedGateReleasedAndNextSyncCompletes() {
+        for (i in 1..3) manager.createLocal(ACCOUNTS, account("local_$i"))
+        envelope = { Reply(200, "[1,2]") }
+
+        val first = runQueueSync()
+
+        assertEquals(SyncState.Status.FAILED, first.status)
+        assertEquals(listOf(1, 0, 0), queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it).getInt(SyncQueue.ATTEMPTS) } })
+        assertEquals(listOf("PENDING", "PENDING", "PENDING"), statuses())
+        envelope = null
+
+        val second = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenServerChangesAfterTheFirstWrite_whenSyncUp_thenLookupsSawTheServerBeforeAnyWrite() {
+        for (id in listOf("001A", "001B", "001C")) update(id)
+        var written = false
+        sub = { method, _, _ ->
+            when {
+                method == "PATCH" -> { written = true; defaultSub(method) }
+                method == "GET" && written -> Reply(200, """{"LastModifiedDate":"$NEWER_TS"}""")
+                else -> defaultSub(method)
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("GET", "PATCH"), calls.map { it[0].substringBefore(' ') })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenLaterLookupFailureReachingMaxAttempts_whenSyncUp_thenThatEntryParkedOthersPendingNothingWritten() {
+        for (id in listOf("001A", "001B", "001C")) update(id)
+        sub = { method, url, _ ->
+            if (method == "GET" && url.contains("001B")) Reply(503, """[{"errorCode":"SERVER_UNAVAILABLE"}]""") else defaultSub(method)
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget(maxAttempts = 1))
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        assertEquals(1, calls.size)
+        assertTrue(calls[0].all { it.startsWith("GET ") })
+        assertEquals(listOf("PENDING", "PARKED", "PENDING"), statuses())
+        assertEquals(1, queueEntries().getJSONObject(1).getInt(SyncQueue.ATTEMPTS))
+    }
+
+    // endregion
+
     // region Dispatch boundary
 
     @Test
@@ -498,6 +639,8 @@ class QueueBatchedReplayTest {
         else -> Reply(204, "")
     }
 
+    private var singleReply: ((RestRequest) -> Reply?)? = null
+
     private fun single(line: String) = listOf("single $line")
 
     private fun tail(method: String, url: String) = "$method ${url.substringAfter("/sobjects/")}"
@@ -505,7 +648,7 @@ class QueueBatchedReplayTest {
     private fun answer(request: RestRequest): Reply? {
         if (!request.path.endsWith("/composite")) {
             calls.add(listOf("single ${request.method} ${request.path.substringAfter("/sobjects/")}"))
-            return null
+            return singleReply?.invoke(request)
         }
         val subs = request.requestBodyAsJson.getJSONArray("compositeRequest")
         calls.add((0 until subs.length()).map { k -> subs.getJSONObject(k).let { tail(it.getString("method"), it.getString("url")) } })
@@ -525,6 +668,13 @@ class QueueBatchedReplayTest {
     private fun update(id: String, modDate: String? = LOCAL_TS) {
         insertCleanRecord(ACCOUNTS, id, modDate)
         manager.updateLocal(ACCOUNTS, id, JSONObject().put("Name", "new-$id"))
+    }
+
+    private fun waitTerminal(callbacks: SyncUpdateCallbackQueue, id: Long): SyncState {
+        while (true) {
+            val state = callbacks.getNextSyncUpdate(id)
+            if (state.status != SyncState.Status.RUNNING && state.status != SyncState.Status.NEW) return state
+        }
     }
 
     private fun statuses(): List<String> = queueEntries().let { q -> (0 until q.length()).map { q.getJSONObject(it).getString(SyncQueue.STATUS) } }
