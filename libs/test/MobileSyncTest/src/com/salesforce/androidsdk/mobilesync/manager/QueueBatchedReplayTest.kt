@@ -94,6 +94,7 @@ class QueueBatchedReplayTest {
         QueueSyncUpTask.afterQueueRead = null
         QueueSyncUpTask.beforeRowRemapWrite = null
         QueueSyncUpTask.beforeAcceptanceWrite = null
+        QueueSyncUpTask.beforeLookupOutcomeWrite = null
         QueueSyncUpTarget.defaultMaxBatchSize = QueueSyncUpTarget.MAX_BATCH_SIZE
         SyncManager.reset()
         MobileSyncSDKManager.getInstance().removeGlobalSmartStore(DB_NAME)
@@ -1314,6 +1315,113 @@ class QueueBatchedReplayTest {
         assertEquals(SyncState.Status.DONE, second.status)
         assertEquals(listOf(single("POST Account")), calls)
         assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenEntryRewrittenBetweenRevalidationAndSaveOfAConflictPark_whenSyncUp_thenNothingParkedAndReplayRestartsAtTheBatchStart() {
+        for (id in listOf("001A", "001B", "001C")) update(id)
+        var lookups = 0
+        sub = { method, url, _ ->
+            if (method == "GET" && url.contains("001B")) {
+                lookups++
+                Reply(200, """{"LastModifiedDate":"${if (lookups == 1) NEWER_TS else OLDER_TS}"}""")
+            } else {
+                defaultSub(method)
+            }
+        }
+        var turns = 0
+        QueueSyncUpTask.beforeLookupOutcomeWrite = {
+            // Fires before each outcome, in queue order: rewrite B just before its outcome is saved
+            if (++turns == 2) {
+                val entry = queueEntries().getJSONObject(1)
+                entry.put(SyncQueue.CHANGES, JSONObject().put("Name", "changed"))
+                store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // B's conflict answer was not applied to the rewritten entry: asked again (older now), so all three were sent
+        assertEquals(2, lookups)
+        assertEquals(listOf("PATCH Account/001A", "PATCH Account/001B", "PATCH Account/001C"), calls.last())
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenDeleteRewrittenToAnotherRecordBetweenRevalidationAndSave_whenSyncUp_thenGoneResultDoesNotConsumeItAndReplayRestarts() {
+        insertCleanRecord(ACCOUNTS, "001D", LOCAL_TS)
+        insertCleanRecord(ACCOUNTS, "001E", LOCAL_TS)
+        manager.deleteLocal(ACCOUNTS, "001D")
+        update("001B")
+        sub = { method, url, _ ->
+            if (method == "GET" && url.contains("001D")) Reply(404, """[{"errorCode":"ENTITY_IS_DELETED","message":"gone"}]""") else defaultSub(method)
+        }
+        QueueSyncUpTask.beforeLookupOutcomeWrite = {
+            QueueSyncUpTask.beforeLookupOutcomeWrite = null
+            val entry = queueEntries().getJSONObject(0)
+            assertEquals("001D", entry.getString(SyncQueue.RECORD_ID))
+            entry.put(SyncQueue.RECORD_ID, "001E")
+            store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // The gone answer of D was not applied to the entry, now the delete of E: D's row was not completed by it
+        assertNotNull(findRecord(ACCOUNTS, "001D"))
+        assertEquals(1, calls.flatten().count { it.contains("GET Account/001D") })
+        assertEquals(1, calls.flatten().count { it.contains("DELETE Account/001E") })
+    }
+
+    @Test
+    fun test_givenEntryRemovedBetweenRevalidationAndSaveOfAConflictPark_whenSyncUp_thenNothingWrittenAndNoRestart() {
+        for (id in listOf("001A", "001B")) update(id)
+        sub = { method, url, _ ->
+            if (method == "GET" && url.contains("001A")) Reply(200, """{"LastModifiedDate":"$NEWER_TS"}""") else defaultSub(method)
+        }
+        QueueSyncUpTask.beforeLookupOutcomeWrite = {
+            QueueSyncUpTask.beforeLookupOutcomeWrite = null
+            store.delete(SyncQueue.QUEUE_SOUP, queueEntries().getJSONObject(0).getLong(SmartStore.SOUP_ENTRY_ID))
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // Removed: its outcome is dropped (not parked), the others are sent without a second lookup round
+        assertEquals(listOf(single("PATCH Account/001B")), calls.takeLast(1))
+        assertEquals(1, calls.count { it[0].startsWith("GET") })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenAcceptedCreateWithSavedMarkerAfterStop_whenNextRunInABatch_thenItIsSentAgainAndTheMarkerGoesWithTheEntry() {
+        update("001Y", modDate = null)
+        manager.createLocal(ACCOUNTS, account("local_x"))
+        sub = { method, _, _ ->
+            when (method) {
+                "PATCH" -> Reply(503, """[{"errorCode":"SERVER_UNAVAILABLE"}]""")
+                "POST" -> Reply(201, "{}")
+                else -> defaultSub(method)
+            }
+        }
+        assertEquals(SyncState.Status.FAILED, runQueueSync().status)
+        val create = (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }.single { it.getString(SyncQueue.KIND) == "CREATE" }
+        assertTrue(create.optBoolean(SyncQueue.ACCEPTED_UNRESOLVED))
+        assertEquals("PENDING", create.getString(SyncQueue.STATUS))
+
+        // Next run: the marker does not hold the entry back, it is sent again (here with another write, in one batch)
+        update("001Z", modDate = null)
+        sub = { method, _, _ -> defaultSub(method) }
+        calls.clear()
+        val second = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertTrue(calls.flatten().count { it == "POST Account" } == 1)
+        assertTrue(calls.any { call -> call.contains("POST Account") && call.size > 1 })
+        assertEquals(0, queueEntries().length())
+        assertNull(findRecord(ACCOUNTS, "local_x"))
+        assertNotNull(findRecord(ACCOUNTS, "001N1"))
     }
 
     @Test

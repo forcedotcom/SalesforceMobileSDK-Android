@@ -775,6 +775,9 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
 
     private var syncEntryCount = 0
 
+    /** Set when a lookup outcome found its entry rewritten in the saving transaction: nothing was written */
+    private var staleOutcome = false
+
     /**
      * The conflict checks of the batch (`LEAVE_IF_CHANGED`): the modification dates of the records that need one come
      * from Composite requests of 25 lookups at most, and every outcome is handled as for a single check. Returns the
@@ -826,14 +829,18 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 target.conflictResult(answer.statusCode, answer.body, localDate, m.kind == SyncQueue.Kind.DELETE)
             }
             checkedRecords.add(m.sobjectType to orderKey(m.recordId))
-            when (conflictVerdict(target, m.entryId, m.entry, m.kind, m.soupName, m.recordId, m.sobjectType, m.recordEntryId, check)) {
+            beforeLookupOutcomeWrite?.invoke()
+            // The outcome is saved only if the entry is still what the batch was built with when the transaction runs
+            staleOutcome = false
+            when (conflictVerdict(target, m.entryId, m.entry, m.kind, m.soupName, m.recordId, m.sobjectType, m.recordEntryId, check, m.entry)) {
                 CheckDecision.SEND -> {}
                 CheckDecision.HANDLED -> dropped.add(m.entryId)
                 CheckDecision.ALREADY_DELETED -> {
                     dropped.add(m.entryId)
-                    onSuccess(target, m.entryId, m.entry, m.kind, m.soupName, m.recordId, m.recordEntryId, null)
+                    onSuccess(target, m.entryId, m.entry, m.kind, m.soupName, m.recordId, m.recordEntryId, null, m.entry)
                 }
             }
+            if (staleOutcome) return null
         }
         return members.filter { it.entryId !in dropped }
     }
@@ -1062,7 +1069,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         recordId: String,
         sobjectType: String,
         recordEntryId: Long,
-        check: QueueSyncUpTarget.ConflictResult
+        check: QueueSyncUpTarget.ConflictResult,
+        expected: JSONObject? = null
     ): CheckDecision {
         val isDelete = kind == SyncQueue.Kind.DELETE
         return when (check.outcome) {
@@ -1070,7 +1078,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 check.conflict -> {
                     permanentError(
                         target, entryId, entry, soupName, recordId, recordEntryId,
-                        if (check.remoteDeleted) DELETED_ERROR else CONFLICT_ERROR, forcePark = true
+                        if (check.remoteDeleted) DELETED_ERROR else CONFLICT_ERROR, forcePark = true, expected = expected
                     )
                     CheckDecision.HANDLED
                 }
@@ -1078,7 +1086,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 else -> CheckDecision.SEND
             }
             Outcome.RECORD_ERROR -> {
-                permanentError(target, entryId, entry, soupName, recordId, recordEntryId, check.error ?: "Unknown error")
+                permanentError(target, entryId, entry, soupName, recordId, recordEntryId, check.error ?: "Unknown error", expected = expected)
                 CheckDecision.HANDLED
             }
             Outcome.TRANSPORT_ERROR -> {
@@ -1243,7 +1251,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         soupName: String,
         recordId: String,
         recordEntryId: Long,
-        serverId: String?
+        serverId: String?,
+        expected: JSONObject? = null
     ) {
         SyncQueue.inTransaction(store, soupName) {
             // A sync down may have dropped the entry while it was in flight (and the app queued new edits since)
@@ -1253,6 +1262,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 // queued since are the ones the sync down left: nothing is changed locally. What the request created on
                 // the server stays there, not linked to any local row: a request cannot be undone
                 MobileSyncLogger.w(TAG, "Queue entry $entryId was dropped while its request was in flight: not applied to $soupName $recordId")
+                return@inTransaction
+            }
+            if (expected != null && !sameEntry(SyncQueue.readEntry(store, entryId)!!, expected)) {
+                staleOutcome = true // rewritten since the check: the result is not this entry's
                 return@inTransaction
             }
             store.delete(SyncQueue.QUEUE_SOUP, entryId)
@@ -1468,7 +1481,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         error: String,
         sent: Boolean = true,
         forcePark: Boolean = false,
-        afterPersist: () -> Unit = {}
+        afterPersist: () -> Unit = {},
+        expected: JSONObject? = null
     ) {
         MobileSyncLogger.w(TAG, "Queue entry $entryId failed: $error")
         if (isGone(entryId)) return
@@ -1480,7 +1494,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         }
         // The run goes on: the dependants that need no request are parked in the same transaction; the upsert
         // CREATEs whose destination must be looked up are decided when the replay reaches them
-        parkEntry(target, entryId, entry, soupName, recordId, recordEntryId, error)
+        parkEntry(target, entryId, entry, soupName, recordId, recordEntryId, error, expected = expected)
+        if (staleOutcome) return
         afterPersist()
         // An upsert parked before its request (its local row is gone, for instance) may still land on the record that owns its
         // key once repaired: its destination is looked up too, so that later edits of that record wait behind it
@@ -1511,11 +1526,19 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         recordId: String,
         recordEntryId: Long,
         error: String,
-        parkDependants: Boolean = true
+        parkDependants: Boolean = true,
+        expected: JSONObject? = null
     ): Boolean {
         return SyncQueue.inTransaction(store, soupName) {
             // Checked under the lock of the save paths of a sync down: one that commits later cannot drop the entry under the write
             if (isGone(entryId)) return@inTransaction false
+            if (expected != null) {
+                val now = SyncQueue.readEntry(store, entryId) ?: return@inTransaction false
+                if (!sameEntry(now, expected)) {
+                    staleOutcome = true // rewritten since the check: nothing is written
+                    return@inTransaction false
+                }
+            }
             block(target, soupName, recordId, entry)
             rowOfRecord(target, soupName, recordEntryId, recordId)?.let { record ->
                 record.put(SyncTarget.LAST_ERROR, error)
@@ -1749,6 +1772,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         /** Test hook: called when a dependant has been decided to be parked, right before the transaction that writes it */
         @Volatile
         internal var beforeParkWrite: (() -> Unit)? = null
+
+        /** Test hook: runs after a lookup outcome was validated and right before it is saved */
+        @Volatile
+        internal var beforeLookupOutcomeWrite: (() -> Unit)? = null
 
         /** Test hook: called once the replay has read the queue (see [replayQueue]), before it replays anything */
         @Volatile
