@@ -797,6 +797,34 @@ class QueueBatchedReplayTest {
     }
 
     @Test
+    fun test_givenServerRecordOfLaterMemberChangedByTheEarlierWrite_whenSyncUp_thenLaterMemberSentInTheSameBatchAndCompleted() {
+        for (id in listOf("001A", "001B")) update(id)
+        var written = false
+        sub = { method, url, _ ->
+            when {
+                method == "PATCH" -> { written = true; defaultSub(method) }
+                // B's lookup shows the old date; after A's write an automation touched B (no lookup is made then)
+                method == "GET" && url.contains("001B") && written -> Reply(200, """{"LastModifiedDate":"$NEWER_TS"}""")
+                else -> defaultSub(method)
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(
+            listOf(
+                listOf("GET Account/001A?fields=LastModifiedDate", "GET Account/001B?fields=LastModifiedDate"),
+                listOf("PATCH Account/001A", "PATCH Account/001B")
+            ),
+            calls
+        )
+        // B was decided by its lookup before any write: completed, not parked
+        assertEquals(0, queueEntries().length())
+        assertFalse(findRecord(ACCOUNTS, "001B")!!.getBoolean(SyncTarget.LOCAL))
+    }
+
+    @Test
     fun test_givenServerChangesAfterTheFirstWrite_whenSyncUp_thenLookupsSawTheServerBeforeAnyWrite() {
         for (id in listOf("001A", "001B", "001C")) update(id)
         var written = false
