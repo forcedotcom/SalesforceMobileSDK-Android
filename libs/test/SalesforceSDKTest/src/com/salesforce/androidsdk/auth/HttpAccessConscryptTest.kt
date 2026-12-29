@@ -188,13 +188,19 @@ class HttpAccessConscryptTest {
     }
 
     @Test
-    fun test_givenFirstTrustManagerProviderFails_whenBuilderCreated_thenNextProviderIsUsed() {
+    fun test_givenSelectedTrustManagerProviderFails_whenBuilderCreated_thenDoesNotFallBackToLowerPriorityProvider() {
         val broken = object : Provider("BrokenTmf", 1.0, "test") {
             init { put("TrustManagerFactory.PKIX", BrokenTrustManagerFactory::class.java.name) }
         }
         Security.insertProviderAt(broken, 1)
         assertSame(broken, Security.getProviders("TrustManagerFactory.PKIX")[0])
-        assertTrue(usesBundledConscrypt())
+        // The intended factory cannot initialize: neither the bundled nor the device setup may switch to the
+        // trust anchors of a lower-priority provider, and the failed setup leaves nothing promoted.
+        val builder = httpAccess.createNewClientBuilder()
+        assertFalse(HttpAccess.isBundledConscryptInUse())
+        assertNull(Security.getProvider(CONSCRYPT))
+        assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
+        assertNotNull(builder)
     }
 
     @Test
@@ -206,7 +212,7 @@ class HttpAccessConscryptTest {
         assertNull(Security.getProvider(CONSCRYPT))
     }
 
-    /** A trust manager factory that fails to initialize, to check that lookup moves on to the next provider. */
+    /** A trust manager factory that fails to initialize, to check that lookup fails instead of moving on to the next provider. */
     class BrokenTrustManagerFactory : javax.net.ssl.TrustManagerFactorySpi() {
         override fun engineInit(ks: java.security.KeyStore?) = throw java.security.KeyStoreException("broken")
         override fun engineInit(spec: javax.net.ssl.ManagerFactoryParameters?) = throw java.security.KeyStoreException("broken")

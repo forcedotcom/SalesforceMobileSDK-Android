@@ -551,35 +551,30 @@ public class HttpAccess {
     private static X509TrustManager defaultTrustManager() throws Exception {
         // Looked up while skipping the SDK's own bundled provider instance: it may be at position 1 and
         // its trust manager need not honor the app's network security configuration. A provider of the
-        // same name that the app installed is the app's choice and is not skipped. Each eligible provider
-        // is tried through initialization and manager selection; one that fails does not hide a working
-        // one. There is no unqualified fallback (it could select the provider that was excluded), so an
-        // exhausted search is a failure.
+        // same name that the app installed is the app's choice and is not skipped. The first remaining
+        // provider that offers the algorithm is the one an unqualified lookup would select, so it is the
+        // intended trust policy (typically the platform's, which applies the network security configuration).
+        // If it cannot initialize, that is an error to surface: trying a lower-priority provider would
+        // silently switch SDK requests to a different set of trust anchors. There is no unqualified
+        // fallback either (it could select the provider that was excluded).
         final String algorithm = TrustManagerFactory.getDefaultAlgorithm();
         final Provider[] providers = Security.getProviders("TrustManagerFactory." + algorithm);
-        Exception lastFailure = null;
         if (providers != null) {
             for (final Provider provider : providers) {
                 if (provider == conscryptProvider) {
                     continue;
                 }
-                try {
-                    final TrustManagerFactory factory = TrustManagerFactory.getInstance(algorithm, provider);
-                    factory.init((KeyStore) null);
-                    for (final TrustManager trustManager : factory.getTrustManagers()) {
-                        if (trustManager instanceof X509TrustManager) {
-                            return (X509TrustManager) trustManager;
-                        }
-                    }
-                } catch (Exception | LinkageError e) {
-                    SalesforceSDKLogger.w(TAG, "Trust manager provider unusable: " + provider.getName(), e);
-                    if (e instanceof Exception) {
-                        lastFailure = (Exception) e;
+                final TrustManagerFactory factory = TrustManagerFactory.getInstance(algorithm, provider);
+                factory.init((KeyStore) null);
+                for (final TrustManager trustManager : factory.getTrustManagers()) {
+                    if (trustManager instanceof X509TrustManager) {
+                        return (X509TrustManager) trustManager;
                     }
                 }
+                throw new IllegalStateException("No X509TrustManager from the selected provider " + provider.getName());
             }
         }
-        throw new IllegalStateException("No X509TrustManager available from a provider other than the SDK's", lastFailure);
+        throw new IllegalStateException("No X509TrustManager available from a provider other than the SDK's");
     }
 
     /**

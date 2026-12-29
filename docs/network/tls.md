@@ -27,9 +27,11 @@ clients and installs it process-wide:
 - Certificate validation still uses the platform's default `X509TrustManager`, so system and user CAs and the
   app's network security configuration apply as before. The trust manager factory is looked up skipping the
   SDK's own bundled provider instance, so installing it at position 1 does not change trust. A provider named
-  "Conscrypt" that the app installed itself is not skipped: it is the app's choice. Each eligible provider is
-  tried through initialization and manager selection (one that fails does not hide a working one), and there is
-  no unqualified retry that could select the excluded provider: if none works, the bundled setup fails. The
+  "Conscrypt" that the app installed itself is not skipped: it is the app's choice. The first eligible provider that
+  offers the algorithm is the intended trust policy (the one an unqualified lookup would select); if it cannot
+  initialize, the setup fails and the error is logged, with no fallback to a lower-priority provider, because that
+  would silently switch SDK requests to different trust anchors. There is also no unqualified retry that could
+  select the excluded provider. The
   bundled Conscrypt 2.10.0 provider does not offer a `TrustManagerFactory` on the tested devices, so installing
   it process-wide does not change the default trust manager of independent clients (a test asserts this). The test app's network
   security configuration trusts a test CA for `localhost`; tests verify a server certificate signed by that CA is

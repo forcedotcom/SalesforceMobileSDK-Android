@@ -7,7 +7,7 @@ This directory describes how the Android Mobile SDK makes HTTP requests. All cla
 
 | Document | Purpose |
 |---|---|
-| [`tls.md`](tls.md) | TLS versions, the bundled Conscrypt provider (hybrid ML-KEM), and the app-level settings to opt out or keep it from being installed process-wide (the default). |
+| [`tls.md`](tls.md) | TLS versions, the bundled Conscrypt provider (hybrid ML-KEM), and the app-level settings to opt out or to keep it scoped. Process-wide installation is on by default; an app that wants scoped-only behavior must call `setBundledConscryptProcessWide(false)` before the first `HttpAccess.init()` or builder creation. |
 | [`rest-client.md`](rest-client.md) | Overview of `RestClient`, `RestRequest` and `RestResponse`: obtaining a client, building and sending requests, authentication and token refresh, customization points. |
 
 ## Layers
