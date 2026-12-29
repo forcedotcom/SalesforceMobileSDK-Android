@@ -1425,6 +1425,48 @@ class QueueBatchedReplayTest {
     }
 
     @Test
+    fun test_givenAbandonedBatchAfterStaleOutcome_whenLaterUpsertRejectedUnderPark_thenEditOfItsDestinationStillWaitsBehindIt() {
+        update("001A")
+        update("001B")
+        manager.createLocal(ACCOUNTS, account("local_u").put("ExtId__c", "X"))
+        insertCleanRecord(ACCOUNTS, "001W", LOCAL_TS)
+        manager.updateLocal(ACCOUNTS, "001W", JSONObject().put("Name", "newer"))
+        var lookupsOfB = 0
+        sub = { method, url, _ ->
+            when {
+                method == "GET" && url.contains("001A") -> Reply(200, """{"LastModifiedDate":"$NEWER_TS"}""")
+                // B conflicts the first time only: its outcome is saved stale, the rewritten entry is checked again
+                method == "GET" && url.contains("001B") -> Reply(200, """{"LastModifiedDate":"${if (++lookupsOfB == 1) NEWER_TS else OLDER_TS}"}""")
+                else -> defaultSub(method)
+            }
+        }
+        singleReply = { r ->
+            when {
+                r.method == RestRequest.RestMethod.GET && r.path.contains("ExtId__c") -> Reply(200, """{"Id":"001W"}""")
+                r.path.contains("ExtId__c") -> Reply(400, """[{"errorCode":"INVALID_FIELD","message":"bad"}]""")
+                r.method == RestRequest.RestMethod.GET -> Reply(200, """{"LastModifiedDate":"$OLDER_TS"}""")
+                else -> null
+            }
+        }
+        var turns = 0
+        QueueSyncUpTask.beforeLookupOutcomeWrite = {
+            // A's conflict is parked (turn 1); B is rewritten before its outcome is saved (turn 2): the batch is abandoned
+            if (++turns == 2) {
+                val entry = queueEntries().getJSONObject(1)
+                entry.put(SyncQueue.CHANGES, JSONObject().put("Name", "changed"))
+                store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget("ExtId__c"))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // The stale flag of the abandoned batch must not leak into the park of the upsert: its destination stays blocked
+        assertEquals(0, client.requests.count { it.path.endsWith("001W") })
+        assertTrue(queueEntries().let { q -> (0 until q.length()).any { q.getJSONObject(it).getString(SyncQueue.RECORD_ID) == "001W" } })
+    }
+
+    @Test
     fun test_givenUpdateOfALocalIdRecord_whenSyncUp_thenItIsNotBatched() {
         update("001A", modDate = null)
         insertCleanRecord(ACCOUNTS, "local_u", null)

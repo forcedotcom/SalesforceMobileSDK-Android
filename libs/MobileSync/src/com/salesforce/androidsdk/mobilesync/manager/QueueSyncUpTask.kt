@@ -840,7 +840,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                     onSuccess(target, m.entryId, m.entry, m.kind, m.soupName, m.recordId, m.recordEntryId, null, m.entry)
                 }
             }
-            if (staleOutcome) return null
+            if (staleOutcome) {
+                staleOutcome = false // consumed here: never left set for later saves
+                return null
+            }
         }
         return members.filter { it.entryId !in dropped }
     }
@@ -1495,7 +1498,8 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         // The run goes on: the dependants that need no request are parked in the same transaction; the upsert
         // CREATEs whose destination must be looked up are decided when the replay reaches them
         parkEntry(target, entryId, entry, soupName, recordId, recordEntryId, error, expected = expected)
-        if (staleOutcome) return
+        // Only a guarded save (lookup outcome) can be stale: the flag is never read for the other callers
+        if (expected != null && staleOutcome) return
         afterPersist()
         // An upsert parked before its request (its local row is gone, for instance) may still land on the record that owns its
         // key once repaired: its destination is looked up too, so that later edits of that record wait behind it
