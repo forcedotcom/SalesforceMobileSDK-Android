@@ -93,6 +93,7 @@ class QueueBatchedReplayTest {
         QueueSyncUpTask.afterBatchBuilt = null
         QueueSyncUpTask.afterQueueRead = null
         QueueSyncUpTask.beforeRowRemapWrite = null
+        QueueSyncUpTask.beforeAcceptanceWrite = null
         QueueSyncUpTarget.defaultMaxBatchSize = QueueSyncUpTarget.MAX_BATCH_SIZE
         SyncManager.reset()
         MobileSyncSDKManager.getInstance().removeGlobalSmartStore(DB_NAME)
@@ -1160,6 +1161,158 @@ class QueueBatchedReplayTest {
 
         assertEquals(SyncState.Status.DONE, second.status)
         assertEquals(listOf("POST Account", "POST Contact"), calls.flatten().filter { it.startsWith("POST") || it.startsWith("single POST") }.map { it.removePrefix("single ") })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenCompositeAnswersInReverseOrder_whenSyncUpOfCreates_thenEachRecordIsRemappedToItsOwnServerId() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        manager.createLocal(ACCOUNTS, account("local_2"))
+        manager.updateLocal(ACCOUNTS, "local_1", JSONObject().put("Phone", "1"))
+        manager.updateLocal(ACCOUNTS, "local_2", JSONObject().put("Phone", "2"))
+        envelope = { subs ->
+            if (subs.length() == 2 && subs.getJSONObject(0).getString("method") == "POST") {
+                val out = JSONArray()
+                for (k in subs.length() - 1 downTo 0) {
+                    out.put(
+                        JSONObject().put("body", JSONObject().put("id", "001S${k + 1}").put("success", true)).put("httpHeaders", JSONObject())
+                            .put("httpStatusCode", 201).put("referenceId", subs.getJSONObject(k).getString("referenceId"))
+                    )
+                }
+                Reply(200, JSONObject().put("compositeResponse", out).toString())
+            } else {
+                null
+            }
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        assertEquals(listOf("POST Account", "POST Account"), calls[0])
+        assertNull(findRecord(ACCOUNTS, "local_1"))
+        assertNull(findRecord(ACCOUNTS, "local_2"))
+        // Entry order, not answer order: the first create got 001S1, the second 001S2
+        assertEquals("1", findRecord(ACCOUNTS, "001S1")!!.getString("Phone"))
+        assertEquals("2", findRecord(ACCOUNTS, "001S2")!!.getString("Phone"))
+        assertEquals(listOf("PATCH Account/001S1", "PATCH Account/001S2"), calls.drop(1).flatten().map { it.removePrefix("single ") })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenSubResponseWithoutReferenceId_whenSyncUpOfCreates_thenNothingIsMappedByPositionAndFirstEntryBlamed() {
+        manager.createLocal(ACCOUNTS, account("local_1"))
+        manager.createLocal(ACCOUNTS, account("local_2"))
+        envelope = { subs ->
+            val out = JSONArray()
+            for (k in 0 until subs.length()) {
+                val one = JSONObject().put("body", JSONObject().put("id", "001S${k + 1}").put("success", true)).put("httpHeaders", JSONObject()).put("httpStatusCode", 201)
+                if (k == 0) one.put("referenceId", subs.getJSONObject(k).getString("referenceId"))
+                out.put(one)
+            }
+            Reply(200, JSONObject().put("compositeResponse", out).toString())
+        }
+
+        val sync = runQueueSync()
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        // Not understood: no id was taken by position, the records are as they were; the first entry is blamed as for any bad envelope
+        assertNotNull(findRecord(ACCOUNTS, "local_1"))
+        assertNotNull(findRecord(ACCOUNTS, "local_2"))
+        assertNull(findRecord(ACCOUNTS, "001S1"))
+        assertNull(findRecord(ACCOUNTS, "001S2"))
+        val remaining = queueEntries()
+        assertEquals(listOf(1, 0), (0 until 2).map { remaining.getJSONObject(it).getInt(SyncQueue.ATTEMPTS) })
+    }
+
+    @Test
+    fun test_givenGoneDeleteAndUpdateWhoseWriteFailsUnderStop_whenSyncUpLeaveIfChanged_thenDeleteCompletedBeforeTheWritesAndSyncFails() {
+        update("001A")
+        insertCleanRecord(ACCOUNTS, "001D", LOCAL_TS)
+        manager.deleteLocal(ACCOUNTS, "001D")
+        sub = { method, url, _ ->
+            if (method == "GET" && url.contains("001D")) Reply(404, """[{"errorCode":"ENTITY_IS_DELETED","message":"gone"}]""") else defaultSub(method)
+        }
+        singleReply = { r ->
+            if (r.method == RestRequest.RestMethod.PATCH) Reply(400, """[{"errorCode":"INVALID_FIELD","message":"No such column"}]""") else null
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget(onPermanentError = PermanentErrorPolicy.STOP))
+
+        assertEquals(SyncState.Status.FAILED, sync.status)
+        // The DELETE was decided by its lookup: completed locally before the write of A
+        assertNull(findRecord(ACCOUNTS, "001D"))
+        val remaining = queueEntries()
+        assertEquals(listOf("001A"), (0 until remaining.length()).map { remaining.getJSONObject(it).getString(SyncQueue.RECORD_ID) })
+        assertEquals("PENDING", remaining.getJSONObject(0).getString(SyncQueue.STATUS))
+        assertEquals(1, remaining.getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+        assertEquals(listOf("GET Account/001A?fields=LastModifiedDate", "GET Account/001D?fields=LastModifiedDate"), calls[0])
+    }
+
+    @Test
+    fun test_givenEarlierStopAndMarkerWriteOfALaterAcceptedCreateFails_whenSyncUp_thenSyncFailsAndNextRunSendsTheCreateAgain() {
+        update("001Y", modDate = null)
+        manager.createLocal(ACCOUNTS, account("local_x"))
+        sub = { method, _, _ ->
+            when (method) {
+                "PATCH" -> Reply(503, """[{"errorCode":"SERVER_UNAVAILABLE"}]""")
+                "POST" -> Reply(201, "{}")
+                else -> defaultSub(method)
+            }
+        }
+        QueueSyncUpTask.beforeAcceptanceWrite = {
+            QueueSyncUpTask.beforeAcceptanceWrite = null
+            throw IllegalStateException("injected store failure")
+        }
+
+        val first = runQueueSync()
+
+        QueueSyncUpTask.beforeAcceptanceWrite = null
+        assertEquals(SyncState.Status.FAILED, first.status)
+        val create = (0 until queueEntries().length()).map { queueEntries().getJSONObject(it) }.single { it.getString(SyncQueue.KIND) == "CREATE" }
+        // The acceptance could not be remembered: nothing tells the next run that the server may have the record
+        assertFalse(create.optBoolean(SyncQueue.ACCEPTED_UNRESOLVED, false))
+        assertEquals("PENDING", create.getString(SyncQueue.STATUS))
+        assertFalse(SyncQueue.isInFlight(store, ACCOUNTS, "local_x"))
+
+        sub = { method, _, _ -> defaultSub(method) }
+        calls.clear()
+        val second = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertTrue(calls.flatten().any { it.removePrefix("single ") == "POST Account" })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenMarkerWriteOfAnAcceptedCreateFails_whenSyncUp_thenLaterSuccessesPersistedSyncFailsAndNextRunSendsTheCreateAgain() {
+        manager.createLocal(ACCOUNTS, account("local_x"))
+        update("001A", modDate = null)
+        update("001B", modDate = null)
+        sub = { method, _, _ -> if (method == "POST") Reply(201, "{}") else defaultSub(method) }
+        QueueSyncUpTask.beforeAcceptanceWrite = {
+            QueueSyncUpTask.beforeAcceptanceWrite = null
+            throw IllegalStateException("injected store failure")
+        }
+
+        val first = runQueueSync()
+
+        QueueSyncUpTask.beforeAcceptanceWrite = null
+        assertEquals(SyncState.Status.FAILED, first.status)
+        assertEquals(listOf(listOf("POST Account", "PATCH Account/001A", "PATCH Account/001B")), calls)
+        // The later successes were persisted; the create is as it was, with no durable marker
+        val remaining = queueEntries()
+        assertEquals(1, remaining.length())
+        assertEquals("CREATE", remaining.getJSONObject(0).getString(SyncQueue.KIND))
+        assertEquals("PENDING", remaining.getJSONObject(0).getString(SyncQueue.STATUS))
+        assertFalse(remaining.getJSONObject(0).optBoolean(SyncQueue.ACCEPTED_UNRESOLVED, false))
+        assertFalse(SyncQueue.isInFlight(store, ACCOUNTS, "local_x"))
+
+        sub = { method, _, _ -> defaultSub(method) }
+        calls.clear()
+        val second = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertEquals(listOf(single("POST Account")), calls)
         assertEquals(0, queueEntries().length())
     }
 

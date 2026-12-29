@@ -1692,6 +1692,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                 // Set on the snapshot by this run (an upsert was accepted but its id could not be resolved)
                 if (entry.optBoolean(SyncQueue.ACCEPTED_UNRESOLVED)) e.put(SyncQueue.ACCEPTED_UNRESOLVED, true)
             }
+            if (entry.optBoolean(SyncQueue.ACCEPTED_UNRESOLVED)) beforeAcceptanceWrite?.invoke()
             updateOrThrow(SyncQueue.QUEUE_SOUP, fresh, entryId)
             true
         }
@@ -1705,6 +1706,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
             val fresh = SyncQueue.readEntry(store, entryId) ?: return@inTransaction false
             fresh.put(SyncQueue.LAST_ERROR, error)
             fresh.put(SyncQueue.ACCEPTED_UNRESOLVED, true)
+            beforeAcceptanceWrite?.invoke()
             updateOrThrow(SyncQueue.QUEUE_SOUP, fresh, entryId)
             true
         }
@@ -1758,6 +1760,10 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
         internal var beforeInFlightMark: (() -> Unit)? = null
 
         internal var beforeRowRemapWrite: ((String, String) -> Unit)? = null
+
+        /** Test hook: called before the marker of a CREATE the server accepted without a usable id is written */
+        @Volatile
+        internal var beforeAcceptanceWrite: (() -> Unit)? = null
 
         private val locks = ConcurrentHashMap<String, ReentrantLock>()
 
