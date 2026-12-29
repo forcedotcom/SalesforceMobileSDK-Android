@@ -10,7 +10,7 @@ Web views and Custom Tabs use Chromium's own TLS stack and are not affected.
 
 The client uses OkHttp's `ConnectionSpec.MODERN_TLS` as is, with no explicit TLS version list: it offers
 TLS 1.3 and falls back to TLS 1.2 (cipher suites are the `MODERN_TLS` ones). Versions are deliberately not
-pinned. Before MSDK 14.1 the spec was pinned to TLS 1.2, which prevented TLS 1.3 and therefore hybrid ML-KEM
+pinned. Before MSDK 14.0.2 the spec was pinned to TLS 1.2, which prevented TLS 1.3 and therefore hybrid ML-KEM
 key exchange; `HttpAccessTlsTest` fails if a version is pinned again.
 
 ## Hybrid post-quantum key exchange (ML-KEM)
