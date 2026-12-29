@@ -1126,6 +1126,44 @@ class QueueBatchedReplayTest {
     }
 
     @Test
+    fun test_givenPersistingTheOutcomeOfACreateFails_whenSyncUp_thenLaterOutcomesPersistedSyncFailsAndNextRunSendsTheCreateAgain() {
+        manager.createLocal(ACCOUNTS, account("local_x"))
+        update("001A", modDate = null)
+        update("001B", modDate = null)
+        // A row that refers to the create: remapping it is part of persisting the create's outcome
+        manager.createLocal(CONTACTS, contact("local_c"), LocalParent(ACCOUNTS, "local_x", "AccountId"))
+        client.nextIds.addAll(listOf("001SX", "003SC"))
+        QueueSyncUpTask.beforeRowRemapWrite = { _, _ ->
+            QueueSyncUpTask.beforeRowRemapWrite = null
+            throw IllegalStateException("injected store failure")
+        }
+
+        val first = runQueueSync()
+
+        QueueSyncUpTask.beforeRowRemapWrite = null
+        assertEquals(SyncState.Status.FAILED, first.status)
+        assertEquals(listOf(listOf("POST Account", "PATCH Account/001A", "PATCH Account/001B")), calls)
+        // The outcomes after the failing one were persisted; the create is as it was: pending, no attempt, no marker
+        val remaining = queueEntries()
+        assertEquals(listOf("local_x", "local_c"), (0 until remaining.length()).map { remaining.getJSONObject(it).getString(SyncQueue.RECORD_ID) })
+        val create = remaining.getJSONObject(0)
+        assertEquals("PENDING", create.getString(SyncQueue.STATUS))
+        assertEquals(0, create.optInt(SyncQueue.ATTEMPTS, 0))
+        assertFalse(create.optBoolean(SyncQueue.ACCEPTED_UNRESOLVED, false))
+        assertFalse(findRecord(ACCOUNTS, "001A")!!.getBoolean(SyncTarget.LOCAL))
+        assertFalse(findRecord(ACCOUNTS, "001B")!!.getBoolean(SyncTarget.LOCAL))
+        assertFalse(SyncQueue.isInFlight(store, ACCOUNTS, "local_x"))
+
+        // The replay gate was released: the next run goes through and sends the create again
+        calls.clear()
+        val second = runQueueSync()
+
+        assertEquals(SyncState.Status.DONE, second.status)
+        assertEquals(listOf("POST Account", "POST Contact"), calls.flatten().filter { it.startsWith("POST") || it.startsWith("single POST") }.map { it.removePrefix("single ") })
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
     fun test_givenUpdateOfALocalIdRecord_whenSyncUp_thenItIsNotBatched() {
         update("001A", modDate = null)
         insertCleanRecord(ACCOUNTS, "local_u", null)

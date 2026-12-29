@@ -884,6 +884,7 @@ open class QueueSyncUpTask(syncManager: SyncManager, sync: SyncState, callback: 
                         persistAcceptance(m.entryId, row, result.error ?: "Unknown error")
                     } catch (e: Exception) {
                         // The successes after it must still be persisted: the sync already fails with the first stop
+                        MobileSyncLogger.w(TAG, "Could not remember the accepted create of queue entry ${m.entryId}: ${e.javaClass.simpleName}")
                     }
                 }
                 release()
