@@ -123,7 +123,7 @@ class HttpAccessTlsTest {
     }
 
     /** Wraps a server socket factory so accepted sockets only enable [protocols]. */
-    private class RestrictedProtocolsSocketFactory(
+    internal class RestrictedProtocolsSocketFactory(
         private val delegate: SSLSocketFactory,
         private val protocols: Array<String>,
     ) : SSLSocketFactory() {

@@ -4,4 +4,12 @@
         <domain includeSubdomains="false">files.salesforce.com</domain>
         <domain includeSubdomains="false">files.my.salesforce.com</domain>
     </domain-config>
+    <!-- Trusts the test CA for localhost only, to verify the SDK's TLS clients honor the app's config. -->
+    <domain-config>
+        <domain includeSubdomains="false">localhost</domain>
+        <trust-anchors>
+            <certificates src="@raw/test_nsc_ca"/>
+            <certificates src="system"/>
+        </trust-anchors>
+    </domain-config>
 </network-security-config>

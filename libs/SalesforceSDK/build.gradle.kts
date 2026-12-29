@@ -22,6 +22,7 @@ dependencies {
     api(libs.androidx.work.runtime.ktx)
 
     implementation(libs.play.integrity)
+    implementation(libs.conscrypt.android)
     implementation(libs.accompanist.drawablepainter)
     implementation(libs.material)  // remove this when all XML is gone
     implementation(libs.androidx.appcompat)
