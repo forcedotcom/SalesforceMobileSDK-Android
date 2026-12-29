@@ -606,7 +606,8 @@ public class OAuth2 {
                 .newBuilder().tag(UserAccount.class, userAccount).build();
         try {
             httpAccessor.getOkHttpClient().newCall(request).execute();
-        } catch (IOException e) {
+        } catch (IOException | IllegalStateException e) {
+            // IllegalStateException: no client could be built (the platform trust manager is unavailable).
             SalesforceSDKLogger.w(TAG, "Exception thrown while revoking refresh token", e);
         }
     }

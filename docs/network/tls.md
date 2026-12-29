@@ -10,7 +10,7 @@ Web views and Custom Tabs use Chromium's own TLS stack and are not affected.
 
 The client uses OkHttp's `ConnectionSpec.MODERN_TLS` as is, with no explicit TLS version list: it offers
 TLS 1.3 and falls back to TLS 1.2 (cipher suites are the `MODERN_TLS` ones). Versions are deliberately not
-pinned. Before MSDK 14.0.2 the spec was pinned to TLS 1.2, which prevented TLS 1.3 and therefore hybrid ML-KEM
+pinned. Before MSDK 14.1 the spec was pinned to TLS 1.2, which prevented TLS 1.3 and therefore hybrid ML-KEM
 key exchange; `HttpAccessTlsTest` fails if a version is pinned again.
 
 ## Hybrid post-quantum key exchange (ML-KEM)
@@ -29,8 +29,10 @@ clients and installs it process-wide:
   SDK's own bundled provider instance, so installing it at position 1 does not change trust. A provider named
   "Conscrypt" that the app installed itself is not skipped: it is the app's choice. The first eligible provider that
   offers the algorithm is the intended trust policy (the one an unqualified lookup would select); if it cannot
-  initialize, the setup fails and the error is logged, with no fallback to a lower-priority provider, because that
-  would silently switch SDK requests to different trust anchors. There is also no unqualified retry that could
+  initialize (or cannot be instantiated), `createNewClientBuilder()` throws `IllegalStateException` and the error is
+  logged: there is no fallback to a lower-priority provider, because that would silently switch SDK requests to
+  different trust anchors, and no unconfigured builder is returned, because OkHttp's own lookup could then skip the
+  broken factory. This is separate from TLS-provider failures, which still fall back to the device's TLS provider. There is also no unqualified retry that could
   select the excluded provider. The
   bundled Conscrypt 2.10.0 provider does not offer a `TrustManagerFactory` on the tested devices, so installing
   it process-wide does not change the default trust manager of independent clients (a test asserts this). The test app's network
@@ -94,11 +96,14 @@ class MyApp : Application() {
 
 ### Calling the settings late
 
-The SDK creates `HttpAccess.DEFAULT` and its first client builder while `SalesforceSDKManager` initializes, and
-`RestClient` caches clients per user. A setting changed after that point is only partly effective:
+The SDK creates `HttpAccess.DEFAULT` when `SalesforceSDKManager` initializes (no client builder is created at that
+point; the first one comes from the first `RestClient` or `getOkHttpClient()` call), and `RestClient` caches clients
+per user. A setting changed after that point is only partly effective:
 
 - `setBundledConscryptEnabled(false)` affects only builders created afterwards. `RestClient` clients that
-  already exist keep the bundled `SSLContext` until `RestClient.clearCaches()` runs (at logout).
+  already exist keep the bundled `SSLContext` until `RestClient.clearCaches()` runs for that user (at that user's
+  logout; other users' clients are not affected). The SDK's own OAuth client (`HttpAccess.DEFAULT`) is rebuilt on
+  its next use.
 - `setBundledConscryptProcessWide(false)` removes the provider from `Security`, but sockets, factories and
   `SSLContext` objects that were already obtained through it keep using Conscrypt.
 

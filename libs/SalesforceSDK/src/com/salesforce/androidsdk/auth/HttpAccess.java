@@ -76,7 +76,8 @@ public class HttpAccess {
 	private static final String USER_AGENT = "User-Agent";
 
     private String userAgent;
-    private OkHttpClient okHttpClient;
+    // Volatile: reset (without taking this instance's monitor) by setBundledConscryptEnabled, which holds the class monitor.
+    private volatile OkHttpClient okHttpClient;
 
     // Connection manager.
     private final ConnectivityManager conMgr;
@@ -156,9 +157,10 @@ public class HttpAccess {
      * Applies to clients created by {@link #createNewClientBuilder()} after the call, so
      * call it before the first {@link #init(Context)} or client builder creation, which can happen
      * before {@code Application.onCreate} (for example when a ContentProvider initializes the SDK).
-     * Called later, it does not reconfigure clients that already exist: cached
+     * Called later, it does not reconfigure most clients that already exist: cached
      * {@code RestClient} clients keep the bundled provider until their caches are cleared
-     * (at logout).
+     * ({@code RestClient.clearCaches}, which happens at that user's logout). The SDK's own
+     * client used for OAuth calls (token refresh, revoke, identity) is rebuilt on its next use.
      * Certificate validation still uses the platform's default trust manager (system and
      * user CAs, network security configuration). If the bundled provider cannot be
      * initialized, clients silently use the device's TLS provider.
@@ -169,9 +171,14 @@ public class HttpAccess {
      * @param enabled False to opt out of the bundled Conscrypt provider.
      */
     public static synchronized void setBundledConscryptEnabled(boolean enabled) {
+        final boolean changed = bundledConscryptEnabled != enabled;
         bundledConscryptEnabled = enabled;
         if (!enabled) {
             bundledConscryptInUse = false;
+        }
+        if (changed && DEFAULT != null) {
+            // The shared OAuth client was built with the previous setting: rebuild it on next use.
+            DEFAULT.okHttpClient = null;
         }
         updateProcessWideProvider();
     }
@@ -214,9 +221,9 @@ public class HttpAccess {
      * This changes TLS for every library in the process that creates its connections
      * through the default JSSE providers afterwards, including libraries unrelated to
      * Salesforce. Pass false to keep the bundled provider limited to MSDK's own clients.
-     * Call it before the first {@link #init(Context)} or client builder creation (which can run before
-     * {@code Application.onCreate}, for example from a ContentProvider), for example early in {@code Application.onCreate}, before the SDK is
-     * initialized): connections and factories that were created before the provider is
+     * Call it before the first {@link #init(Context)} or client builder creation, for example early in
+     * {@code Application.onCreate} (which can be too late if a ContentProvider initializes the SDK
+     * first): connections and factories that were created before the provider is
      * installed keep the provider they were built with. Has no effect while
      * {@link #setBundledConscryptEnabled(boolean)} is false. If another provider named
      * "Conscrypt" is already installed, it is left in place.
@@ -404,10 +411,16 @@ public class HttpAccess {
      * <p>
      * The connection spec is OkHttp's {@code MODERN_TLS} with its default TLS versions
      * (TLS 1.3 with TLS 1.2 as a fallback) and deliberately does not pin any version,
-     * so TLS 1.3-only endpoints (and TLS 1.3 key exchange groups provided by the
-     * platform, such as hybrid ML-KEM) can be negotiated.
+     * so TLS 1.3-only endpoints (and TLS 1.3 key exchange groups such as hybrid ML-KEM,
+     * offered when the bundled Conscrypt provider is in use) can be negotiated.
+     * <p>
+     * When the bundled Conscrypt provider is enabled, the builder is configured with it and with the
+     * platform's default trust manager. If that trust manager cannot be obtained, this method fails
+     * rather than use a different trust policy, so callers that replace the SSL socket factory
+     * themselves should still expect it to throw.
      *
      * @return the okHttpClient.Builder
+     * @throws IllegalStateException if the platform's default trust manager is unavailable.
      */
     public OkHttpClient.Builder createNewClientBuilder() {
         final OkHttpClient.Builder builder = new OkHttpClient.Builder()
@@ -442,7 +455,9 @@ public class HttpAccess {
 
     /**
      * Configures the builder to use the bundled Conscrypt provider, keeping the platform's
-     * default trust manager. Leaves the builder unchanged if initialization fails.
+     * default trust manager. Leaves the builder unchanged if the TLS provider cannot be initialized (the device's
+     * provider is used instead). Throws {@link IllegalStateException} if the platform trust manager itself is
+     * unavailable: the trust policy is never replaced by a lower-priority one.
      */
     private static synchronized boolean applyBundledConscrypt(OkHttpClient.Builder builder) {
         // Re-checked under the lock so that an opt-out cannot be overtaken by a builder in flight.
@@ -451,37 +466,40 @@ public class HttpAccess {
             updateFeatureFlags();
             return false;
         }
-        boolean succeeded = false;
-        boolean providerFailed = false;
+        // The trust policy is selected apart from the TLS provider: if the selected trust manager factory fails,
+        // the failure is surfaced to the caller. Falling back to another TLS provider would not help (it uses
+        // the same trust manager), and returning an unconfigured builder would let OkHttp's own unqualified
+        // trust manager lookup skip the broken factory and select a lower-priority one.
+        final X509TrustManager trustManager;
         try {
-            final X509TrustManager trustManager = defaultTrustManager();
-            try {
-                final SSLSocketFactory factory = createConscryptSocketFactory(trustManager);
-                if (forceBundledConfigureFailure) {
-                    throw new IllegalStateException("Bundled client configuration failure forced by a test");
-                }
-                builder.sslSocketFactory(factory, trustManager);
-                bundledConscryptInUse = true;
-                providerWithdrawnByFailure = false;
-                succeeded = true;
-            } catch (Exception | LinkageError e) {
-                providerFailed = true;
-                throw e;
+            trustManager = defaultTrustManager();
+        } catch (Exception | LinkageError e) {
+            bundledConscryptInUse = false;
+            providerWithdrawnByFailure = true;
+            removeOwnedProvider();
+            updateFeatureFlags();
+            SalesforceSDKLogger.e(TAG, "The platform trust manager is unavailable", e);
+            throw new IllegalStateException("The platform trust manager is unavailable; not using another trust policy", e);
+        }
+        boolean succeeded = false;
+        try {
+            final SSLSocketFactory factory = createConscryptSocketFactory(trustManager);
+            if (forceBundledConfigureFailure) {
+                throw new IllegalStateException("Bundled client configuration failure forced by a test");
             }
+            builder.sslSocketFactory(factory, trustManager);
+            bundledConscryptInUse = true;
+            providerWithdrawnByFailure = false;
+            succeeded = true;
         } catch (Exception | LinkageError e) {
             bundledConscryptInUse = false;
             SalesforceSDKLogger.w(TAG, "Bundled Conscrypt unavailable, using the device TLS provider", e);
-            if (providerFailed) {
-                // The bundled provider itself failed: withdraw the process-wide promotion so that
-                // independent clients do not keep selecting it while SDK requests recover.
-                providerWithdrawnByFailure = true;
-                removeOwnedProvider();
-            }
-            if (!applyDeviceTls(builder)) {
-                // The builder would otherwise implicitly pick the promoted SDK provider that just failed.
-                providerWithdrawnByFailure = true;
-                removeOwnedProvider();
-            }
+            // The bundled provider itself failed: withdraw the process-wide promotion so that
+            // independent clients do not keep selecting it while SDK requests recover. Also done when no
+            // device provider can be configured, since the builder would then pick the failed provider.
+            providerWithdrawnByFailure = true;
+            removeOwnedProvider();
+            applyDeviceTls(builder, trustManager);
         }
         updateFeatureFlags();
         return succeeded;
@@ -491,11 +509,11 @@ public class HttpAccess {
      * Configures the builder explicitly with an SSL context from a TLS provider other than the
      * SDK's bundled Conscrypt, so that the fallback does not depend on the process-wide provider
      * order (the bundled provider may already be installed at position 1). Tries each eligible
-     * provider in turn.
+     * provider in turn, with the trust manager that was already selected.
      *
      * @return False if no provider could be configured, leaving the builder unchanged.
      */
-    private static boolean applyDeviceTls(OkHttpClient.Builder builder) {
+    private static boolean applyDeviceTls(OkHttpClient.Builder builder, X509TrustManager trustManager) {
         // Security.getProviders(filter) returns null when nothing matches: treat that as an empty search.
         final Provider[] providers = Security.getProviders("SSLContext.TLS");
         if (providers == null) {
@@ -506,7 +524,6 @@ public class HttpAccess {
                 continue;
             }
             try {
-                final X509TrustManager trustManager = defaultTrustManager();
                 final SSLContext sslContext = SSLContext.getInstance("TLS", provider);
                 sslContext.init(null, new TrustManager[]{trustManager}, null);
                 final SSLSocketFactory factory = sslContext.getSocketFactory();

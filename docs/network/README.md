@@ -19,7 +19,7 @@ RestClient / RestRequest / RestResponse   (rest package: Salesforce REST API cal
 HttpAccess                                 (auth package: OkHttp client builder, TLS configuration, user agent)
         |
         v
-OkHttp  ->  platform TLS provider (or the bundled Conscrypt, if enabled)
+OkHttp  ->  bundled Conscrypt (default; the platform TLS provider if opted out or unavailable)
 ```
 
 - `RestClient` is the entry point for calls to Salesforce on behalf of a logged-in (or

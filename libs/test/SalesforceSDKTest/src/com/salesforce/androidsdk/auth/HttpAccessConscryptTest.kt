@@ -48,6 +48,7 @@ import org.junit.Assert.fail
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertSame
 import org.junit.Assume.assumeTrue
 import org.junit.Test
@@ -137,6 +138,14 @@ class HttpAccessConscryptTest {
     }
 
     @Test
+    fun test_givenPromotedProvider_whenBundledSetupFails_thenProviderIsWithdrawn() {
+        promoteAndAssertProvider()
+        HttpAccess.forceBundledSetupFailure = true
+        httpAccess.createNewClientBuilder()
+        assertNull(Security.getProvider(CONSCRYPT))
+    }
+
+    @Test
     fun test_givenBundledSetupFails_whenBuilderCreated_thenFallsBackAndProviderIsNotPromoted() {
         HttpAccess.forceBundledSetupFailure = true
         assertFalse(usesBundledConscrypt())
@@ -188,25 +197,43 @@ class HttpAccessConscryptTest {
     }
 
     @Test
-    fun test_givenSelectedTrustManagerProviderFails_whenBuilderCreated_thenDoesNotFallBackToLowerPriorityProvider() {
+    fun test_givenSelectedTrustManagerFactoryFailsToInitialize_whenBuilderCreated_thenThrowsInsteadOfUsingLowerPriorityProvider() {
         val broken = object : Provider("BrokenTmf", 1.0, "test") {
             init { put("TrustManagerFactory.PKIX", BrokenTrustManagerFactory::class.java.name) }
         }
+        promoteAndAssertProvider()
         Security.insertProviderAt(broken, 1)
         assertSame(broken, Security.getProviders("TrustManagerFactory.PKIX")[0])
-        // The intended factory cannot initialize: neither the bundled nor the device setup may switch to the
-        // trust anchors of a lower-priority provider, and the failed setup leaves nothing promoted.
-        val builder = httpAccess.createNewClientBuilder()
+        assertThrows(IllegalStateException::class.java) { httpAccess.createNewClientBuilder() }
         assertFalse(HttpAccess.isBundledConscryptInUse())
+        // The promoted provider was withdrawn, and neither a settings change nor init() reinstalls it.
+        assertNull(Security.getProvider(CONSCRYPT))
+        HttpAccess.setBundledConscryptProcessWide(true)
+        HttpAccess.init(InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as android.app.Application)
         assertNull(Security.getProvider(CONSCRYPT))
         assertFalse(isFeatureRegistered(Features.FEATURE_CONSCRYPT_SCOPED))
-        assertNotNull(builder)
     }
 
     @Test
-    fun test_givenNoUsableTrustManagerProvider_whenBuilderCreated_thenDoesNotThrowAndIsNotConfigured() {
+    fun test_givenSelectedTrustManagerFactoryCannotBeInstantiated_whenBuilderCreated_thenThrowsAndDoesNotReachClientConstruction() {
+        // The factory is advertised but its class cannot be instantiated: an unqualified lookup (as done by
+        // OkHttp's build() on an unconfigured builder) would skip it and select a lower-priority provider.
+        val broken = object : Provider("BrokenTmf", 1.0, "test") {
+            init { put("TrustManagerFactory.PKIX", "does.not.Exist") }
+        }
+        promoteAndAssertProvider()
+        Security.insertProviderAt(broken, 1)
+        assertSame(broken, Security.getProviders("TrustManagerFactory.PKIX")[0])
+        assertThrows(IllegalStateException::class.java) { httpAccess.createNewClientBuilder().build() }
+        assertThrows(IllegalStateException::class.java) { httpAccess.createNewClientBuilder() }
+        assertFalse(HttpAccess.isBundledConscryptInUse())
+        assertNull(Security.getProvider(CONSCRYPT))
+    }
+
+    @Test
+    fun test_givenNoUsableTrustManagerProvider_whenBuilderCreated_thenThrows() {
         Security.getProviders("TrustManagerFactory.PKIX")?.forEach { Security.removeProvider(it.name) }
-        httpAccess.createNewClientBuilder()
+        assertThrows(IllegalStateException::class.java) { httpAccess.createNewClientBuilder() }
         assertFalse(HttpAccess.isBundledConscryptInUse())
         // No implicit retry that could select the excluded SDK provider; it is not left promoted either.
         assertNull(Security.getProvider(CONSCRYPT))
