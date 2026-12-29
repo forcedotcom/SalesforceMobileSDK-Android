@@ -75,6 +75,7 @@ class HttpAccessConscryptTest {
     private var originalProcessWide = true
     private var originalInUse = false
     private var originalProviders: List<Provider> = emptyList()
+    private var originalWithdrawn = false
 
     @Before
     fun setUp() {
@@ -82,6 +83,7 @@ class HttpAccessConscryptTest {
         originalProcessWide = HttpAccess.isBundledConscryptProcessWide()
         originalInUse = HttpAccess.isBundledConscryptInUse()
         originalProviders = Security.getProviders().toList()
+        originalWithdrawn = HttpAccess.setProviderWithdrawnByFailure(false)
         // Start every test without any Conscrypt provider installed.
         Security.removeProvider(CONSCRYPT)
     }
@@ -93,6 +95,7 @@ class HttpAccessConscryptTest {
         HttpAccess.setBundledConscryptEnabled(originalEnabled)
         HttpAccess.setBundledConscryptProcessWide(originalProcessWide)
         HttpAccess.afterScopedSetupHook = null
+        HttpAccess.setProviderWithdrawnByFailure(originalWithdrawn)
         restoreProviders()
         // The providers were changed directly: restore the scoped state (CS) and reconcile the flags (CP).
         HttpAccess.restoreBundledConscryptInUse(originalInUse)
@@ -426,6 +429,25 @@ class HttpAccessConscryptTest {
         } finally {
             HttpAccess.setProcessWidePromotionAllowed(previous)
         }
+    }
+
+    @Test
+    fun test_givenProviderWithdrawnAfterConfigureFailure_whenInitCalledAgain_thenProviderStaysWithdrawnUntilScopedSetupSucceeds() {
+        httpAccess.createNewClientBuilder()
+        assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
+        HttpAccess.forceBundledConfigureFailure = true
+        httpAccess.createNewClientBuilder()
+        assertNull(Security.getProvider(CONSCRYPT))
+
+        HttpAccess.forceBundledConfigureFailure = false
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        HttpAccess.init(context)
+        assertNull("init must not reinstall a provider withdrawn by a failure", Security.getProvider(CONSCRYPT))
+        HttpAccess.setBundledConscryptProcessWide(true)
+        assertNull("a settings change must not reinstall it either", Security.getProvider(CONSCRYPT))
+
+        httpAccess.createNewClientBuilder()
+        assertSame(HttpAccess.getConscryptProvider(), Security.getProvider(CONSCRYPT))
     }
 
     // Settings calls made before the SDK initializes HttpAccess must not promote the provider.

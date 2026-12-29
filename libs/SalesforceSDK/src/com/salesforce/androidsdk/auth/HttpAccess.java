@@ -125,6 +125,19 @@ public class HttpAccess {
     @VisibleForTesting
     static volatile Runnable afterScopedSetupHook = null;
 
+    // True after a scoped setup failure withdrew the provider. While set, nothing installs it again (init, settings
+    // changes, other triggers): only a later successful scoped setup, which proves the provider works end to end,
+    // clears it. A factory-only trial is not enough, it does not exercise the step that failed.
+    private static volatile boolean providerWithdrawnByFailure = false;
+
+    /** Test hook: clears the withdrawn-by-failure state; returns the previous value. */
+    @VisibleForTesting
+    static boolean setProviderWithdrawnByFailure(boolean withdrawn) {
+        final boolean previous = providerWithdrawnByFailure;
+        providerWithdrawnByFailure = withdrawn;
+        return previous;
+    }
+
     // Bundled Conscrypt provider; created lazily.
     private static Provider conscryptProvider;
 
@@ -141,7 +154,8 @@ public class HttpAccess {
      * device's TLS provider.
      * <p>
      * Applies to clients created by {@link #createNewClientBuilder()} after the call, so
-     * call it before the SDK is initialized (for example in {@code Application.onCreate}).
+     * call it before the first {@link #init(Context)} or client builder creation, which can happen
+     * before {@code Application.onCreate} (for example when a ContentProvider initializes the SDK).
      * Called later, it does not reconfigure clients that already exist: cached
      * {@code RestClient} clients keep the bundled provider until their caches are cleared
      * (at logout).
@@ -200,7 +214,8 @@ public class HttpAccess {
      * This changes TLS for every library in the process that creates its connections
      * through the default JSSE providers afterwards, including libraries unrelated to
      * Salesforce. Pass false to keep the bundled provider limited to MSDK's own clients.
-     * Call it early (for example in {@code Application.onCreate}, before the SDK is
+     * Call it before the first {@link #init(Context)} or client builder creation (which can run before
+     * {@code Application.onCreate}, for example from a ContentProvider), for example early in {@code Application.onCreate}, before the SDK is
      * initialized): connections and factories that were created before the provider is
      * installed keep the provider they were built with. Has no effect while
      * {@link #setBundledConscryptEnabled(boolean)} is false. If another provider named
@@ -234,7 +249,8 @@ public class HttpAccess {
      */
     private static synchronized void updateProcessWideProvider() {
         try {
-            if (bundledConscryptEnabled && bundledConscryptProcessWide && processWidePromotionAllowed) {
+            if (bundledConscryptEnabled && bundledConscryptProcessWide
+                    && processWidePromotionAllowed && !providerWithdrawnByFailure) {
                 final Provider provider = getConscryptProvider();
                 if (Security.getProvider(provider.getName()) == null) {
                     // Validate that the provider works before promoting it for the whole process.
@@ -446,6 +462,7 @@ public class HttpAccess {
                 }
                 builder.sslSocketFactory(factory, trustManager);
                 bundledConscryptInUse = true;
+                providerWithdrawnByFailure = false;
                 succeeded = true;
             } catch (Exception | LinkageError e) {
                 providerFailed = true;
@@ -457,10 +474,12 @@ public class HttpAccess {
             if (providerFailed) {
                 // The bundled provider itself failed: withdraw the process-wide promotion so that
                 // independent clients do not keep selecting it while SDK requests recover.
+                providerWithdrawnByFailure = true;
                 removeOwnedProvider();
             }
             if (!applyDeviceTls(builder)) {
                 // The builder would otherwise implicitly pick the promoted SDK provider that just failed.
+                providerWithdrawnByFailure = true;
                 removeOwnedProvider();
             }
         }

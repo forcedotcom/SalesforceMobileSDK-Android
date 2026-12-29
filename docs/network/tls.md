@@ -48,6 +48,7 @@ clients and installs it process-wide:
   (SHA256withECDSA) and `Mac` (HmacSHA256) lookups still work with Android Keystore keys, on the API 31 to 37
   emulators. They do not cover every algorithm or every library; an app with unusual JCA usage can opt out with
   `setBundledConscryptProcessWide(false)`.
+- **A failure withdraws the provider until a scoped setup succeeds.** After a scoped setup failure withdraws the process-wide provider, nothing reinstalls it (not a repeated `HttpAccess.init()`, not a settings change) until a later client builder completes the scoped setup successfully. A factory-only trial would not exercise the step that failed. Covered by a test.
 - **Early settings never promote.** `setBundledConscryptEnabled` and `setBundledConscryptProcessWide` do not install the provider before `HttpAccess.init` runs or the first client builder is created (creating any builder counts, even while Conscrypt is disabled or when the scoped setup fails, though a failed builder never promotes by itself; promotion is allowed from then on, and later settings changes apply immediately). An app that opts out of the process-wide install early therefore cannot leave other libraries holding factories from a provider promoted in between. Covered by tests.
 - **Independent clients.** Tests with the provider promoted check that a plain `OkHttpClient` and an unqualified
   `SSLContext.getInstance("TLS")` initialized without trust managers accept a certificate from the test app's
@@ -62,7 +63,11 @@ clients and installs it process-wide:
 ## App-level settings
 
 All settings are static on `HttpAccess` and apply to clients created afterwards, so set them early, for
-example in `Application.onCreate`, before `SalesforceSDKManager` is initialized.
+example in `Application.onCreate`, before `SalesforceSDKManager` is initialized. What matters is that they run before the
+first `HttpAccess.init()` or client builder creation. `Application.onCreate` can be too late if something runs earlier, for
+example a startup `ContentProvider` that initializes the SDK or creates an `HttpAccess` builder; in that case set the
+settings from that component (or its earlier hook) instead. Opting out afterwards cannot replace factories that other
+libraries already obtained from the promoted provider.
 
 | API | Default | Effect |
 |---|---|---|
@@ -95,7 +100,7 @@ The SDK creates `HttpAccess.DEFAULT` and its first client builder while `Salesfo
 - `setBundledConscryptProcessWide(false)` removes the provider from `Security`, but sockets, factories and
   `SSLContext` objects that were already obtained through it keep using Conscrypt.
 
-To be sure nothing uses the bundled provider, call the settings first thing in `Application.onCreate`.
+To be sure nothing uses the bundled provider, call the settings before the first `HttpAccess.init()` or builder creation (first thing in `Application.onCreate`, unless a startup `ContentProvider` or similar runs earlier).
 
 ### Process-wide mode
 
@@ -104,7 +109,7 @@ To be sure nothing uses the bundled provider, call the settings first thing in `
   do with Salesforce. Apps that do not want this should call `setBundledConscryptProcessWide(false)`.
 - Objects created before the provider is installed keep the provider they were built with, so to affect other
   libraries the provider must be installed before they initialize their networking. Apps that need to opt
-  out must do so before the SDK is initialized (`Application.onCreate`).
+  out must do so before the first `HttpAccess.init()` or client builder creation (usually in `Application.onCreate`, but a startup `ContentProvider` that initializes the SDK runs earlier).
 - Platform `HttpsURLConnection` may keep a socket factory that was created earlier by the platform. Libraries
   that create their own `SSLContext` or OkHttp client after the call get the bundled provider.
 - If another provider named "Conscrypt" is already installed (for example by the app), the SDK leaves it in
