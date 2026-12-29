@@ -102,7 +102,10 @@ object CompositeRequestHelper {
     ): Map<String, RawSubResponse> {
         val refIdToRequests = LinkedHashMap<String, RestRequest>()
         for ((refId, request) in requests) refIdToRequests[refId] = request
-        val compositeRequest = RestRequest.getCompositeRequest(syncManager.apiVersion, allOrNone, refIdToRequests)
+        val built = RestRequest.getCompositeRequest(syncManager.apiVersion, allOrNone, refIdToRequests)
+        // Recent API versions collate the sub-requests when the key is omitted: say explicitly that they must not be
+        val body = JSONObject(built.requestBodyAsJson.toString()).put("collateSubrequests", false)
+        val compositeRequest = RestRequest(RestRequest.RestMethod.POST, built.path, body)
         val response = syncManager.sendSyncWithMobileSyncUserAgent(compositeRequest)
         if (!response.isSuccess) {
             throw MobileSyncException("sendCompositeRequest:$response")

@@ -277,7 +277,7 @@ class QueueBatchedReplayTest {
     }
 
     @Test
-    fun test_givenLookupAndWriteBatches_whenSyncUp_thenNoCompositeBodySetsCollateSubrequestsToTrue() {
+    fun test_givenLookupAndWriteBatches_whenSyncUp_thenEveryCompositeBodySetsCollateSubrequestsToFalse() {
         for (id in listOf("001A", "001B", "001C")) update(id)
 
         val sync = runQueueSync()
@@ -289,7 +289,85 @@ class QueueBatchedReplayTest {
         val composites = client.requests.filter { it.path.endsWith("/composite") }
         assertEquals(2, composites.size)
         for (request in composites) {
-            assertFalse(request.requestBodyAsJson.optBoolean("collateSubrequests", false))
+            assertTrue(request.requestBodyAsJson.has("collateSubrequests"))
+            assertEquals(false, request.requestBodyAsJson.get("collateSubrequests"))
+        }
+    }
+
+    @Test
+    fun test_givenWholeLookupFailsWhileFirstParticipantRewrittenAfterALeadingCreate_whenSyncUp_thenReplayRestartsAtTheBatchStartAndTheCreateGoesFirst() {
+        manager.createLocal(ACCOUNTS, account("local_x"))
+        for (id in listOf("001A", "001B")) update(id)
+        client.nextIds.add("001SX")
+        var failed = false
+        envelope = {
+            if (failed) {
+                null
+            } else {
+                failed = true
+                val entry = queueEntries().getJSONObject(1)
+                entry.put(SyncQueue.CHANGES, JSONObject().put("Name", "changed"))
+                store.update(SyncQueue.QUEUE_SOUP, entry, entry.getLong(SmartStore.SOUP_ENTRY_ID))
+                Reply(503, "")
+            }
+        }
+
+        val sync = runQueueSync(QueueSyncUpTarget(maxAttempts = 1))
+
+        assertEquals(SyncState.Status.DONE, sync.status)
+        // The CREATE has no lookup, so the failed lookup blamed A; A was rewritten, so nobody was charged and the replay
+        // restarted at the start of the batch: the CREATE is sent first, in the same request as the entries after it
+        assertEquals(
+            listOf(
+                listOf("GET Account/001A?fields=LastModifiedDate", "GET Account/001B?fields=LastModifiedDate"),
+                listOf("GET Account/001A?fields=LastModifiedDate", "GET Account/001B?fields=LastModifiedDate"),
+                listOf("POST Account", "PATCH Account/001A", "PATCH Account/001B")
+            ),
+            calls
+        )
+        assertEquals(0, queueEntries().length())
+    }
+
+    @Test
+    fun test_givenEarlierLookupOutcomesAndALaterStoppingLookup_whenSyncUp_thenEarlierOutcomesArePersistedBeforeTheStop() {
+        for (transportClass in listOf(true, false)) {
+            tearDown()
+            setUp()
+            calls.clear()
+            update("001A")                                    // conflict: parked
+            insertCleanRecord(ACCOUNTS, "001D", LOCAL_TS)
+            manager.deleteLocal(ACCOUNTS, "001D")             // gone: completes locally
+            update("001C")                                    // its lookup stops the sync
+            update("001E")                                    // after the stop
+            sub = { method, url, _ ->
+                when {
+                    method != "GET" -> defaultSub(method)
+                    url.contains("001A") -> Reply(200, """{"LastModifiedDate":"$NEWER_TS"}""")
+                    url.contains("001D") -> Reply(404, """[{"errorCode":"ENTITY_IS_DELETED","message":"gone"}]""")
+                    url.contains("001C") ->
+                        if (transportClass) Reply(503, """[{"errorCode":"SERVER_UNAVAILABLE"}]""") else Reply(400, """[{"errorCode":"INVALID_FIELD","message":"bad"}]""")
+                    else -> defaultSub(method)
+                }
+            }
+
+            val sync = runQueueSync(QueueSyncUpTarget(onPermanentError = PermanentErrorPolicy.STOP))
+
+            val label = (if (transportClass) "transport-class " else "record-level ") + "$calls ${queueEntries()}"
+            assertEquals(label, SyncState.Status.FAILED, sync.status)
+            assertEquals(label, 1, calls.size) // lookups only: nothing was written
+            val remaining = queueEntries()
+            assertEquals(label, listOf("001A", "001C", "001E"), (0 until remaining.length()).map { remaining.getJSONObject(it).getString(SyncQueue.RECORD_ID) })
+            // The conflict decided before the stop is persisted: parked (a park counts its attempt, as in a single replay)
+            assertEquals(label, "PARKED", remaining.getJSONObject(0).getString(SyncQueue.STATUS))
+            assertEquals(label, CONFLICT_ERROR, remaining.getJSONObject(0).getString(SyncQueue.LAST_ERROR))
+            assertEquals(label, 1, remaining.getJSONObject(0).getInt(SyncQueue.ATTEMPTS))
+            // The gone DELETE decided before the stop is completed: no entry, no record
+            assertNull(label, findRecord(ACCOUNTS, "001D"))
+            // The stopping entry stays pending with its attempt counted; the entry after it is untouched
+            assertEquals(label, "PENDING", remaining.getJSONObject(1).getString(SyncQueue.STATUS))
+            assertEquals(label, 1, remaining.getJSONObject(1).getInt(SyncQueue.ATTEMPTS))
+            assertEquals(label, "PENDING", remaining.getJSONObject(2).getString(SyncQueue.STATUS))
+            assertEquals(label, 0, remaining.getJSONObject(2).getInt(SyncQueue.ATTEMPTS))
         }
     }
 
