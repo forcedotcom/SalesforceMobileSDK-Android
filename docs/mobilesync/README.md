@@ -273,7 +273,8 @@ QueueSyncUpTarget(
     idFieldName: String? = null,
     modificationDateFieldName: String? = null,
     onPermanentError: QueueSyncUpTarget.PermanentErrorPolicy = PermanentErrorPolicy.PARK,
-    maxAttempts: Int = 0
+    maxAttempts: Int = 0,
+    maxBatchSize: Int = 25
 )
 ```
 
@@ -283,12 +284,13 @@ QueueSyncUpTarget(
 | `idFieldName` | Must be `Id` (or `null`). Any other value throws `IllegalArgumentException` (`requireIdField()`): the write API stores and looks up records under `Id` |
 | `onPermanentError` | `PermanentErrorPolicy.PARK` (default) or `STOP` |
 | `maxAttempts` | `0` (default) means never park on attempts. Negative throws `IllegalArgumentException` |
+| `maxBatchSize` | Most entries sent in one Composite request (default `25`, clamped to `1...25`; `1` turns batching off). See Batching below |
 
 JSON (`asJSON` / restored from JSON):
 
-- Keys `onPermanentError` (the enum name) and `maxAttempts`. They are part of the target, not of `SyncOptions`.
+- Keys `onPermanentError` (the enum name), `maxAttempts` and `maxBatchSize` (optional). They are part of the target, not of `SyncOptions`.
 - `createFieldlist` and `updateFieldlist` are dropped on load and never persisted: queue syncs send every changed field of the entry, except the configured modification date field of the target: `updateLocal` rejects `LastModifiedDate`, but cannot detect a custom `modificationDateFieldName`: a change to that field is queued, and the replay leaves it out (like any `CREATE` or `PATCH` of a sync up), so the entry clears without sending that value. A change containing `Id` is rejected by `updateLocal` before anything is written.
-- Invalid persisted values fall back to the defaults with a warning in the log, so a sync always loads: an unknown policy, or a `maxAttempts` that is negative, not a number, not integral or out of `Int` range. `Int`, `Long` and other integral numbers are accepted.
+- Invalid persisted values fall back to the defaults with a warning in the log, so a sync always loads: an unknown policy, or a `maxBatchSize` that is not a number (a number out of `1...25` is clamped), or a `maxAttempts` that is negative, not a number, not integral or out of `Int` range. `Int`, `Long` and other integral numbers are accepted.
 
 Android-specific behavior:
 
@@ -377,7 +379,19 @@ Behavior shared with iOS:
 - **Cross-soup copies:** copies of the same server id in other soups are not rewritten by the 404 re-create; under `OVERWRITE` each gets its own re-create, which can create a duplicate.
 - **`OVERWRITE` window:** an edit made between the page snapshot and its save is overwritten and its entries are dropped (the server wins, by design).
 - **Crash between a send and its commit:** a crash after a successful send leaves the entry, which is replayed on the next run.
-- Not covered yet: re-parenting an existing record, per-field conflicts, batching, coalescing, Cordova / React Native bridges.
+- Not covered yet: re-parenting an existing record, per-field conflicts, batching of upserts and of `OVERWRITE` updates, coalescing, Cordova / React Native bridges.
+
+### Batching
+
+Consecutive entries that do not depend on each other are sent in one Composite request (`allOrNone=false`, up to `maxBatchSize` sub-requests, in sequence order). An entry joins a batch only if it is `PENDING`, has no record-level problem, is not an upsert, is not the DELETE of a local id, is not an UPDATE under `OVERWRITE` (its 404 can trigger the re-create, which runs alone), and does not depend on a member: its record id, its `parentRef` and the ids in its `changes` differ from the record ids of the members. While the run holds blocks or upsert state, no new batch is built and entries are sent alone; a batch that was already built is not split (if one of its entries is parked by the conflict lookup, the others are still sent in one Composite request). A batch of one entry is a single request.
+
+Each entry gets the outcome and the error policy of a single request, with two exceptions that come from deciding several entries before the first failure is known: (1) under `STOP`, a later `CREATE` already sent in the same Composite request can succeed and complete after an earlier entry fails, where a single replay would have left it unsent; (2) the conflict lookups run before any write, so a later entry can be parked by a conflict, or a DELETE of a record already deleted on the server completed locally, before an earlier write stops the run. After a failure, entries after the failing one are therefore not guaranteed to still be pending.
+
+Under `LEAVE_IF_CHANGED`, the modification dates of the entries that need a conflict check are read in one Composite request of GETs (25 at most) before anything of the batch is written, so the checks see the server as it was before the writes of the batch. Each answer is handled with the rules of a single check, but all of them are decided before the first write (see the exceptions above). A failure of the whole lookup stops the sync before any write, and only the first entry that took part in it gets the attempt, and only if it still matches when it is re-read. If that entry was rewritten or removed in the meantime, nothing is charged or parked: the batch is abandoned and the replay restarts at the start of the batch (so a leading `CREATE` still goes first), and the run can finish normally.
+
+The answer of each sub-request is persisted in sequence order, one transaction per entry, through the code of a single response (the answers of the whole request are persisted even after a failure, see the exceptions above). The first stopping outcome (a transport failure, or a rejection under `STOP`) is remembered, the other answers are still persisted (failed ones after it are left alone), then the sync fails. A failure of the whole request stops the sync and only the first entry of the batch gets the attempt. Before a batch is sent every member is read again: a removed one is dropped, a changed or parked one abandons the batch (nothing is sent, the replay resumes at its first entry).
+
+A target subclass that overrides `createOnServer`, `updateOnServer` or `deleteOnServer` is not called for batched entries: set `maxBatchSize` to `1`.
 
 ### Callbacks
 
