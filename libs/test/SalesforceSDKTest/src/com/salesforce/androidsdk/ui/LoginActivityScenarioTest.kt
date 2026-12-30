@@ -690,7 +690,7 @@ class CancellationObservingLoginActivity : LoginActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        viewModel.onBrowserCustomTabReady = {}
+        viewModel.onBrowserCustomTabReady = { _, _ -> }
     }
 
     override fun onAuthFlowCancelled() {

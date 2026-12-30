@@ -163,8 +163,32 @@ open class LoginViewModel(
     /** The Salesforce Identity API UI Bridge front door bridge URL for use in the web view when overriding the standard login URL */
     val frontDoorBridgeUrl = MediatorLiveData<String?>()
 
-    /** Callback invoked when [browserCustomTabUrl] is ready and should be launched in a browser custom tab. Set by the Activity. */
-    internal var onBrowserCustomTabReady: ((String) -> Unit)? = null
+    /**
+     * Snapshot of all attempt inputs captured at the time the authorization URL is built by
+     * [generateAuthorizationUrl]. Passed to [onBrowserCustomTabReady] and stored here for the
+     * admin launch path so every launch pairs its URL with the exact inputs that produced it.
+     */
+    internal data class LaunchAttemptSnapshot(
+        val loginServerUrl: String,
+        val oAuthConfig: OAuthConfig,
+        val codeVerifier: String,
+        val pendingCredentialsId: String?,
+        val resolvedConsumerKey: String,
+    )
+
+    /**
+     * Snapshot of the most recently built authorization URL's attempt inputs. Stored here so
+     * [LoginActivity.launchLoginForAdminsAction] can retrieve the same inputs that produced
+     * [browserCustomTabUrl] without re-reading the live ViewModel state.
+     */
+    internal var pendingLaunchAttemptSnapshot: LaunchAttemptSnapshot? = null
+
+    /**
+     * Callback invoked when [browserCustomTabUrl] is ready. The second argument is a full
+     * [LaunchAttemptSnapshot] capturing all inputs used to build the URL — the Activity uses
+     * this to populate the attempt context without re-reading any live ViewModel field.
+     */
+    internal var onBrowserCustomTabReady: ((url: String, snapshot: LaunchAttemptSnapshot) -> Unit)? = null
 
     /**
      * The callback notified when a WebView OAuth authorization URL's matching
@@ -238,9 +262,16 @@ open class LoginViewModel(
     /** Additional Auth Values used for login. */
     open var additionalParameters = hashMapOf<String, String>()
 
-    /** Credentials identifier pre-generated for a pending DPoP login; reused in doCodeExchange(). */
+    /**
+     * Credentials identifier pre-generated for a pending DPoP login; reused in doCodeExchange().
+     * Backed by an [AtomicReference] so compare-and-set at exchange time is race-free.
+     */
+    private val _pendingCredentialsIdentifier = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
     @VisibleForTesting
-    internal var pendingCredentialsIdentifier: String? = null
+    internal var pendingCredentialsIdentifier: String?
+        get() = _pendingCredentialsIdentifier.get()
+        set(value) { _pendingCredentialsIdentifier.set(value) }
 
     /** Connected App/External Client App client Id. */
     @Deprecated("Will be removed in Mobile SDK 14.0, please use " +
@@ -332,8 +363,9 @@ open class LoginViewModel(
         }
     }
 
-    // The default, locally generated code verifier
-    @VisibleForTesting
+    // The default, locally generated code verifier.
+    // Not annotated @VisibleForTesting: written from LoginActivity.buildBrowserOnCompleted
+    // (production code); `internal` provides test accessibility.
     internal var codeVerifier: String? = null
 
     /** The Salesforce Welcome Login hint parameter value for the OAuth authorize endpoint */
@@ -542,10 +574,41 @@ open class LoginViewModel(
         onAuthFlowError: (error: String, errorDesc: String?, e: Throwable?) -> Unit,
         onAuthFlowSuccess: (userAccount: UserAccount) -> Unit,
         loginServer: String? = null,
+        /**
+         * When non-null, used as the PKCE verifier instead of [codeVerifier], preventing a
+         * concurrent [generateAuthorizationUrl] from overwriting the value before the IO
+         * coroutine reads it.
+         */
+        codeVerifierOverride: String? = null,
+        /**
+         * When non-null, used for consumerKey and redirectUri instead of [oAuthConfig], for
+         * the same reason as [codeVerifierOverride].
+         */
+        oAuthConfigOverride: OAuthConfig? = null,
+        /**
+         * When non-null, used as the DPoP key identifier instead of [pendingCredentialsIdentifier].
+         */
+        pendingCredentialsIdOverride: String? = null,
+        /**
+         * True when [pendingCredentialsIdOverride] was explicitly supplied by a browser attempt
+         * (even if the value is null for a non-DPoP login). False for legacy / WebView callers
+         * that do not supply the override at all.
+         *
+         * This flag distinguishes "browser attempt captured null" from "caller supplied nothing",
+         * preventing [doCodeExchange] from falling back to the live [pendingCredentialsIdentifier]
+         * and accidentally stealing a concurrent DPoP attempt's key.
+         */
+        pendingCredentialsIdOverrideSet: Boolean = false,
+        /**
+         * When non-null, used as the consumer key for token exchange and account creation.
+         * Captures the resolved `LoginViewModel.consumerKey` at launch time (including the
+         * deprecated `clientId` override) so changes after launch do not affect the exchange.
+         */
+        consumerKeyOverride: String? = null,
         tokenMigration: Boolean = false,
         onAuthFlowFinished: (proceed: () -> Unit) -> Unit = { proceed -> proceed() },
     ) = CoroutineScope(IO).launch {
-        doCodeExchange(code, onAuthFlowError, onAuthFlowSuccess, loginServer, tokenMigration, onAuthFlowFinished)
+        doCodeExchange(code, onAuthFlowError, onAuthFlowSuccess, loginServer, codeVerifierOverride, oAuthConfigOverride, pendingCredentialsIdOverride, pendingCredentialsIdOverrideSet, consumerKeyOverride, tokenMigration, onAuthFlowFinished)
     }
 
     /**
@@ -559,17 +622,26 @@ open class LoginViewModel(
         tokenMigration: Boolean = false,
         loginServer: String? = null,
         credentialsIdentifier: String? = null,
+        /** When non-null, used for consumerKey and redirectUri instead of live [oAuthConfig]. */
+        oAuthConfigOverride: OAuthConfig? = null,
+        /** When non-null, overrides the computed consumer key (browser path: launch-time snapshot). */
+        consumerKeyOverride: String? = null,
         onAuthFlowFinished: (proceed: () -> Unit) -> Unit = { proceed -> proceed() },
     ) {
         // Clear cookies after successful authentication to prevent automatic re-login if the user tries to add another user right away.
         if (SalesforceSDKManager.getInstance().clearCookiesAfterLogin) {
             clearCookies()
         }
+        val effectiveConfig = oAuthConfigOverride ?: oAuthConfig
+        @Suppress("DEPRECATION")
+        val effectiveConsumerKey = consumerKeyOverride
+            ?: if (clientId != bootConfig.remoteAccessConsumerKey) clientId
+               else effectiveConfig.consumerKey
         onAuthFlowComplete(
             tokenResponse = tr,
             loginServer = loginServer ?: selectedServer.value ?: "",
-            consumerKey = consumerKey,
-            redirectUri = oAuthConfig.redirectUri,
+            consumerKey = effectiveConsumerKey,
+            redirectUri = effectiveConfig.redirectUri,
             onAuthFlowError = onAuthFlowError,
             onAuthFlowSuccess = onAuthFlowSuccess,
             buildAccountName = ::buildAccountName,
@@ -669,6 +741,7 @@ open class LoginViewModel(
      * @property usesWebServerFlow The OAuth flow selected for the WebView URL.
      * @property browserTabUrl The Web Server Flow URL for a custom tab.
      * @property webViewUrl The URL for the selected WebView OAuth flow.
+     * @property attemptSnapshot The browser-attempt inputs that produced these URLs.
      */
     private class AuthorizationUrls(
         val server: String,
@@ -678,6 +751,7 @@ open class LoginViewModel(
         val usesWebServerFlow: Boolean,
         val browserTabUrl: String,
         val webViewUrl: String,
+        val attemptSnapshot: LaunchAttemptSnapshot,
     )
 
     /**
@@ -706,7 +780,15 @@ open class LoginViewModel(
             val webServerFlow = useWebServerFlow(sdkManager, attestationTransaction.enabled)
             val codeChallenge = getSHA256Hash(codeVerifier)
 
-            addDpopJktIfNeeded(server, sdkManager, additionalParameters)
+            // The credential ID the DPoP step used to derive dpop_jkt, returned (not re-read from the
+            // shared slot, which an earlier login's completion can clear) so the snapshot's ID always
+            // matches the thumbprint in this request's URL. Null when no dpop_jkt was added.
+            // Request-local parameters: dpop_jkt is written into this copy, never into the shared
+            // (host-visible) map, so an overlapping request cannot swap this URL's thumbprint.
+            // dpop_jkt is SDK-owned; drop any stale value from the shared map as before.
+            additionalParameters.remove("dpop_jkt")
+            val requestParameters = HashMap(additionalParameters)
+            val capturedPendingCredentialsId = addDpopJktIfNeeded(server, sdkManager, requestParameters)
 
             val webServerAuthorizationUrl = OAuth2.getAuthorizationUrl(
                 /* useWebServerAuthentication = */ true,
@@ -718,7 +800,7 @@ open class LoginViewModel(
                 loginHint,
                 authorizationDisplayType,
                 codeChallenge,
-                additionalParameters
+                requestParameters
             )
 
             val browserTabUrlValue = webServerAuthorizationUrl.toString()
@@ -736,7 +818,7 @@ open class LoginViewModel(
                     loginHint,
                     authorizationDisplayType,
                     codeChallenge,
-                    additionalParameters
+                    requestParameters
                 )
                 userAgentAuthorizationUrl.toString()
             }
@@ -747,6 +829,13 @@ open class LoginViewModel(
             AuthorizationUrls(
                 server, config, codeVerifier, attestationTransaction, webServerFlow,
                 browserTabUrlValue, webViewUrlValue,
+                LaunchAttemptSnapshot(
+                    loginServerUrl = server,
+                    oAuthConfig = config,
+                    codeVerifier = codeVerifier,
+                    pendingCredentialsId = capturedPendingCredentialsId,
+                    resolvedConsumerKey = consumerKey,
+                ),
             )
         }
 
@@ -760,14 +849,16 @@ open class LoginViewModel(
         appAttestationTransaction = urls.attestationTransaction
         authorizationUsesWebServerFlow = launchingCustomTab || urls.usesWebServerFlow
         if (!launchingCustomTab) onWebViewUrlReady?.invoke()
+        pendingLaunchAttemptSnapshot = urls.attemptSnapshot  // stored for the admin launch path
         browserCustomTabUrl.value = urls.browserTabUrl
 
         // When a Custom Tab is the login surface the WebView is never used for login, so keep it blank.
         loginUrl.value = if (launchingCustomTab) ABOUT_BLANK else urls.webViewUrl
 
-        // Launch the browser custom tab when applicable.
+        // Launch the browser custom tab when applicable, passing the full attempt snapshot so the
+        // Activity does not re-read any live ViewModel field for this URL's inputs.
         if (launchingCustomTab) {
-            onBrowserCustomTabReady?.invoke(urls.browserTabUrl)
+            onBrowserCustomTabReady?.invoke(urls.browserTabUrl, urls.attemptSnapshot)
         }
     }
 
@@ -777,6 +868,16 @@ open class LoginViewModel(
         onAuthFlowError: (error: String, errorDesc: String?, e: Throwable?) -> Unit,
         onAuthFlowSuccess: (userAccount: UserAccount) -> Unit,
         loginServer: String? = null,
+        /** See [onWebServerFlowComplete.codeVerifierOverride]. */
+        codeVerifierOverride: String? = null,
+        /** See [onWebServerFlowComplete.oAuthConfigOverride]. */
+        oAuthConfigOverride: OAuthConfig? = null,
+        /** See [onWebServerFlowComplete.pendingCredentialsIdOverride]. */
+        pendingCredentialsIdOverride: String? = null,
+        /** See [onWebServerFlowComplete.pendingCredentialsIdOverrideSet]. */
+        pendingCredentialsIdOverrideSet: Boolean = false,
+        /** See [onWebServerFlowComplete.consumerKeyOverride]. */
+        consumerKeyOverride: String? = null,
         tokenMigration: Boolean = false,
         onAuthFlowFinished: (proceed: () -> Unit) -> Unit = { proceed -> proceed() },
     ) = withContext(IO) {
@@ -786,10 +887,53 @@ open class LoginViewModel(
                 isUsingFrontDoorBridge -> frontdoorBridgeServer
                 else -> authorizationServer ?: selectedServer.value
             }
-            val verifier = if (isUsingFrontDoorBridge) frontdoorBridgeCodeVerifier else codeVerifier
+            // Use override values when present so a concurrent generateAuthorizationUrl cannot
+            // overwrite ViewModel fields between the main-thread assignment and this IO read.
+            val verifier = codeVerifierOverride
+                ?: if (isUsingFrontDoorBridge) frontdoorBridgeCodeVerifier else codeVerifier
+            val effectiveConfig = oAuthConfigOverride ?: oAuthConfig
+            // Use the launch-time snapshot when available (browser path), falling back to
+            // the live computation (WebView / legacy path). The snapshot captures the deprecated
+            // clientId override at the moment the authorization URL was built so a later change
+            // to the override does not affect this attempt's exchange or account creation.
+            @Suppress("DEPRECATION")
+            val effectiveConsumerKey = consumerKeyOverride
+                ?: if (clientId != bootConfig.remoteAccessConsumerKey) clientId
+                   else effectiveConfig.consumerKey
 
-            val credentialsIdentifier = pendingCredentialsIdentifier?.also { pendingCredentialsIdentifier = null }
-                ?: java.util.UUID.randomUUID().toString()
+            // When the browser path sets pendingCredentialsIdOverrideSet=true, use the override
+            // even if it is null (non-DPoP launch → generate a fresh UUID). This prevents
+            // doCodeExchange from falling back to the live pendingCredentialsIdentifier, which
+            // could belong to a concurrent DPoP attempt. Legacy / WebView callers leave
+            // pendingCredentialsIdOverrideSet=false and continue to read-and-clear the ViewModel
+            // value as before.
+            val credentialsIdentifier = when {
+                pendingCredentialsIdOverrideSet -> {
+                    val id = pendingCredentialsIdOverride ?: java.util.UUID.randomUUID().toString()
+                    // Clear the ViewModel slot only when the override is non-null AND the slot
+                    // still holds that exact ID. Using compareAndSet makes the check-and-clear
+                    // atomic, preventing an older completion from clearing a new ID published
+                    // by a concurrent generateAuthorizationUrl after the read but before the write.
+                    // When the override is null (non-DPoP launch) the slot belongs to a concurrent
+                    // DPoP attempt and must never be touched.
+                    if (pendingCredentialsIdOverride != null) {
+                        // compareAndSet uses reference equality, but a bundle-restored String has the
+                        // same value in a different instance. Read the live reference first, check
+                        // by value (.equals), then CAS against the live reference so we atomically
+                        // clear the slot if it still holds the same string we just used — whether
+                        // that is the original instance or a restored one with equal content.
+                        val liveRef = _pendingCredentialsIdentifier.get()
+                        if (liveRef == pendingCredentialsIdOverride) {
+                            _pendingCredentialsIdentifier.compareAndSet(liveRef, null)
+                        }
+                    }
+                    id
+                }
+                else ->
+                    // Use getAndSet for atomic read-and-clear on the legacy / WebView path.
+                    _pendingCredentialsIdentifier.getAndSet(null)
+                        ?: java.util.UUID.randomUUID().toString()
+            }
 
             val attestationTransaction = appAttestationTransaction.takeUnless { isUsingFrontDoorBridge }
             appAttestationTransaction = null
@@ -797,15 +941,17 @@ open class LoginViewModel(
                 exchangeCode(
                     HttpAccess.DEFAULT,
                     URI.create(server),
-                    consumerKey,
+                    effectiveConsumerKey,
                     code,
                     verifier,
-                    oAuthConfig.redirectUri,
+                    effectiveConfig.redirectUri,
                     SalesforceSDKManager.getInstance(),
                     credentialsIdentifier,
                 )
             }
-            onAuthFlowComplete(tokenResponse, onAuthFlowError, onAuthFlowSuccess, tokenMigration, server, credentialsIdentifier, onAuthFlowFinished)
+            // Pass the ORIGINAL oAuthConfigOverride (not effectiveConfig) so the WebView path
+            // (oAuthConfigOverride == null) keeps using the consumerKey ViewModel property.
+            onAuthFlowComplete(tokenResponse, onAuthFlowError, onAuthFlowSuccess, tokenMigration, server, credentialsIdentifier, oAuthConfigOverride = oAuthConfigOverride, consumerKeyOverride = consumerKeyOverride, onAuthFlowFinished)
         }.onFailure { throwable ->
             e(TAG, "Exception occurred while making token request", throwable)
             onAuthFlowError("Token Request Error", throwable.message, throwable)
@@ -844,12 +990,16 @@ open class LoginViewModel(
      * Whether DPoP is enabled is determined by [dpopOverride] when set (a per-call intent for
      * a pending token migration), falling back to [SalesforceSDKManager.useDPoP] otherwise —
      * the normal-login path never sets [dpopOverride], so its gating is unchanged.
+     *
+     * @return The credential ID whose key produced the `dpop_jkt` added to [params], or null when
+     * no `dpop_jkt` was added. Callers must use this value rather than re-reading the shared
+     * [pendingCredentialsIdentifier] slot, which an earlier login's completion can clear.
      */
     private fun addDpopJktIfNeeded(
         server: String,
         sdkManager: SalesforceSDKManager,
         params: MutableMap<String, String>,
-    ) {
+    ): String? {
         // Welcome Discovery is a pre-authentication host, not a resource server — never attach
         // dpop_jkt there. Belt-and-suspenders guard: generateAuthorizationUrl is not called for
         // the discovery URL today (reloadWebView short-circuits it), but this prevents a stale
@@ -865,9 +1015,9 @@ open class LoginViewModel(
                 }
             }
             pendingCredentialsIdentifier = null
-            return
+            return null
         }
-        runCatching {
+        return runCatching {
             val credId = pendingCredentialsIdentifier
                 ?: java.util.UUID.randomUUID().toString().also { pendingCredentialsIdentifier = it }
             val alias = DPoPKeyManager.aliasForCredentialsIdentifier(credId)
@@ -875,9 +1025,10 @@ open class LoginViewModel(
             val thumbprint = DPoPProofBuilder.jwkThumbprint(keyPair.public as ECPublicKey)
             params["dpop_jkt"] = thumbprint
             i(TAG, "DPoP binding at /authorize: scope=$credId jkt=$thumbprint")
+            credId
         }.onFailure { t ->
             android.util.Log.w(TAG, "Failed to compute dpop_jkt for /authorize; proceeding without it", t)
-        }
+        }.getOrNull()
     }
 
     companion object {
