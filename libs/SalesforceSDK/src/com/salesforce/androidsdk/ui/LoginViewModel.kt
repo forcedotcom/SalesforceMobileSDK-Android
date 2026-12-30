@@ -952,7 +952,9 @@ open class LoginViewModel(
             val attestationTransaction = if (appAttestationTransactionOverride != null) {
                 // Browser path: use the snapshot value; do NOT touch the live field so a concurrent
                 // generateAuthorizationUrl's transaction is not destroyed.
-                appAttestationTransactionOverride
+                // Apply the same front-door bridge exclusion as the WebView path: a bridge exchange
+                // should never carry attestation, regardless of how the override was set.
+                appAttestationTransactionOverride.takeUnless { isUsingFrontDoorBridge }
             } else {
                 // WebView / migration path: read and clear the live field as before.
                 appAttestationTransaction.takeUnless { isUsingFrontDoorBridge }

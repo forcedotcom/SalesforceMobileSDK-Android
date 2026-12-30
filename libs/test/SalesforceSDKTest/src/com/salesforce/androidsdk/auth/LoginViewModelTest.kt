@@ -3143,8 +3143,11 @@ class LoginViewModelTest {
 
     // Helper: mock exchangeCode to capture the AppAttestationTransaction from the thread-local
     // and throw to stop the exchange.
-    private fun setupExchangeCodeCapture(): () -> AppAttestationTransaction? {
+    // Returns a pair: first lambda returns the captured transaction; second returns whether
+    // exchangeCode was actually invoked (guards against false-positive null assertions).
+    private fun setupExchangeCodeCapture(): Pair<() -> AppAttestationTransaction?, () -> Boolean> {
         var captured: AppAttestationTransaction? = null
+        var exchangeInvoked = false
         mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
         every {
             com.salesforce.androidsdk.auth.OAuth2.exchangeCode(
@@ -3153,9 +3156,10 @@ class LoginViewModelTest {
         } answers {
             // Thread-local is set by withAppAttestationTransaction at this point.
             captured = AppAttestationContext.takeAppAttestationTransactionForCodeExchange("authorization_code")
+            exchangeInvoked = true
             throw RuntimeException("stop-after-capture")
         }
-        return { captured }
+        return Pair({ captured }, { exchangeInvoked })
     }
 
     // VM-0a: generateAuthorizationUrl (browser-tab path) populates snapshot with enabled=true.
@@ -3218,7 +3222,7 @@ class LoginViewModelTest {
     // is overwritten by attempt-2 (enabled=false). Live field is NOT cleared (Race 2 fix).
     @Test
     fun doCodeExchange_withAttestationOverride_usesOverrideNotLiveField_andDoesNotClearLiveField() {
-        val getCapture = setupExchangeCodeCapture()
+        val (getCapture, wasExchangeCalled) = setupExchangeCodeCapture()
         try {
             // Attempt-2 overwrites the live field with enabled=false.
             viewModel.appAttestationTransaction = AppAttestationTransaction(enabled = false)
@@ -3244,7 +3248,7 @@ class LoginViewModelTest {
     // VM-2: disabled transaction override (enabled=false) does not clear live field.
     @Test
     fun doCodeExchange_withDisabledAttestationOverride_passesDisabledTransaction_andDoesNotClearLiveField() {
-        val getCapture = setupExchangeCodeCapture()
+        val (getCapture, _) = setupExchangeCodeCapture()
         try {
             // Live field holds a concurrent attempt's enabled=true transaction.
             viewModel.appAttestationTransaction = AppAttestationTransaction(enabled = true)
@@ -3269,7 +3273,7 @@ class LoginViewModelTest {
     // VM-3: WebView / legacy path (no override) reads and clears the live field.
     @Test
     fun doCodeExchange_withoutAttestationOverride_readsAndClearsLiveField() {
-        val getCapture = setupExchangeCodeCapture()
+        val (getCapture, _) = setupExchangeCodeCapture()
         try {
             viewModel.appAttestationTransaction = AppAttestationTransaction(enabled = true)
             val job = viewModel.onWebServerFlowComplete(
@@ -3292,7 +3296,7 @@ class LoginViewModelTest {
     // VM-3b: WebView path when live field is already null.
     @Test
     fun doCodeExchange_withoutAttestationOverride_whenLiveFieldNull_passesNullAndFieldRemainsNull() {
-        val getCapture = setupExchangeCodeCapture()
+        val (getCapture, wasExchangeCalled) = setupExchangeCodeCapture()
         try {
             viewModel.appAttestationTransaction = null  // attestation was not active
             val job = viewModel.onWebServerFlowComplete(
@@ -3306,6 +3310,9 @@ class LoginViewModelTest {
         }
         // null was forwarded — no attestation.
         // Note: takeAppAttestationTransactionForCodeExchange returns null for null transaction.
+        // Explicitly verify exchange was called (assertNull alone cannot distinguish
+        // "exchange ran and received null" from "exchange was never reached").
+        assertTrue("Exchange must have been invoked on the WebView path", wasExchangeCalled())
         assertNull("Null live field must result in null transaction forwarded", getCapture())
         // Field stays null.
         assertNull(viewModel.appAttestationTransaction)
@@ -3314,7 +3321,7 @@ class LoginViewModelTest {
     // VM-4: Front-door-bridge path skips attestation when no override (takeUnless path).
     @Test
     fun doCodeExchange_withFrontDoorBridge_andNoOverride_skipsAttestation() {
-        val getCapture = setupExchangeCodeCapture()
+        val (getCapture, wasExchangeCalled) = setupExchangeCodeCapture()
         try {
             viewModel.loginWithFrontDoorBridgeUrl(
                 frontdoorBridgeUrl = "https://test.salesforce.com/frontdoor",
@@ -3332,14 +3339,41 @@ class LoginViewModelTest {
             unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
         }
         // Front-door bridge: attestation must be skipped (null forwarded), live field cleared.
+        // Verify exchange was reached (null != exchange never called).
+        assertTrue("Exchange must have been invoked on the front-door bridge path", wasExchangeCalled())
         assertNull("Front-door bridge must skip attestation", getCapture())
         assertNull(viewModel.appAttestationTransaction)
+    }
+
+    // VM-4b: Front-door bridge with non-null override still skips attestation (override path
+    // now also applies takeUnless { isUsingFrontDoorBridge }).
+    @Test
+    fun doCodeExchange_withFrontDoorBridge_andNonNullOverride_stillSkipsAttestation() {
+        val (getCapture, wasExchangeCalled) = setupExchangeCodeCapture()
+        try {
+            viewModel.loginWithFrontDoorBridgeUrl(
+                frontdoorBridgeUrl = "https://test.salesforce.com/frontdoor",
+                pkceCodeVerifier = "pkce-verifier",
+            )
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                // override is non-null but isUsingFrontDoorBridge → bridge exclusion still applies
+                appAttestationTransactionOverride = AppAttestationTransaction(enabled = true),
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+        assertTrue("Exchange must have been invoked", wasExchangeCalled())
+        assertNull("Bridge exclusion must override the non-null override", getCapture())
     }
 
     // VM-6: onWebServerFlowComplete forwards appAttestationTransactionOverride to doCodeExchange.
     @Test
     fun onWebServerFlowComplete_forwardsAttestationTransactionOverride_toDoCodeExchange() {
-        val getCapture = setupExchangeCodeCapture()
+        val (getCapture, _) = setupExchangeCodeCapture()
         try {
             // Live field is disabled; override is enabled — forwarding is verified by the
             // exchange receiving enabled=true.
