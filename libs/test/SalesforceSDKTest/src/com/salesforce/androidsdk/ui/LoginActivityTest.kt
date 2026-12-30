@@ -1370,9 +1370,22 @@ class LoginActivityTest {
 
     // LA-2: buildBrowserOnCompleted constructs AppAttestationTransaction(enabled) correctly.
     // Verifies that enabled=true is forwarded to onWebServerFlowComplete, not inverted or dropped.
+    //
+    // Uses mockk<LoginActivity>() (a pure proxy) rather than object : LoginActivity().
+    // A live Activity runs the real class initializer: browserAuthManager, Compose states, and
+    // LiveData all hold strong references to the MockK mock through the captured closures in
+    // buildBrowserOnCompleted. After unmockkAll() MockK clears its own registry, but the live
+    // Activity's real fields still hold the mock — the graph never gets collected across the
+    // full test suite and exhausts the heap. A pure proxy has no initializer chain; MockK can
+    // fully release both objects on unmockkAll().
     @Test
     fun buildBrowserOnCompleted_constructsCorrectTransactionOverride() {
         val mockViewModel = mockk<LoginViewModel>(relaxed = true)
+
+        // Pure proxy — no real Activity initializer runs.
+        val activity = mockk<LoginActivity>()
+        every { activity.viewModel } returns mockViewModel
+        every { activity.buildBrowserOnCompleted() } answers { callOriginal() }
 
         val attemptContext = BrowserAttemptContext(
             oAuthConfig = OAuthConfig("key", "testsfdc://callback"),
@@ -1384,17 +1397,12 @@ class LoginActivityTest {
             appAttestationEnabled = true,
         )
 
-        InstrumentationRegistry.getInstrumentation().runOnMainSync {
-            val activity = object : LoginActivity() {
-                override val viewModel: LoginViewModel = mockViewModel
-            }
-            // buildBrowserOnCompleted is @VisibleForTesting internal per spec.
-            val callback = activity.buildBrowserOnCompleted()
-            callback.invoke("auth-code", null, null, attemptContext)
-        }
+        // buildBrowserOnCompleted is @VisibleForTesting internal per spec.
+        val callback = activity.buildBrowserOnCompleted()
+        callback.invoke("auth-code", null, null, attemptContext)
 
-        // Verify: AppAttestationTransaction was constructed with enabled=true (from attemptContext.appAttestationEnabled),
-        // not with enabled=false (inverted) or null.
+        // Verify: AppAttestationTransaction was constructed with enabled=true (from
+        // attemptContext.appAttestationEnabled), not with enabled=false (inverted) or null.
         verify {
             mockViewModel.onWebServerFlowComplete(
                 any(), any(), any(),
