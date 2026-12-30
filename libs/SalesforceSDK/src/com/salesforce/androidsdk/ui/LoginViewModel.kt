@@ -378,9 +378,10 @@ open class LoginViewModel(
 
     /**
      * The App Attestation transaction captured for the current OAuth
-     * authorization attempt.
-     * Not annotated @VisibleForTesting: set by [generateAuthorizationUrl] (production code);
-     * `internal` provides test accessibility for race condition verification.
+     * authorization attempt. Set by [generateAuthorizationUrl] and
+     * [generateMigrationAuthorizationPath] (production code). The
+     * [VisibleForTesting] annotation widens access from private so test code
+     * can read and set the field directly for race condition verification.
      */
     @VisibleForTesting
     internal var appAttestationTransaction: AppAttestationTransaction? = null

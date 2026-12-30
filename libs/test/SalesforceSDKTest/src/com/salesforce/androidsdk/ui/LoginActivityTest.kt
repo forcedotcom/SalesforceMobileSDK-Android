@@ -1368,6 +1368,66 @@ class LoginActivityTest {
         appAttestationTransaction = AppAttestationTransaction(enabled = appAttestationEnabled),
     )
 
+    // LA-1: appAttestationEnabledFromContext extracts .enabled from the snapshot correctly.
+    //
+    // The extraction `deferredContext?.appAttestationTransaction?.enabled ?: false` is extracted
+    // into appAttestationEnabledFromContext so it can be tested in isolation without running the
+    // full launchBrowserCustomTab body. Running launchBrowserCustomTab via callOriginal() calls
+    // SalesforceSDKManager and creates enough live objects to OOM the test runner across the
+    // full class run. Calling callOriginal() on the small extraction helper is cheap and direct.
+    @Test
+    fun appAttestationEnabledFromContext_withEnabledSnapshot_returnsTrue() {
+        val snapshot = makeAttemptSnapshot(appAttestationEnabled = true)
+        val activity = mockk<LoginActivity>()
+        every { activity.appAttestationEnabledFromContext(any()) } answers { callOriginal() }
+        assertTrue(activity.appAttestationEnabledFromContext(snapshot))
+    }
+
+    @Test
+    fun appAttestationEnabledFromContext_withDisabledSnapshot_returnsFalse() {
+        val snapshot = makeAttemptSnapshot(appAttestationEnabled = false)
+        val activity = mockk<LoginActivity>()
+        every { activity.appAttestationEnabledFromContext(any()) } answers { callOriginal() }
+        assertFalse(activity.appAttestationEnabledFromContext(snapshot))
+    }
+
+    @Test
+    fun appAttestationEnabledFromContext_withNullContext_returnsFalse() {
+        val activity = mockk<LoginActivity>()
+        every { activity.appAttestationEnabledFromContext(any()) } answers { callOriginal() }
+        assertFalse(activity.appAttestationEnabledFromContext(null))
+    }
+
+    // LA-1b (deferred/biometric path): when biometric suppression defers a browser launch,
+    // the deferred snapshot’s appAttestationTransaction.enabled=true is forwarded to
+    // launchBrowserCustomTab. Follows the existing onBiometricPromptDismissedWithoutSuccess
+    // test pattern (relaxed mock, callOriginal only on the method under test).
+    @Test
+    fun onBiometricPromptDismissedWithoutSuccess_deferredAttemptWithEnabledAttestation_launchesBrowserWithEnabledSnapshot() {
+        val snapshot = makeAttemptSnapshot(appAttestationEnabled = true)
+        val testUrl = "https://test.salesforce.com/authorize"
+
+        val activity = mockk<LoginActivity>(relaxed = true)
+        setSuppressedCustomTabUrl(activity, testUrl)
+        LoginActivity::class.java
+            .getDeclaredField("suppressedAttemptContext")
+            .apply { isAccessible = true }
+            .set(activity, snapshot)
+        every { activity.onBiometricPromptDismissedWithoutSuccess() } answers { callOriginal() }
+
+        activity.onBiometricPromptDismissedWithoutSuccess()
+
+        // launchBrowserCustomTab must be called with the deferred snapshot carrying enabled=true.
+        // Combined with LA-1 (appAttestationEnabledFromContext), this covers the full deferred
+        // biometric path end-to-end.
+        verify(exactly = 1) {
+            activity.launchBrowserCustomTab(
+                url = testUrl, launcher = any(), isAdminLogin = eq(false),
+                deferredContext = match { it?.appAttestationTransaction?.enabled == true },
+            )
+        }
+    }
+
     // LA-2: buildBrowserOnCompleted constructs AppAttestationTransaction(enabled) correctly.
     // Verifies that enabled=true is forwarded to onWebServerFlowComplete, not inverted or dropped.
     //

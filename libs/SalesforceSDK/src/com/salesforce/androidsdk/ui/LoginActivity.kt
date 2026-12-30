@@ -1151,10 +1151,21 @@ open class LoginActivity : FragmentActivity() {
             loginServerUrl = loginServerUrl,
             pendingCredentialsId = pendingCredentialsId,
             resolvedConsumerKey = resolvedConsumerKey,
-            appAttestationEnabled = deferredContext?.appAttestationTransaction?.enabled ?: false,
+            appAttestationEnabled = appAttestationEnabledFromContext(deferredContext),
             topBarColor = viewModel.topBarColor,
         )
     }
+
+    /**
+     * Extracts whether App Attestation was enabled from a [LoginViewModel.LaunchAttemptSnapshot].
+     * Returns [LoginViewModel.LaunchAttemptSnapshot.appAttestationTransaction.enabled] when
+     * [context] is non-null, or `false` for the backward-compat path where no snapshot exists.
+     * Extracted into a named method so the extraction logic is directly unit-testable.
+     */
+    @VisibleForTesting
+    internal fun appAttestationEnabledFromContext(
+        context: LoginViewModel.LaunchAttemptSnapshot?,
+    ) = context?.appAttestationTransaction?.enabled ?: false
 
     /**
      * Builds the onCompleted callback for [browserAuthManager]. Also used to re-arm the
