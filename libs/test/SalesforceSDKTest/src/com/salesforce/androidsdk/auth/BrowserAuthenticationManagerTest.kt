@@ -115,6 +115,7 @@ class BrowserAuthenticationManagerTest {
         loginServerUrl: String = "https://test.salesforce.com",
         pendingCredentialsId: String? = null,
         resolvedConsumerKey: String = "",
+        appAttestationEnabled: Boolean = false,
         sdkManager: SalesforceSDKManager = mockk(relaxed = true),
         launcher: ActivityResultLauncher<Intent> = stubLauncher(),
         onLaunchFailed: (() -> Unit)? = null,
@@ -134,6 +135,7 @@ class BrowserAuthenticationManagerTest {
             loginServerUrl = loginServerUrl,
             pendingCredentialsId = pendingCredentialsId,
             resolvedConsumerKey = resolvedConsumerKey,
+            appAttestationEnabled = appAttestationEnabled,
             callbackSchemeRegistered = { true },
             sdkManager = sdkManager,
         )
@@ -393,6 +395,36 @@ class BrowserAuthenticationManagerTest {
         assertEquals(credId, lastAttempt?.pendingCredentialsId)
     }
 
+    // BA-5a: appAttestationEnabled=true stored in pendingAttemptContext immediately after launch.
+    @Test
+    fun launch_setsAppAttestationEnabled_true_inPendingAttemptContext_beforeRedirect() {
+        armManager(appAttestationEnabled = true)
+        assertEquals(true, manager.pendingAttemptContext?.appAttestationEnabled)
+    }
+
+    // BA-5b: appAttestationEnabled=false stored in pendingAttemptContext immediately after launch.
+    @Test
+    fun launch_setsAppAttestationEnabled_false_inPendingAttemptContext_beforeRedirect() {
+        armManager(appAttestationEnabled = false)
+        assertEquals(false, manager.pendingAttemptContext?.appAttestationEnabled)
+    }
+
+    // BA-1: appAttestationEnabled=true delivered in onCompleted callback.
+    @Test
+    fun launch_capturesAppAttestationEnabled_true_inAttemptContext() {
+        armManager(appAttestationEnabled = true)
+        manager.handleRedirectIntent(redirectIntent("code=X"))
+        assertEquals(true, lastAttempt?.appAttestationEnabled)
+    }
+
+    // BA-2: appAttestationEnabled=false delivered in onCompleted callback.
+    @Test
+    fun launch_capturesAppAttestationEnabled_false_inAttemptContext() {
+        armManager(appAttestationEnabled = false)
+        manager.handleRedirectIntent(redirectIntent("code=X"))
+        assertEquals(false, lastAttempt?.appAttestationEnabled)
+    }
+
     // endregion
 
     // region §1.5 Telemetry Flags
@@ -532,6 +564,57 @@ class BrowserAuthenticationManagerTest {
         // Correct scheme — must accept.
         assertTrue(restored.handleRedirectIntent(redirectIntent(redirectUri = "sfdc://callback")))
         assertEquals(1, completedCalls)
+    }
+
+    // BA-3: appAttestationEnabled=true survives saveState/restoreState.
+    @Test
+    fun saveAndRestoreState_preservesAppAttestationEnabled_true() {
+        armManager(appAttestationEnabled = true)
+        val bundle = Bundle()
+        manager.saveState(bundle)
+
+        val restored = BrowserAuthenticationManager(context)
+        restored.restoreState(bundle)
+        restored.onCompleted = ::onCompleted
+        restored.onCancelled = ::onCancelled
+
+        assertTrue(restored.handleRedirectIntent(redirectIntent("code=X")))
+        assertEquals(true, lastAttempt?.appAttestationEnabled)
+    }
+
+    // BA-4: Old Bundle without KEY_APP_ATTESTATION_ENABLED defaults appAttestationEnabled to false
+    // and preserves all other fields (backward-compat).
+    @Test
+    fun restoreState_bundleWithoutAppAttestationKey_defaultsToFalseAndPreservesExistingFields() {
+        val credId = "dpop-cred-id-abc"
+        armManager(
+            codeVerifier = "old-verifier",
+            loginServerUrl = "https://acme.my.salesforce.com",
+            pendingCredentialsId = credId,
+            appAttestationEnabled = true,  // will be absent in the simulated old bundle
+        )
+        val bundle = Bundle()
+        manager.saveState(bundle)
+        // Remove the new key via reflection so this test breaks immediately if the constant is renamed.
+        val keyField = BrowserAuthenticationManager::class.java
+            .getDeclaredField("KEY_APP_ATTESTATION_ENABLED")
+            .apply { isAccessible = true }
+        val key = keyField.get(manager) as String
+        bundle.remove(key)  // simulate a Bundle saved before this change
+
+        val restored = BrowserAuthenticationManager(context)
+        restored.restoreState(bundle)
+        restored.onCompleted = ::onCompleted
+        restored.onCancelled = ::onCancelled
+
+        assertTrue(restored.handleRedirectIntent(redirectIntent("code=X")))
+        assertNotNull(lastAttempt)
+        // Existing fields survive unchanged.
+        assertEquals("old-verifier", lastAttempt?.codeVerifier)
+        assertEquals("https://acme.my.salesforce.com", lastAttempt?.loginServerUrl)
+        assertEquals(credId, lastAttempt?.pendingCredentialsId)
+        // New field defaults to false when key is absent.
+        assertEquals(false, lastAttempt?.appAttestationEnabled)
     }
 
     // endregion

@@ -1037,6 +1037,7 @@ class LoginViewModelTest {
                     loginServerUrl = "https://test.salesforce.com",
                     pendingCredentialsId = null,
                     resolvedConsumerKey = bootConfig.remoteAccessConsumerKey,
+                    appAttestationEnabled = false,
                 )
                 activity.browserAuthManager.onCompleted?.invoke("AUTH_CODE", null, null, attempt)
             }
@@ -1058,6 +1059,8 @@ class LoginViewModelTest {
                 pendingCredentialsIdOverride = null,
                 pendingCredentialsIdOverrideSet = true,
                 consumerKeyOverride = any(),
+                tokenMigration = any(),
+                appAttestationTransactionOverride = any(),
                 onAuthFlowFinished = any(),
             )
         }
@@ -3118,4 +3121,244 @@ class LoginViewModelTest {
         codeChallenge,
         hashMapOf<String, String>()
     ).toString()
+
+    // -------------------------------------------------------------------------
+    // W-25488365: App Attestation Transaction in Browser Attempt Snapshot tests
+    // -------------------------------------------------------------------------
+
+    private fun makeAttestationSdkManagerMock(
+        isBrowserLoginEnabled: Boolean,
+        appAttestationEnabled: Boolean,
+    ): SalesforceSDKManager {
+        val mock = mockk<SalesforceSDKManager>(relaxed = true)
+        every { mock.isDebugBuild } returns false
+        every { mock.useHybridAuthentication } returns false
+        every { mock.isBrowserLoginEnabled } returns isBrowserLoginEnabled
+        every { mock.appConfigForLoginHost } returns { _ -> null }
+        every { mock.debugOverrideAppConfig } returns null
+        every { mock.useDPoP } returns false
+        every { mock.appAttestationEnabled } returns appAttestationEnabled
+        return mock
+    }
+
+    // Helper: mock exchangeCode to capture the AppAttestationTransaction from the thread-local
+    // and throw to stop the exchange.
+    private fun setupExchangeCodeCapture(): () -> AppAttestationTransaction? {
+        var captured: AppAttestationTransaction? = null
+        mockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        every {
+            com.salesforce.androidsdk.auth.OAuth2.exchangeCode(
+                any(), any(), any(), any(), any(), any(), any(), any()
+            )
+        } answers {
+            // Thread-local is set by withAppAttestationTransaction at this point.
+            captured = AppAttestationContext.takeAppAttestationTransactionForCodeExchange("authorization_code")
+            throw RuntimeException("stop-after-capture")
+        }
+        return { captured }
+    }
+
+    // VM-0a: generateAuthorizationUrl (browser-tab path) populates snapshot with enabled=true.
+    @Test
+    fun generateAuthorizationUrl_browserTab_populatesSnapshotWithEnabledAttestationTransaction() {
+        val sdkManagerMock = makeAttestationSdkManagerMock(
+            isBrowserLoginEnabled = true,
+            appAttestationEnabled = true,
+        )
+        var deliveredSnapshot: com.salesforce.androidsdk.ui.LoginViewModel.LaunchAttemptSnapshot? = null
+        viewModel.onBrowserCustomTabReady = { _, snapshot -> deliveredSnapshot = snapshot }
+        runBlocking { viewModel.generateAuthorizationUrl("test.salesforce.com", sdkManagerMock) }
+        assertNotNull("Snapshot must be delivered via onBrowserCustomTabReady", deliveredSnapshot)
+        assertTrue(
+            "Snapshot must carry the captured attestation transaction (enabled=true)",
+            deliveredSnapshot!!.appAttestationTransaction.enabled,
+        )
+        // Live field also carries it.
+        assertTrue(viewModel.appAttestationTransaction?.enabled == true)
+    }
+
+    // VM-0b: generateAuthorizationUrl (WebView path) populates pendingLaunchAttemptSnapshot with enabled=true.
+    @Test
+    fun generateAuthorizationUrl_webView_populatesPendingSnapshotWithEnabledAttestationTransaction() {
+        val sdkManagerMock = makeAttestationSdkManagerMock(
+            isBrowserLoginEnabled = false,
+            appAttestationEnabled = true,
+        )
+        runBlocking { viewModel.generateAuthorizationUrl("test.salesforce.com", sdkManagerMock) }
+        assertTrue(
+            "pendingLaunchAttemptSnapshot must carry enabled=true",
+            viewModel.pendingLaunchAttemptSnapshot?.appAttestationTransaction?.enabled == true,
+        )
+        assertTrue(viewModel.appAttestationTransaction?.enabled == true)
+    }
+
+    // VM-0c: generateAuthorizationUrl (browser-tab path) with enabled=false. Also validates
+    // AppAttestationTransaction constructor: single Boolean param, `enabled` property readable.
+    @Test
+    fun generateAuthorizationUrl_browserTab_populatesSnapshotWithDisabledAttestationTransaction() {
+        // Constructor sanity check: AppAttestationTransaction(val enabled: Boolean)
+        val sanityCheck = AppAttestationTransaction(false)
+        assertEquals(false, sanityCheck.enabled)
+
+        val sdkManagerMock = makeAttestationSdkManagerMock(
+            isBrowserLoginEnabled = true,
+            appAttestationEnabled = false,
+        )
+        var deliveredSnapshot: com.salesforce.androidsdk.ui.LoginViewModel.LaunchAttemptSnapshot? = null
+        viewModel.onBrowserCustomTabReady = { _, snapshot -> deliveredSnapshot = snapshot }
+        runBlocking { viewModel.generateAuthorizationUrl("test.salesforce.com", sdkManagerMock) }
+        assertNotNull(deliveredSnapshot)
+        assertFalse(
+            "Snapshot must carry enabled=false when attestation is disabled",
+            deliveredSnapshot!!.appAttestationTransaction.enabled,
+        )
+    }
+
+    // VM-1: Race condition. Attempt-1 override (enabled=true) is used even after live field
+    // is overwritten by attempt-2 (enabled=false). Live field is NOT cleared (Race 2 fix).
+    @Test
+    fun doCodeExchange_withAttestationOverride_usesOverrideNotLiveField_andDoesNotClearLiveField() {
+        val getCapture = setupExchangeCodeCapture()
+        try {
+            // Attempt-2 overwrites the live field with enabled=false.
+            viewModel.appAttestationTransaction = AppAttestationTransaction(enabled = false)
+
+            // Attempt-1 completes with its own snapshot override (enabled=true).
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                appAttestationTransactionOverride = AppAttestationTransaction(enabled = true),
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+        // Race 1 fix: attempt-1 used enabled=true (snapshot), not enabled=false (live field).
+        val captured = getCapture()
+        assertTrue("Exchange must receive the snapshot transaction (enabled=true)", captured?.enabled == true)
+        // Race 2 fix: live field NOT cleared — still holds attempt-2's enabled=false.
+        assertEquals(false, viewModel.appAttestationTransaction?.enabled)
+    }
+
+    // VM-2: disabled transaction override (enabled=false) does not clear live field.
+    @Test
+    fun doCodeExchange_withDisabledAttestationOverride_passesDisabledTransaction_andDoesNotClearLiveField() {
+        val getCapture = setupExchangeCodeCapture()
+        try {
+            // Live field holds a concurrent attempt's enabled=true transaction.
+            viewModel.appAttestationTransaction = AppAttestationTransaction(enabled = true)
+
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                appAttestationTransactionOverride = AppAttestationTransaction(enabled = false),
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+        // Disabled override forwarded.
+        val captured = getCapture()
+        assertEquals(false, captured?.enabled)
+        // Live field not cleared — still holds enabled=true.
+        assertEquals(true, viewModel.appAttestationTransaction?.enabled)
+    }
+
+    // VM-3: WebView / legacy path (no override) reads and clears the live field.
+    @Test
+    fun doCodeExchange_withoutAttestationOverride_readsAndClearsLiveField() {
+        val getCapture = setupExchangeCodeCapture()
+        try {
+            viewModel.appAttestationTransaction = AppAttestationTransaction(enabled = true)
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                // no appAttestationTransactionOverride → null → WebView path
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+        // Live field's transaction was forwarded (enabled=true).
+        val captured = getCapture()
+        assertTrue("Live field must be forwarded when no override is set", captured?.enabled == true)
+        // Live field was cleared.
+        assertNull("Live field must be cleared on the legacy path", viewModel.appAttestationTransaction)
+    }
+
+    // VM-3b: WebView path when live field is already null.
+    @Test
+    fun doCodeExchange_withoutAttestationOverride_whenLiveFieldNull_passesNullAndFieldRemainsNull() {
+        val getCapture = setupExchangeCodeCapture()
+        try {
+            viewModel.appAttestationTransaction = null  // attestation was not active
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+        // null was forwarded — no attestation.
+        // Note: takeAppAttestationTransactionForCodeExchange returns null for null transaction.
+        assertNull("Null live field must result in null transaction forwarded", getCapture())
+        // Field stays null.
+        assertNull(viewModel.appAttestationTransaction)
+    }
+
+    // VM-4: Front-door-bridge path skips attestation when no override (takeUnless path).
+    @Test
+    fun doCodeExchange_withFrontDoorBridge_andNoOverride_skipsAttestation() {
+        val getCapture = setupExchangeCodeCapture()
+        try {
+            viewModel.loginWithFrontDoorBridgeUrl(
+                frontdoorBridgeUrl = "https://test.salesforce.com/frontdoor",
+                pkceCodeVerifier = "pkce-verifier",
+            )
+            viewModel.appAttestationTransaction = AppAttestationTransaction(enabled = true)
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                // no override → reads live field, but isUsingFrontDoorBridge → takeUnless → null
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+        // Front-door bridge: attestation must be skipped (null forwarded), live field cleared.
+        assertNull("Front-door bridge must skip attestation", getCapture())
+        assertNull(viewModel.appAttestationTransaction)
+    }
+
+    // VM-6: onWebServerFlowComplete forwards appAttestationTransactionOverride to doCodeExchange.
+    @Test
+    fun onWebServerFlowComplete_forwardsAttestationTransactionOverride_toDoCodeExchange() {
+        val getCapture = setupExchangeCodeCapture()
+        try {
+            // Live field is disabled; override is enabled — forwarding is verified by the
+            // exchange receiving enabled=true.
+            viewModel.appAttestationTransaction = AppAttestationTransaction(enabled = false)
+            val job = viewModel.onWebServerFlowComplete(
+                code = "AUTH_CODE",
+                onAuthFlowError = { _, _, _ -> },
+                onAuthFlowSuccess = { },
+                appAttestationTransactionOverride = AppAttestationTransaction(enabled = true),
+            )
+            runBlocking { job.join() }
+        } finally {
+            unmockkStatic(com.salesforce.androidsdk.auth.OAuth2::class)
+        }
+        // Override (enabled=true) must have been forwarded to doCodeExchange and bound in the
+        // thread-local — exchange received it.
+        assertTrue(
+            "onWebServerFlowComplete must forward override to doCodeExchange (enabled=true expected)",
+            getCapture()?.enabled == true,
+        )
+    }
 }
