@@ -41,6 +41,7 @@ import io.mockk.Runs
 import io.mockk.slot
 import io.mockk.unmockkAll
 import org.junit.After
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -63,13 +64,6 @@ class LoginActivityWiringTest {
     @After
     fun tearDown() {
         unmockkAll()
-        // The wiring test runs launchBrowserCustomTab via callOriginal(), which allocates
-        // lambdas that capture mock references. After unmockkAll() those references are
-        // released but ART’s concurrent GC may not complete before the runner allocates again.
-        // Hinting GC here and yielding for 50 ms gives the collector time to reclaim objects
-        // so the runner’s next allocation (24–64 bytes) does not trigger the <1%-free OOM guard.
-        System.gc()
-        Thread.sleep(50)
     }
 
     /**
@@ -147,6 +141,61 @@ class LoginActivityWiringTest {
         assertTrue(
             "BrowserAuthenticationManager.launch must receive appAttestationEnabled=true " +
                     "when the snapshot carries AppAttestationTransaction(enabled=true)",
+            capturedEnabled.captured,
+        )
+    }
+
+    /** Companion to [launchBrowserCustomTab_withEnabledSnapshot_passesEnabledToManager]:
+     * ensures a hard-coded `true` at that argument would also be caught. */
+    @Test
+    fun launchBrowserCustomTab_withDisabledSnapshot_passesDisabledToManager() {
+        val capturedEnabled = slot<Boolean>()
+        val mockBrowserAuthManager = mockk<BrowserAuthenticationManager>(relaxed = true)
+        every {
+            mockBrowserAuthManager.launch(
+                url = any(), launcher = any(), oAuthConfig = any(), codeVerifier = any(),
+                isAdminLogin = any(), sharedBrowserSession = any(), onCompleted = any(),
+                onCancelled = any(), onLaunchFailed = any(), loginServerUrl = any(),
+                pendingCredentialsId = any(), resolvedConsumerKey = any(),
+                appAttestationEnabled = capture(capturedEnabled),
+                topBarColor = any(), sdkManager = any(), callbackSchemeRegistered = any(),
+            )
+        } just Runs
+
+        val mockViewModel = object : LoginViewModel(
+            BootConfig.getBootConfig(InstrumentationRegistry.getInstrumentation().targetContext)
+        ) {
+            override var topBarColor: Color? = null
+        }
+
+        val activity = mockk<LoginActivity>(relaxed = true)
+        every { activity.viewModel } returns mockViewModel
+        LoginActivity::class.java
+            .getDeclaredField("browserAuthManager")
+            .apply { isAccessible = true }
+            .set(activity, mockBrowserAuthManager)
+        every { activity.appAttestationEnabledFromContext(any()) } answers { callOriginal() }
+        every { activity.launchBrowserCustomTab(any(), any(), any(), any()) } answers { callOriginal() }
+
+        val snapshot = LoginViewModel.LaunchAttemptSnapshot(
+            loginServerUrl = "https://test.salesforce.com",
+            oAuthConfig = OAuthConfig("consumer-key", "testsfdc://callback"),
+            codeVerifier = "test-verifier",
+            pendingCredentialsId = null,
+            resolvedConsumerKey = "consumer-key",
+            appAttestationTransaction = AppAttestationTransaction(enabled = false),
+        )
+
+        activity.launchBrowserCustomTab(
+            url = "https://test.salesforce.com/services/oauth2/authorize",
+            launcher = mockk<ActivityResultLauncher<Intent>>(relaxed = true),
+            isAdminLogin = false,
+            deferredContext = snapshot,
+        )
+
+        assertFalse(
+            "BrowserAuthenticationManager.launch must receive appAttestationEnabled=false " +
+                    "when the snapshot carries AppAttestationTransaction(enabled=false)",
             capturedEnabled.captured,
         )
     }
