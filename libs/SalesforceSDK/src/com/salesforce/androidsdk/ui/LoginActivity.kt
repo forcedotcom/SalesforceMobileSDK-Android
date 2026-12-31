@@ -113,6 +113,7 @@ import androidx.lifecycle.Observer
 import com.salesforce.androidsdk.R.color.sf__background
 import com.salesforce.androidsdk.R.color.sf__background_dark
 import com.salesforce.androidsdk.R.string.cannot_use_another_apps_login_qr_code
+import com.salesforce.androidsdk.auth.AppAttestationTransaction
 import com.salesforce.androidsdk.auth.BrowserAttemptContext
 import com.salesforce.androidsdk.auth.BrowserAuthenticationManager
 import com.salesforce.androidsdk.R.string.sf__app_blocked_error
@@ -1150,15 +1151,28 @@ open class LoginActivity : FragmentActivity() {
             loginServerUrl = loginServerUrl,
             pendingCredentialsId = pendingCredentialsId,
             resolvedConsumerKey = resolvedConsumerKey,
+            appAttestationEnabled = appAttestationEnabledFromContext(deferredContext),
             topBarColor = viewModel.topBarColor,
         )
     }
 
     /**
+     * Extracts whether App Attestation was enabled from a [LoginViewModel.LaunchAttemptSnapshot].
+     * Returns [LoginViewModel.LaunchAttemptSnapshot.appAttestationTransaction.enabled] when
+     * [context] is non-null, or `false` for the backward-compat path where no snapshot exists.
+     * Extracted into a named method so the extraction logic is directly unit-testable.
+     */
+    @VisibleForTesting
+    internal fun appAttestationEnabledFromContext(
+        context: LoginViewModel.LaunchAttemptSnapshot?,
+    ) = context?.appAttestationTransaction?.enabled ?: false
+
+    /**
      * Builds the onCompleted callback for [browserAuthManager]. Also used to re-arm the
      * callback after Activity recreation ([initializeLogin]).
      */
-    private fun buildBrowserOnCompleted(): (String?, String?, String?, BrowserAttemptContext) -> Unit =
+    @VisibleForTesting
+    internal fun buildBrowserOnCompleted(): (String?, String?, String?, BrowserAttemptContext) -> Unit =
         { code, error, errorDesc, attempt ->
             when {
                 error != null ->
@@ -1181,6 +1195,7 @@ open class LoginActivity : FragmentActivity() {
                         pendingCredentialsIdOverride = attempt.pendingCredentialsId,
                         pendingCredentialsIdOverrideSet = true, // browser attempt: even null means non-DPoP, don't steal a live ID
                         consumerKeyOverride = attempt.resolvedConsumerKey.ifEmpty { null },
+                        appAttestationTransactionOverride = AppAttestationTransaction(attempt.appAttestationEnabled),
                         onAuthFlowFinished = ::onAuthFlowFinished,
                     )
                 }

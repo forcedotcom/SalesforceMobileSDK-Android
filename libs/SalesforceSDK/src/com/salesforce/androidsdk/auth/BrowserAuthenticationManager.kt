@@ -93,6 +93,14 @@ internal data class BrowserAttemptContext(
      * account creation always use the key that was bound to the authorization URL.
      */
     val resolvedConsumerKey: String,
+    /**
+     * Whether App Attestation was enabled when the authorization URL was generated.
+     * Sourced from [LoginViewModel.LaunchAttemptSnapshot.appAttestationTransaction.enabled]
+     * at launch time and persisted across Activity recreation so the exchange always uses
+     * the transaction setting that matched the authorization request, not the live ViewModel
+     * field which a concurrent [LoginViewModel.generateAuthorizationUrl] may have overwritten.
+     */
+    val appAttestationEnabled: Boolean,
 )
 
 /**
@@ -219,6 +227,12 @@ internal class BrowserAuthenticationManager(private val context: Context) {
      *                         capturing the deprecated `clientId` override at the moment the
      *                         authorization URL was built so exchange and account creation use
      *                         the same client ID even if the override changes later.
+     * @param appAttestationEnabled Whether App Attestation was enabled when the authorization
+     *                         URL was generated. Sourced from
+     *                         [LoginViewModel.LaunchAttemptSnapshot.appAttestationTransaction.enabled]
+     *                         at launch time; persisted in [BrowserAttemptContext] so the
+     *                         exchange always uses the setting that matched the authorization
+     *                         request. Defaults to false when no snapshot context is supplied.
      * @param sdkManager       Defaults to [SalesforceSDKManager.getInstance]; override in tests.
      * @param callbackSchemeRegistered Override for testing; defaults to [isCallbackSchemeRegistered].
      */
@@ -236,6 +250,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         loginServerUrl: String = "",
         pendingCredentialsId: String? = null,
         resolvedConsumerKey: String = "",
+        appAttestationEnabled: Boolean = false,
         topBarColor: Color? = null,
         sdkManager: SalesforceSDKManager = SalesforceSDKManager.getInstance(),
         callbackSchemeRegistered: (String) -> Boolean = ::isCallbackSchemeRegistered,
@@ -280,6 +295,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
             loginServerUrl = loginServerUrl,
             pendingCredentialsId = pendingCredentialsId,
             resolvedConsumerKey = resolvedConsumerKey,
+            appAttestationEnabled = appAttestationEnabled,
         )
         // Mark browser-based; clear admin flag for non-admin so a previous admin completion
         // does not bleed into this one.
@@ -401,6 +417,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
             outState.putString(KEY_LOGIN_SERVER_URL, ctx.loginServerUrl)
             outState.putString(KEY_PENDING_CREDENTIALS_ID, ctx.pendingCredentialsId)
             outState.putString(KEY_RESOLVED_CONSUMER_KEY, ctx.resolvedConsumerKey)
+            outState.putBoolean(KEY_APP_ATTESTATION_ENABLED, ctx.appAttestationEnabled)
         }
     }
 
@@ -428,6 +445,7 @@ internal class BrowserAuthenticationManager(private val context: Context) {
                 loginServerUrl = savedState.getString(KEY_LOGIN_SERVER_URL, ""),
                 pendingCredentialsId = savedState.getString(KEY_PENDING_CREDENTIALS_ID),
                 resolvedConsumerKey = restoredConsumerKey,
+                appAttestationEnabled = savedState.getBoolean(KEY_APP_ATTESTATION_ENABLED, false),
             )
         }
     }
@@ -523,5 +541,6 @@ internal class BrowserAuthenticationManager(private val context: Context) {
         private const val KEY_LOGIN_SERVER_URL = "bam_login_server_url"
         private const val KEY_PENDING_CREDENTIALS_ID = "bam_pending_credentials_id"
         private const val KEY_RESOLVED_CONSUMER_KEY = "bam_resolved_consumer_key"
+        private const val KEY_APP_ATTESTATION_ENABLED = "bam_app_attestation_enabled"
     }
 }

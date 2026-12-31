@@ -49,6 +49,10 @@ import androidx.lifecycle.MediatorLiveData
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.salesforce.androidsdk.app.SalesforceSDKManager
+import com.salesforce.androidsdk.auth.AppAttestationTransaction
+import com.salesforce.androidsdk.auth.BrowserAuthenticationManager
+import com.salesforce.androidsdk.auth.BrowserAttemptContext
+import com.salesforce.androidsdk.config.OAuthConfig
 import com.salesforce.androidsdk.rest.ClientManager
 import com.salesforce.androidsdk.rest.RestClient
 import com.salesforce.androidsdk.rest.RestClient.OAuthRefreshInterceptor
@@ -272,6 +276,7 @@ class LoginActivityTest {
             codeVerifier = "snap-verifier",
             pendingCredentialsId = "snap-cred",
             resolvedConsumerKey = "snap-key",
+            appAttestationTransaction = AppAttestationTransaction(enabled = false),
         )
         val browserCustomTabUrl = mockk<MediatorLiveData<String>>()
         every { browserCustomTabUrl.value } returns testUrl
@@ -1024,6 +1029,7 @@ class LoginActivityTest {
         codeVerifier = "",
         pendingCredentialsId = null,
         resolvedConsumerKey = "",
+        appAttestationTransaction = AppAttestationTransaction(enabled = false),
     )
 
     // region handleBrowserCustomTabReady / onBiometricPromptDismissedWithoutSuccess
@@ -1193,6 +1199,7 @@ class LoginActivityTest {
             codeVerifier = verifierA,
             pendingCredentialsId = credIdA,
             resolvedConsumerKey = "keyA",
+            appAttestationTransaction = AppAttestationTransaction(enabled = false),
         )
 
         // handleBrowserCustomTabReady now takes a snapshot directly — no ViewModel reads needed.
@@ -1229,6 +1236,7 @@ class LoginActivityTest {
             codeVerifier = verifierA,
             pendingCredentialsId = credIdA,
             resolvedConsumerKey = "cb-key",
+            appAttestationTransaction = AppAttestationTransaction(enabled = false),
         )
         LoginActivity::class.java.getDeclaredField("suppressedAttemptContext")
             .apply { isAccessible = true }
@@ -1282,6 +1290,7 @@ class LoginActivityTest {
                 loginServerUrl = "https://acme.my.salesforce.com",
                 pendingCredentialsId = "cred-id-123",
                 resolvedConsumerKey = "snap-key",
+                appAttestationEnabled = false,
             )
             // Fire the production buildBrowserOnCompleted callback (success path)
             activity.browserAuthManager.onCompleted?.invoke("AUTH_CODE", null, null, attempt)
@@ -1298,6 +1307,8 @@ class LoginActivityTest {
                 pendingCredentialsIdOverride = eq("cred-id-123"),
                 pendingCredentialsIdOverrideSet = eq(true),
                 consumerKeyOverride = eq("snap-key"),
+                tokenMigration = any(),
+                appAttestationTransactionOverride = any(),
                 onAuthFlowFinished = any(),
             )
         }
@@ -1320,6 +1331,7 @@ class LoginActivityTest {
             codeVerifier = "verifier-at-url-build-time",
             pendingCredentialsId = null,
             resolvedConsumerKey = "consumer-key-at-url-build-time",
+            appAttestationTransaction = AppAttestationTransaction(enabled = false),
         )
 
         val activity = mockk<LoginActivity>(relaxed = true)
@@ -1336,6 +1348,130 @@ class LoginActivityTest {
                 launcher = any(),
                 isAdminLogin = eq(false),
                 deferredContext = eq(snapshot),
+            )
+        }
+    }
+
+    // endregion
+
+    // region W-25488365: App Attestation Transaction in Browser Attempt Snapshot
+
+    // Helper: build a LaunchAttemptSnapshot for Activity wiring tests.
+    private fun makeAttemptSnapshot(
+        appAttestationEnabled: Boolean,
+    ) = LoginViewModel.LaunchAttemptSnapshot(
+        loginServerUrl = "https://test.salesforce.com",
+        oAuthConfig = OAuthConfig("consumer-key", "testsfdc://callback"),
+        codeVerifier = "test-verifier",
+        pendingCredentialsId = null,
+        resolvedConsumerKey = "consumer-key",
+        appAttestationTransaction = AppAttestationTransaction(enabled = appAttestationEnabled),
+    )
+
+    // LA-1: appAttestationEnabledFromContext extracts .enabled from the snapshot correctly.
+    //
+    // The extraction `deferredContext?.appAttestationTransaction?.enabled ?: false` is extracted
+    // into appAttestationEnabledFromContext so it can be tested in isolation without running the
+    // full launchBrowserCustomTab body. Running launchBrowserCustomTab via callOriginal() calls
+    // SalesforceSDKManager and creates enough live objects to OOM the test runner across the
+    // full class run. Calling callOriginal() on the small extraction helper is cheap and direct.
+    @Test
+    fun appAttestationEnabledFromContext_withEnabledSnapshot_returnsTrue() {
+        val snapshot = makeAttemptSnapshot(appAttestationEnabled = true)
+        val activity = mockk<LoginActivity>()
+        every { activity.appAttestationEnabledFromContext(any()) } answers { callOriginal() }
+        assertTrue(activity.appAttestationEnabledFromContext(snapshot))
+    }
+
+    @Test
+    fun appAttestationEnabledFromContext_withDisabledSnapshot_returnsFalse() {
+        val snapshot = makeAttemptSnapshot(appAttestationEnabled = false)
+        val activity = mockk<LoginActivity>()
+        every { activity.appAttestationEnabledFromContext(any()) } answers { callOriginal() }
+        assertFalse(activity.appAttestationEnabledFromContext(snapshot))
+    }
+
+    @Test
+    fun appAttestationEnabledFromContext_withNullContext_returnsFalse() {
+        val activity = mockk<LoginActivity>()
+        every { activity.appAttestationEnabledFromContext(any()) } answers { callOriginal() }
+        assertFalse(activity.appAttestationEnabledFromContext(null))
+    }
+
+    // LA-1b (deferred/biometric path): when biometric suppression defers a browser launch,
+    // the deferred snapshot’s appAttestationTransaction.enabled=true is forwarded to
+    // launchBrowserCustomTab. Follows the existing onBiometricPromptDismissedWithoutSuccess
+    // test pattern (relaxed mock, callOriginal only on the method under test).
+    @Test
+    fun onBiometricPromptDismissedWithoutSuccess_deferredAttemptWithEnabledAttestation_launchesBrowserWithEnabledSnapshot() {
+        val snapshot = makeAttemptSnapshot(appAttestationEnabled = true)
+        val testUrl = "https://test.salesforce.com/authorize"
+
+        val activity = mockk<LoginActivity>(relaxed = true)
+        setSuppressedCustomTabUrl(activity, testUrl)
+        LoginActivity::class.java
+            .getDeclaredField("suppressedAttemptContext")
+            .apply { isAccessible = true }
+            .set(activity, snapshot)
+        every { activity.onBiometricPromptDismissedWithoutSuccess() } answers { callOriginal() }
+
+        activity.onBiometricPromptDismissedWithoutSuccess()
+
+        // launchBrowserCustomTab must be called with the deferred snapshot carrying enabled=true.
+        // Combined with LA-1 (appAttestationEnabledFromContext), this covers the full deferred
+        // biometric path end-to-end.
+        verify(exactly = 1) {
+            activity.launchBrowserCustomTab(
+                url = testUrl, launcher = any(), isAdminLogin = eq(false),
+                deferredContext = match { it?.appAttestationTransaction?.enabled == true },
+            )
+        }
+    }
+
+    // LA-2: buildBrowserOnCompleted constructs AppAttestationTransaction(enabled) correctly.
+    // Verifies that enabled=true is forwarded to onWebServerFlowComplete, not inverted or dropped.
+    //
+    // Uses mockk<LoginActivity>() (a pure proxy) rather than object : LoginActivity().
+    // A live Activity runs the real class initializer: browserAuthManager, Compose states, and
+    // LiveData all hold strong references to the MockK mock through the captured closures in
+    // buildBrowserOnCompleted. After unmockkAll() MockK clears its own registry, but the live
+    // Activity's real fields still hold the mock — the graph never gets collected across the
+    // full test suite and exhausts the heap. A pure proxy has no initializer chain; MockK can
+    // fully release both objects on unmockkAll().
+    @Test
+    fun buildBrowserOnCompleted_constructsCorrectTransactionOverride() {
+        val mockViewModel = mockk<LoginViewModel>(relaxed = true)
+
+        // Pure proxy — no real Activity initializer runs.
+        val activity = mockk<LoginActivity>()
+        every { activity.viewModel } returns mockViewModel
+        every { activity.buildBrowserOnCompleted() } answers { callOriginal() }
+
+        val attemptContext = BrowserAttemptContext(
+            oAuthConfig = OAuthConfig("key", "testsfdc://callback"),
+            codeVerifier = "test-verifier",
+            isAdminLogin = false,
+            loginServerUrl = "https://test.salesforce.com",
+            pendingCredentialsId = null,
+            resolvedConsumerKey = "key",
+            appAttestationEnabled = true,
+        )
+
+        // buildBrowserOnCompleted is @VisibleForTesting internal per spec.
+        val callback = activity.buildBrowserOnCompleted()
+        callback.invoke("auth-code", null, null, attemptContext)
+
+        // Verify: AppAttestationTransaction was constructed with enabled=true (from
+        // attemptContext.appAttestationEnabled), not with enabled=false (inverted) or null.
+        verify {
+            mockViewModel.onWebServerFlowComplete(
+                any(), any(), any(),
+                loginServer = any(), codeVerifierOverride = any(),
+                oAuthConfigOverride = any(), pendingCredentialsIdOverride = any(),
+                pendingCredentialsIdOverrideSet = any(), consumerKeyOverride = any(),
+                tokenMigration = any(),
+                appAttestationTransactionOverride = match { it?.enabled == true },
+                onAuthFlowFinished = any(),
             )
         }
     }

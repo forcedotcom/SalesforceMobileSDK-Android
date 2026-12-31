@@ -174,6 +174,7 @@ open class LoginViewModel(
         val codeVerifier: String,
         val pendingCredentialsId: String?,
         val resolvedConsumerKey: String,
+        val appAttestationTransaction: AppAttestationTransaction,
     )
 
     /**
@@ -377,9 +378,13 @@ open class LoginViewModel(
 
     /**
      * The App Attestation transaction captured for the current OAuth
-     * authorization attempt.
+     * authorization attempt. Set by [generateAuthorizationUrl] and
+     * [generateMigrationAuthorizationPath] (production code). The
+     * [VisibleForTesting] annotation widens access from private so test code
+     * can read and set the field directly for race condition verification.
      */
-    private var appAttestationTransaction: AppAttestationTransaction? = null
+    @VisibleForTesting
+    internal var appAttestationTransaction: AppAttestationTransaction? = null
 
     // The optional server used for code exchange.
     internal var frontdoorBridgeServer: String? = null
@@ -606,9 +611,16 @@ open class LoginViewModel(
          */
         consumerKeyOverride: String? = null,
         tokenMigration: Boolean = false,
+        /**
+         * When non-null, used as the App Attestation transaction instead of the live
+         * [appAttestationTransaction] field, preventing a concurrent [generateAuthorizationUrl]
+         * from overwriting or clearing it before the IO coroutine reads it.
+         * Null for legacy / WebView callers that read the live field as before.
+         */
+        appAttestationTransactionOverride: AppAttestationTransaction? = null,
         onAuthFlowFinished: (proceed: () -> Unit) -> Unit = { proceed -> proceed() },
     ) = CoroutineScope(IO).launch {
-        doCodeExchange(code, onAuthFlowError, onAuthFlowSuccess, loginServer, codeVerifierOverride, oAuthConfigOverride, pendingCredentialsIdOverride, pendingCredentialsIdOverrideSet, consumerKeyOverride, tokenMigration, onAuthFlowFinished)
+        doCodeExchange(code, onAuthFlowError, onAuthFlowSuccess, loginServer, codeVerifierOverride, oAuthConfigOverride, pendingCredentialsIdOverride, pendingCredentialsIdOverrideSet, consumerKeyOverride, tokenMigration, appAttestationTransactionOverride, onAuthFlowFinished)
     }
 
     /**
@@ -835,6 +847,7 @@ open class LoginViewModel(
                     codeVerifier = codeVerifier,
                     pendingCredentialsId = capturedPendingCredentialsId,
                     resolvedConsumerKey = consumerKey,
+                    appAttestationTransaction = attestationTransaction,
                 ),
             )
         }
@@ -879,6 +892,8 @@ open class LoginViewModel(
         /** See [onWebServerFlowComplete.consumerKeyOverride]. */
         consumerKeyOverride: String? = null,
         tokenMigration: Boolean = false,
+        /** See [onWebServerFlowComplete.appAttestationTransactionOverride]. */
+        appAttestationTransactionOverride: AppAttestationTransaction? = null,
         onAuthFlowFinished: (proceed: () -> Unit) -> Unit = { proceed -> proceed() },
     ) = withContext(IO) {
         runCatching {
@@ -935,8 +950,17 @@ open class LoginViewModel(
                         ?: java.util.UUID.randomUUID().toString()
             }
 
-            val attestationTransaction = appAttestationTransaction.takeUnless { isUsingFrontDoorBridge }
-            appAttestationTransaction = null
+            val attestationTransaction = if (appAttestationTransactionOverride != null) {
+                // Browser path: use the snapshot value; do NOT touch the live field so a concurrent
+                // generateAuthorizationUrl's transaction is not destroyed.
+                // Apply the same front-door bridge exclusion as the WebView path: a bridge exchange
+                // should never carry attestation, regardless of how the override was set.
+                appAttestationTransactionOverride.takeUnless { isUsingFrontDoorBridge }
+            } else {
+                // WebView / migration path: read and clear the live field as before.
+                appAttestationTransaction.takeUnless { isUsingFrontDoorBridge }
+                    .also { appAttestationTransaction = null }
+            }
             val tokenResponse = withAppAttestationTransaction(attestationTransaction) {
                 exchangeCode(
                     HttpAccess.DEFAULT,
